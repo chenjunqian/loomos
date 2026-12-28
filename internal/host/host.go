@@ -19,6 +19,10 @@ import (
 	"loomos/internal/uidesc"
 )
 
+// FolderPicker opens the host's native folder chooser. It returns the selected
+// folder path and true, or an empty path and false when the user cancels.
+type FolderPicker func(ctx context.Context, title, defaultPath string) (string, bool, error)
+
 // Host is the application-wide registry shared by plugins and the renderer.
 type Host struct {
 	mu               sync.RWMutex
@@ -39,6 +43,8 @@ type Host struct {
 	onChange         func()
 	debugDispose     func(string)
 	stateRoot        string
+	folderPicker     FolderPicker
+	clipboardWriter  func(string) error
 }
 
 // New creates an empty Host.

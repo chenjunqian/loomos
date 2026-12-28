@@ -2,20 +2,26 @@ package main
 
 import (
 	"context"
+	"strings"
 
 	"loomos/internal/pluginapi"
 	"loomos/internal/uidesc"
 )
 
 const (
-	shellSidebarBg  = "#202020"
-	shellMainBg     = "#1e1e1e"
-	shellPanelBg    = "#2c2c2c"
-	shellSelectedBg = "#343434"
+	shellSidebarBg  = "#171717"
+	shellMainBg     = "#1c1c1c"
+	shellPanelBg    = "#2a2a2a"
+	shellHoverBg    = "#242424"
+	shellSelectedBg = "#303030"
 	shellText       = "#ececec"
 	shellTextMuted  = "#8a8a8a"
 	shellAccent     = "#4d6bfe"
-	shellBorder     = "#3a3a3a"
+	shellBorder     = "#2f2f2f"
+
+	shellSidebarWidth   = 240
+	shellCollapsedWidth = 56
+	shellContentWidth   = shellSidebarWidth - 24
 )
 
 // Init registers the shell page, theme design tokens, session list signal and
@@ -44,15 +50,26 @@ func Init(api pluginapi.HostAPI) error {
 	}
 
 	// Default sample sessions keep the shell useful before a runtime is
-	// attached; the agent runtime replaces this signal once it starts.
+	// attached; the agent runtime replaces these signals once it starts.
 	sampleSessions := []any{
-		sampleSession("ls_demo_harness", "Meet loomos Harness", "loomos/model-echo", "idle", "● idle", true),
-		sampleSession("ls_demo_slides", "Q3 summary slides", "loomos/model-echo", "idle", "● idle", false),
-		sampleSession("ls_demo_review", "Review prep", "loomos/model-echo", "idle", "● idle", false),
-		sampleSession("ls_demo_sales", "Sales report", "loomos/model-echo", "idle", "● idle", false),
+		sampleSession("ls_demo_harness", "Meet loomos Harness", "loomos/model-echo", "idle", "● idle", true, "now"),
+		sampleSession("ls_demo_slides", "Q3 summary slides", "loomos/model-echo", "idle", "● idle", false, "1d"),
+		sampleSession("ls_demo_review", "Review prep", "loomos/model-echo", "idle", "● idle", false, "2d"),
+		sampleSession("ls_demo_sales", "Sales report", "loomos/model-echo", "idle", "● idle", false, "3d"),
+	}
+	sampleView := []any{
+		sampleWorkspace("Default workspace", "", 0, true),
+		sampleViewSession("ls_demo_harness", "Meet loomos Harness", "loomos/model-echo", "idle", "● idle", true, "now"),
+		sampleViewSession("ls_demo_slides", "Q3 summary slides", "loomos/model-echo", "idle", "● idle", false, "1d"),
+		sampleViewSession("ls_demo_review", "Review prep", "loomos/model-echo", "idle", "● idle", false, "2d"),
+		sampleViewSession("ls_demo_sales", "Sales report", "loomos/model-echo", "idle", "● idle", false, "3d"),
 	}
 	_, _, _ = api.Signal("sessions.list", sampleSessions)
+	_, _, _ = api.Signal("sessions.view", sampleView)
+	_, _, _ = api.Signal("sessions.view_empty", false)
 	_, _, _ = api.Signal("plugins.list", []any{})
+	_, _, _ = api.Signal("workspace.active", "")
+	_, _, _ = api.Signal("workspace.active_name", "")
 
 	collapsed, _, err := api.Signal("shell.sidebar_collapsed", false)
 	if err != nil {
@@ -62,7 +79,47 @@ func Init(api pluginapi.HostAPI) error {
 	if err != nil {
 		return err
 	}
-	width, _, err := api.Signal("shell.sidebar_width", 240)
+	width, _, err := api.Signal("shell.sidebar_width", shellSidebarWidth)
+	if err != nil {
+		return err
+	}
+	searchOpen, _, err := api.Signal("shell.search_open", false)
+	if err != nil {
+		return err
+	}
+	searchQuery, _, err := api.Signal("shell.search_query", "")
+	if err != nil {
+		return err
+	}
+	orderMenuOpen, _, err := api.Signal("shell.order_menu_open", false)
+	if err != nil {
+		return err
+	}
+	orderMode, _, err := api.Signal("shell.order_mode", "workspace")
+	if err != nil {
+		return err
+	}
+	orderWorkspaceSelected, _, err := api.Signal("shell.order_workspace_selected", true)
+	if err != nil {
+		return err
+	}
+	orderTreeSelected, _, err := api.Signal("shell.order_tree_selected", false)
+	if err != nil {
+		return err
+	}
+	orderRecentSelected, _, err := api.Signal("shell.order_recent_selected", false)
+	if err != nil {
+		return err
+	}
+	optionsSessionID, _, err := api.Signal("shell.session_options_id", "")
+	if err != nil {
+		return err
+	}
+	renameSessionID, _, err := api.Signal("shell.session_rename_id", "")
+	if err != nil {
+		return err
+	}
+	renameValue, _, err := api.Signal("shell.session_rename_value", "")
 	if err != nil {
 		return err
 	}
@@ -78,11 +135,159 @@ func Init(api pluginapi.HostAPI) error {
 		collapsed.Set(next)
 		expanded.Set(!next)
 		if next {
-			width.Set(56)
+			width.Set(shellCollapsedWidth)
 		} else {
-			width.Set(240)
+			width.Set(shellSidebarWidth)
 		}
 		return nil, nil
+	})
+
+	api.Command("shell.search.toggle", func(ctx context.Context, args []any) (any, error) {
+		optionsSessionID.Set("")
+		open, _ := searchOpen.Get().(bool)
+		if open {
+			searchOpen.Set(false)
+			if q, _ := searchQuery.Get().(string); q != "" {
+				searchQuery.Set("")
+			}
+		} else {
+			searchOpen.Set(true)
+		}
+		return nil, refreshSessionView(api, ctx)
+	})
+
+	api.Command("shell.search.submit", func(ctx context.Context, args []any) (any, error) {
+		return nil, refreshSessionView(api, ctx)
+	})
+
+	api.Command("shell.order.toggle", func(ctx context.Context, args []any) (any, error) {
+		optionsSessionID.Set("")
+		open, _ := orderMenuOpen.Get().(bool)
+		orderMenuOpen.Set(!open)
+		return nil, refreshSessionView(api, ctx)
+	})
+
+	api.Command("shell.order.set", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		mode, _ := args[0].(string)
+		switch mode {
+		case "workspace", "tree", "recent":
+		default:
+			return nil, nil
+		}
+		orderMode.Set(mode)
+		orderWorkspaceSelected.Set(mode == "workspace")
+		orderTreeSelected.Set(mode == "tree")
+		orderRecentSelected.Set(mode == "recent")
+		orderMenuOpen.Set(false)
+		optionsSessionID.Set("")
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return mode, nil
+	})
+
+	api.Command("shell.session.options.toggle", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		id, _ := args[0].(string)
+		if id == "" {
+			return nil, nil
+		}
+		current, _ := optionsSessionID.Get().(string)
+		if current == id {
+			optionsSessionID.Set("")
+		} else {
+			optionsSessionID.Set(id)
+			renameSessionID.Set("")
+			renameValue.Set("")
+		}
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return id, nil
+	})
+
+	api.Command("shell.session.rename.start", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		id, _ := args[0].(string)
+		title := ""
+		if len(args) > 1 {
+			title, _ = args[1].(string)
+		}
+		if id == "" {
+			return nil, nil
+		}
+		optionsSessionID.Set("")
+		renameSessionID.Set(id)
+		renameValue.Set(title)
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return id, nil
+	})
+
+	api.Command("shell.session.rename.submit", func(ctx context.Context, args []any) (any, error) {
+		id := ""
+		if len(args) > 0 {
+			id, _ = args[0].(string)
+		}
+		raw, _ := renameValue.Get().(string)
+		title := strings.TrimSpace(raw)
+		if id != "" && title != "" {
+			if _, err := api.ExecCommand(ctx, "session.rename", []any{id, title}); err != nil {
+				if !strings.Contains(err.Error(), "not registered") {
+					return nil, err
+				}
+			}
+		}
+		renameSessionID.Set("")
+		renameValue.Set("")
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return title, nil
+	})
+
+	api.Command("shell.session.copy_id", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		id, _ := args[0].(string)
+		if id == "" {
+			return nil, nil
+		}
+		optionsSessionID.Set("")
+		if _, err := api.ExecCommand(ctx, "session.copy_id", []any{id}); err != nil {
+			return nil, err
+		}
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return id, nil
+	})
+
+	api.Command("shell.session.archive", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		id, _ := args[0].(string)
+		if id == "" {
+			return nil, nil
+		}
+		optionsSessionID.Set("")
+		if _, err := api.ExecCommand(ctx, "session.archive", []any{id}); err != nil {
+			return nil, err
+		}
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return id, nil
 	})
 
 	api.Page("shell", func(p pluginapi.PageContext) (uidesc.DescNode, error) {
@@ -91,21 +296,73 @@ func Init(api pluginapi.HostAPI) error {
 	return nil
 }
 
-func sampleSession(id, title, adapterID, status, statusLabel string, selected bool) map[string]any {
+func refreshSessionView(api pluginapi.HostAPI, ctx context.Context) error {
+	_, err := api.ExecCommand(ctx, "session.view.refresh", nil)
+	if err != nil && strings.Contains(err.Error(), "not registered") {
+		return nil
+	}
+	return err
+}
+
+func sampleSession(id, title, adapterID, status, statusLabel string, selected bool, updatedLabel string) map[string]any {
 	bg := ""
 	if selected {
 		bg = shellSelectedBg
 	}
 	return map[string]any{
-		"id":           id,
-		"title":        title,
-		"adapter_id":   adapterID,
-		"status":       status,
-		"status_label": statusLabel,
-		"selected":     selected,
-		"bg":           bg,
-		"running":      false,
-		"waiting":      false,
+		"id":            id,
+		"title":         title,
+		"workspace":     "Default workspace",
+		"cwd":           "",
+		"adapter_id":    adapterID,
+		"status":        status,
+		"status_label":  statusLabel,
+		"selected":      selected,
+		"bg":            bg,
+		"running":       false,
+		"waiting":       false,
+		"updated_label": updatedLabel,
+	}
+}
+
+func sampleViewSession(id, title, adapterID, status, statusLabel string, selected bool, updatedLabel string) map[string]any {
+	row := sampleSession(id, title, adapterID, status, statusLabel, selected, updatedLabel)
+	row["kind"] = "session"
+	row["is_session"] = true
+	row["is_workspace"] = false
+	row["options_open"] = false
+	row["rename_open"] = false
+	row["show_session_row"] = true
+	row["indent"] = 20
+	row["color"] = "#c2c2c2"
+	if selected {
+		row["color"] = "#f5f5f5"
+	}
+	return row
+}
+
+func sampleWorkspace(name, path string, indent int, active bool) map[string]any {
+	color := "#c2c2c2"
+	iconColor := shellTextMuted
+	if active {
+		color = "#f0f0f0"
+		iconColor = "#8fb0ff"
+	}
+	return map[string]any{
+		"id":           "ws:" + path,
+		"kind":         "workspace",
+		"is_workspace": true,
+		"is_session":   false,
+		"title":        name,
+		"workspace":    name,
+		"path":         path,
+		"cwd":          path,
+		"indent":       indent,
+		"active":       active,
+		"count":        4,
+		"color":        color,
+		"icon_color":   iconColor,
+		"bg":           "",
 	}
 }
 
@@ -119,7 +376,7 @@ func shellPage() uidesc.DescNode {
 			{
 				Type:  uidesc.TypeColumn,
 				ID:    "shell-sidebar-column",
-				Props: map[string]any{"width": 240, "bg": shellSidebarBg, "padding": []int{12, 12}, "gap": 8},
+				Props: map[string]any{"width": shellSidebarWidth, "bg": shellSidebarBg, "padding": []int{10, 12}, "gap": 8},
 				Bind: map[string]string{
 					"bg":    "signal:theme.sidebar_bg",
 					"width": "signal:shell.sidebar_width",
@@ -128,7 +385,7 @@ func shellPage() uidesc.DescNode {
 					{
 						Type:  uidesc.TypeSlot,
 						ID:    "shell-sidebar-slot",
-						Props: map[string]any{"name": "sidebar", "flex": 1, "gap": 10},
+						Props: map[string]any{"name": "sidebar", "flex": 1, "gap": 8},
 						Children: []uidesc.DescNode{
 							{
 								Type:  uidesc.TypeRow,
@@ -146,18 +403,7 @@ func shellPage() uidesc.DescNode {
 												Props:    map[string]any{"name": "sidebar.brand", "gap": 0, "flex": 1},
 												Children: []uidesc.DescNode{brandRow()},
 											},
-											{
-												Type: uidesc.TypeButton,
-												ID:   "shell-sidebar-collapse-button",
-												Props: map[string]any{
-													"text": "◫", "label": "Collapse sidebar", "bg": shellMainBg, "color": shellTextMuted,
-													"padding": []int{5, 8}, "radius": 8, "fontSize": 13,
-												},
-												Bind: map[string]string{"bg": "signal:theme.bg", "color": "signal:theme.muted"},
-												On: map[string]uidesc.CommandRef{
-													"click": {Command: "shell.toggle_sidebar"},
-												},
-											},
+											iconButton("shell-sidebar-collapse-button", "panel-left", "Collapse sidebar", "shell.toggle_sidebar", nil),
 										},
 									},
 									{
@@ -165,18 +411,7 @@ func shellPage() uidesc.DescNode {
 										ID:   "shell-sidebar-collapsed-top-show",
 										Bind: map[string]string{"when": "signal:shell.sidebar_collapsed"},
 										Children: []uidesc.DescNode{
-											{
-												Type: uidesc.TypeButton,
-												ID:   "shell-sidebar-expand-button",
-												Props: map[string]any{
-													"text": "◫", "label": "Expand sidebar", "bg": shellMainBg, "color": shellTextMuted,
-													"padding": []int{5, 8}, "radius": 8, "fontSize": 13,
-												},
-												Bind: map[string]string{"bg": "signal:theme.bg", "color": "signal:theme.muted"},
-												On: map[string]uidesc.CommandRef{
-													"click": {Command: "shell.toggle_sidebar"},
-												},
-											},
+											iconButton("shell-sidebar-expand-button", "panel-left", "Expand sidebar", "shell.toggle_sidebar", nil),
 										},
 									},
 								},
@@ -191,57 +426,57 @@ func shellPage() uidesc.DescNode {
 										ID:    "shell-new-session-slot",
 										Props: map[string]any{"name": "sidebar.new-session"},
 										Children: []uidesc.DescNode{
-											{
-												Type: uidesc.TypeButton,
-												ID:   "shell-new-session-button",
-												Props: map[string]any{
-													"text": "＋  New Session", "bg": shellPanelBg, "color": shellText,
-													"padding": []int{10, 12}, "radius": 10, "width": 216, "fontSize": 13,
-												},
-												Bind: map[string]string{"bg": "signal:theme.panel_bg", "color": "signal:theme.text"},
-												On: map[string]uidesc.CommandRef{
-													"click": {Command: "session.new"},
-												},
-											},
+											newSessionButton(),
 										},
 									},
 									{
 										Type:  uidesc.TypeSlot,
 										ID:    "shell-nav-slot",
-										Props: map[string]any{"name": "sidebar.nav", "gap": 4},
+										Props: map[string]any{"name": "sidebar.nav", "gap": 2},
 										Children: []uidesc.DescNode{
-											navButton("shell-nav-plugins", "❖  Plugins"),
+											navButton("shell-nav-plugins", "plugins", "Plugins"),
 										},
 									},
 									{
 										Type:  uidesc.TypeSlot,
 										ID:    "shell-workspace-slot",
-										Props: map[string]any{"name": "sidebar.workspace", "flex": 1, "gap": 8},
+										Props: map[string]any{"name": "sidebar.workspace", "flex": 1, "gap": 4},
 										Children: []uidesc.DescNode{
 											workspaceHeaderRow(),
+											searchRow(),
+											orderMenu(),
 											{
 												Type:  uidesc.TypeSlot,
 												ID:    "shell-sessions-slot",
-												Props: map[string]any{"name": "sidebar.sessions", "gap": 4},
+												Props: map[string]any{"name": "sidebar.sessions", "gap": 2, "flex": 1},
 												Children: []uidesc.DescNode{
 													{
 														Type:  uidesc.TypeColumn,
 														ID:    "shell-session-list",
-														Props: map[string]any{"gap": 4},
+														Props: map[string]any{"gap": 2, "flex": 1},
 														Children: []uidesc.DescNode{
 															{
 																Type: uidesc.TypeFor,
 																ID:   "shell-session-items",
-																Bind: map[string]string{"items": "signal:sessions.list"},
+																Bind: map[string]string{"items": "signal:sessions.view"},
 																Children: []uidesc.DescNode{
-																	sessionItem(),
+																	sidebarViewRow(),
+																},
+															},
+															{
+																Type: uidesc.TypeShow,
+																ID:   "shell-session-empty-show",
+																Bind: map[string]string{"when": "signal:sessions.view_empty"},
+																Children: []uidesc.DescNode{
+																	{
+																		Type:  uidesc.TypeText,
+																		ID:    "shell-session-empty",
+																		Props: map[string]any{"text": "No sessions yet", "color": shellTextMuted, "fontSize": 12, "padding": []int{6, 6}},
+																	},
 																},
 															},
 														},
 													},
-													workspaceFolderRow("shell-workspace-default", "Default workspace"),
-													workspaceFolderRow("shell-workspace-data", "Data analysis"),
-													workspaceFolderRow("shell-workspace-plugins", "loomos plugin dev"),
 												},
 											},
 										},
@@ -260,7 +495,7 @@ func shellPage() uidesc.DescNode {
 								ID:    "shell-footer-slot",
 								Props: map[string]any{"name": "sidebar.footer", "gap": 6},
 								Children: []uidesc.DescNode{
-									{Type: uidesc.TypeBox, ID: "shell-footer-divider", Props: map[string]any{"height": 1, "bg": "#333333"}},
+									{Type: uidesc.TypeBox, ID: "shell-footer-divider", Props: map[string]any{"height": 1, "bg": shellBorder}},
 									{
 										Type:  uidesc.TypeRow,
 										ID:    "shell-profile-row",
@@ -278,11 +513,7 @@ func shellPage() uidesc.DescNode {
 												Props: map[string]any{"text": "loomos", "color": shellText, "fontSize": 13, "flex": 1},
 												Bind:  map[string]string{"color": "signal:theme.text"},
 											},
-											{
-												Type:  uidesc.TypeText,
-												ID:    "shell-profile-more",
-												Props: map[string]any{"text": "⌃", "color": shellTextMuted, "fontSize": 12},
-											},
+											iconNode("shell-profile-more-icon", "more", 14, shellTextMuted, ""),
 										},
 									},
 								},
@@ -319,11 +550,7 @@ func shellPage() uidesc.DescNode {
 										Props: map[string]any{"text": "idle", "color": shellTextMuted, "fontSize": 11},
 										Bind:  map[string]string{"text": "signal:agent.active.status"},
 									},
-									{
-										Type:  uidesc.TypeText,
-										ID:    "shell-header-panel-icon",
-										Props: map[string]any{"text": "◫", "color": shellTextMuted, "fontSize": 14},
-									},
+									iconNode("shell-header-panel-icon", "panel-left", 15, shellTextMuted, "signal:theme.muted"),
 								},
 							},
 						},
@@ -360,12 +587,7 @@ func brandRow() uidesc.DescNode {
 		ID:    "shell-brand-row",
 		Props: map[string]any{"gap": 8, "align": "center", "padding": []int{2, 2}},
 		Children: []uidesc.DescNode{
-			{
-				Type:  uidesc.TypeText,
-				ID:    "shell-brand-mark",
-				Props: map[string]any{"text": "◆", "color": shellAccent, "fontSize": 16},
-				Bind:  map[string]string{"color": "signal:theme.accent"},
-			},
+			iconNode("shell-brand-mark", "spark", 17, shellAccent, "signal:theme.accent"),
 			{
 				Type:  uidesc.TypeText,
 				ID:    "shell-brand-name",
@@ -381,15 +603,78 @@ func brandRow() uidesc.DescNode {
 	}
 }
 
-func navButton(id, label string) uidesc.DescNode {
+func iconNode(id, name string, size float32, color, bindColor string) uidesc.DescNode {
+	props := map[string]any{"name": name, "fontSize": size, "color": color}
+	node := uidesc.DescNode{Type: uidesc.TypeIcon, ID: id, Props: props}
+	if bindColor != "" {
+		node.Bind = map[string]string{"color": bindColor}
+	}
+	return node
+}
+
+func iconButton(id, iconName, label, command string, args []any) uidesc.DescNode {
+	node := uidesc.DescNode{
+		Type: uidesc.TypeButton,
+		ID:   id,
+		Props: map[string]any{
+			"text": "", "label": label, "color": shellTextMuted, "plain": true, "hoverBg": shellHoverBg,
+			"padding": []int{4, 6}, "radius": 6, "fontSize": 13, "gap": 0, "align": "center", "justify": "center",
+		},
+		Bind: map[string]string{"color": "signal:theme.muted"},
+	}
+	if command != "" {
+		node.On = map[string]uidesc.CommandRef{
+			"click": {Command: command, Args: args},
+		}
+	}
+	node.Children = []uidesc.DescNode{iconNode(id+"-icon", iconName, 14, shellTextMuted, "signal:theme.muted")}
+	return node
+}
+
+func newSessionButton() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeButton,
+		ID:   "shell-new-session-button",
+		Props: map[string]any{
+			"text": "", "label": "New Session", "bg": shellPanelBg, "color": shellText,
+			"padding": []int{9, 10}, "radius": 10, "width": shellContentWidth, "fontSize": 13,
+			"gap": 8, "align": "center", "justify": "center",
+		},
+		Bind: map[string]string{"bg": "signal:theme.panel_bg", "color": "signal:theme.text"},
+		On: map[string]uidesc.CommandRef{
+			"click": {Command: "session.new"},
+		},
+		Children: []uidesc.DescNode{
+			iconNode("shell-new-session-icon", "plus", 14, shellText, "signal:theme.text"),
+			{
+				Type:  uidesc.TypeText,
+				ID:    "shell-new-session-label",
+				Props: map[string]any{"text": "New Session", "color": shellText, "fontSize": 13},
+				Bind:  map[string]string{"color": "signal:theme.text"},
+			},
+		},
+	}
+}
+
+func navButton(id, iconName, label string) uidesc.DescNode {
 	return uidesc.DescNode{
 		Type: uidesc.TypeButton,
 		ID:   id,
 		Props: map[string]any{
-			"text": label, "bg": shellSidebarBg, "color": shellText,
-			"padding": []int{8, 10}, "radius": 8, "width": 216, "fontSize": 13,
+			"text": "", "label": label, "color": shellText, "plain": true, "hoverBg": shellHoverBg,
+			"padding": []int{7, 8}, "radius": 8, "width": shellContentWidth, "fontSize": 13,
+			"gap": 9, "align": "center", "justify": "start",
 		},
-		Bind: map[string]string{"bg": "signal:theme.sidebar_bg", "color": "signal:theme.text"},
+		Bind: map[string]string{"color": "signal:theme.text"},
+		Children: []uidesc.DescNode{
+			iconNode(id+"-icon", iconName, 15, shellTextMuted, "signal:theme.muted"),
+			{
+				Type:  uidesc.TypeText,
+				ID:    id + "-label",
+				Props: map[string]any{"text": label, "color": shellText, "fontSize": 13},
+				Bind:  map[string]string{"color": "signal:theme.text"},
+			},
+		},
 	}
 }
 
@@ -397,7 +682,7 @@ func workspaceHeaderRow() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type:  uidesc.TypeRow,
 		ID:    "shell-workspace-header",
-		Props: map[string]any{"gap": 6, "align": "center", "padding": []int{2, 2}},
+		Props: map[string]any{"gap": 2, "align": "center", "padding": []int{3, 2}},
 		Children: []uidesc.DescNode{
 			{
 				Type:  uidesc.TypeText,
@@ -405,50 +690,303 @@ func workspaceHeaderRow() uidesc.DescNode {
 				Props: map[string]any{"text": "Workspace", "color": shellTextMuted, "fontSize": 11, "flex": 1},
 				Bind:  map[string]string{"color": "signal:theme.muted"},
 			},
-			{Type: uidesc.TypeText, ID: "shell-workspace-actions", Props: map[string]any{"text": "⌕  ≡  ＋", "color": shellTextMuted, "fontSize": 12}},
+			iconButton("shell-workspace-search-button", "search", "Search sessions", "shell.search.toggle", nil),
+			iconButton("shell-workspace-order-button", "sort", "Order workspaces and sessions", "shell.order.toggle", nil),
+			iconButton("shell-workspace-add-button", "folder-plus", "Add workspace", "workspace.add", nil),
 		},
 	}
 }
 
-func workspaceFolderRow(id, label string) uidesc.DescNode {
+func searchRow() uidesc.DescNode {
 	return uidesc.DescNode{
-		Type:  uidesc.TypeRow,
-		ID:    id,
-		Props: map[string]any{"gap": 6, "align": "center", "padding": []int{5, 5}},
-		Children: []uidesc.DescNode{
-			{Type: uidesc.TypeText, ID: id + "-chevron", Props: map[string]any{"text": "▸", "color": shellTextMuted, "fontSize": 10}},
-			{Type: uidesc.TypeText, ID: id + "-label", Props: map[string]any{"text": label, "color": "#cfcfcf", "fontSize": 13}},
-		},
-	}
-}
-
-func sessionItem() uidesc.DescNode {
-	return uidesc.DescNode{
-		Type:  uidesc.TypeColumn,
-		ID:    "shell-session-item",
-		Props: map[string]any{"gap": 2},
+		Type: uidesc.TypeShow,
+		ID:   "shell-search-show",
+		Bind: map[string]string{"when": "signal:shell.search_open"},
 		Children: []uidesc.DescNode{
 			{
-				Type: uidesc.TypeButton,
-				ID:   "shell-session-button",
+				Type: uidesc.TypeTextInput,
+				ID:   "shell-session-search",
 				Props: map[string]any{
-					"text": "", "bg": shellSidebarBg, "color": shellText,
-					"padding": []int{8, 8}, "radius": 8, "width": 216, "fontSize": 13, "align": "start",
+					"placeholder": "Search sessions...", "label": "Session search input",
+					"bg": shellPanelBg, "color": shellText, "fontSize": 12,
+					"padding": []int{6, 8}, "radius": 8, "width": shellContentWidth,
 				},
 				Bind: map[string]string{
-					"text":  "item:title",
-					"bg":    "item:bg",
-					"color": "item:color",
+					"value": "signal:shell.search_query",
+					"bg":    "signal:theme.panel_bg",
+					"color": "signal:theme.text",
 				},
 				On: map[string]uidesc.CommandRef{
-					"click": {Command: "session.switch", Args: []any{"item:id"}},
+					"submit": {Command: "shell.search.submit"},
+				},
+			},
+		},
+	}
+}
+
+func orderMenu() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeShow,
+		ID:   "shell-order-menu-show",
+		Bind: map[string]string{"when": "signal:shell.order_menu_open"},
+		Children: []uidesc.DescNode{
+			{
+				Type:  uidesc.TypeColumn,
+				ID:    "shell-order-menu",
+				Props: map[string]any{"bg": shellPanelBg, "padding": 4, "gap": 2, "radius": 8, "border": 1, "borderColor": shellBorder, "width": shellContentWidth},
+				Bind:  map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+				Children: []uidesc.DescNode{
+					orderOptionRow("workspace", "By workspace", "signal:shell.order_workspace_selected"),
+					orderOptionRow("tree", "Folder tree", "signal:shell.order_tree_selected"),
+					orderOptionRow("recent", "Recent sessions", "signal:shell.order_recent_selected"),
+				},
+			},
+		},
+	}
+}
+
+func orderOptionRow(mode, label, selectedSignal string) uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeRow,
+		ID:    "shell-order-option-" + mode,
+		Props: map[string]any{"gap": 4, "align": "center"},
+		Children: []uidesc.DescNode{
+			{
+				Type:  uidesc.TypeBox,
+				ID:    "shell-order-option-" + mode + "-check",
+				Props: map[string]any{"width": 14, "height": 14},
+				Children: []uidesc.DescNode{
+					{
+						Type: uidesc.TypeShow,
+						ID:   "shell-order-option-" + mode + "-selected",
+						Bind: map[string]string{"when": selectedSignal},
+						Children: []uidesc.DescNode{
+							iconNode("shell-order-option-"+mode+"-check-icon", "check", 12, shellAccent, "signal:theme.accent"),
+						},
+					},
 				},
 			},
 			{
+				Type: uidesc.TypeButton,
+				ID:   "shell-order-option-" + mode + "-button",
+				Props: map[string]any{
+					"text": label, "label": label, "color": shellText, "plain": true, "hoverBg": shellHoverBg,
+					"padding": []int{4, 6}, "radius": 5, "fontSize": 12, "flex": 1, "align": "start",
+				},
+				Bind: map[string]string{"color": "signal:theme.text"},
+				On: map[string]uidesc.CommandRef{
+					"click": {Command: "shell.order.set", Args: []any{mode}},
+				},
+			},
+		},
+	}
+}
+
+func sidebarViewRow() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeColumn,
+		ID:    "shell-view-row",
+		Props: map[string]any{"gap": 1},
+		Children: []uidesc.DescNode{
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-view-workspace-show",
+				Bind: map[string]string{"when": "item:is_workspace"},
+				Children: []uidesc.DescNode{
+					workspaceViewRow(),
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-view-session-show",
+				Bind: map[string]string{"when": "item:is_session"},
+				Children: []uidesc.DescNode{
+					sessionItemContent(),
+				},
+			},
+		},
+	}
+}
+
+func sessionItemContent() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeColumn,
+		ID:    "shell-session-item-content",
+		Props: map[string]any{"gap": 2},
+		Children: []uidesc.DescNode{
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-session-normal-show",
+				Bind: map[string]string{"when": "item:show_session_row"},
+				Children: []uidesc.DescNode{
+					sessionViewRow(),
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-session-rename-show",
+				Bind: map[string]string{"when": "item:rename_open"},
+				Children: []uidesc.DescNode{
+					sessionRenameRow(),
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-session-options-menu-show",
+				Bind: map[string]string{"when": "item:options_open"},
+				Children: []uidesc.DescNode{
+					sessionOptionsMenu(),
+				},
+			},
+		},
+	}
+}
+
+func sessionRenameRow() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeRow,
+		ID:    "shell-session-rename-row",
+		Props: map[string]any{"gap": 6, "align": "center", "width": shellContentWidth},
+		Children: []uidesc.DescNode{
+			{Type: uidesc.TypeBox, ID: "shell-session-rename-indent", Props: map[string]any{"width": 0}, Bind: map[string]string{"width": "item:indent"}},
+			{
+				Type: uidesc.TypeTextInput,
+				ID:   "shell-session-rename-input",
+				Props: map[string]any{
+					"placeholder": "Session name", "label": "Rename session input",
+					"bg": shellPanelBg, "color": shellText, "fontSize": 12,
+					"padding": []int{5, 8}, "radius": 6, "flex": 1,
+				},
+				Bind: map[string]string{
+					"value": "signal:shell.session_rename_value",
+					"bg":    "signal:theme.panel_bg",
+					"color": "signal:theme.text",
+				},
+				On: map[string]uidesc.CommandRef{
+					"submit": {Command: "shell.session.rename.submit", Args: []any{"item:id"}},
+				},
+			},
+		},
+	}
+}
+
+func sessionOptionsMenu() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeColumn,
+		ID:   "shell-session-options-menu",
+		Props: map[string]any{
+			"overlay": true, "anchorKey": "options",
+			"attachAt": "bottom-end", "attachSelf": "top-end", "margin": []int{4, 0, 0, 0},
+			"bg": shellPanelBg, "padding": 4, "gap": 2, "radius": 8, "border": 1, "borderColor": shellBorder, "width": 180,
+		},
+		Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+		Children: []uidesc.DescNode{
+			sessionOptionButton("shell-session-option-rename", "edit", "Rename session", "shell.session.rename.start", []any{"item:id", "item:title"}),
+			sessionOptionButton("shell-session-option-copy", "copy", "Copy session ID", "shell.session.copy_id", []any{"item:id"}),
+			sessionOptionButton("shell-session-option-archive", "archive", "Archive session", "shell.session.archive", []any{"item:id"}),
+		},
+	}
+}
+
+func sessionOptionButton(id, iconName, label, command string, args []any) uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeButton,
+		ID:   id,
+		Props: map[string]any{
+			"text": "", "label": label, "color": shellText, "plain": true, "hoverBg": shellHoverBg,
+			"padding": []int{5, 7}, "radius": 5, "fontSize": 12, "gap": 8, "align": "center", "justify": "start",
+		},
+		Bind: map[string]string{"color": "signal:theme.text"},
+		On: map[string]uidesc.CommandRef{
+			"click": {Command: command, Args: args},
+		},
+		Children: []uidesc.DescNode{
+			iconNode(id+"-icon", iconName, 14, shellTextMuted, "signal:theme.muted"),
+			{
 				Type:  uidesc.TypeText,
-				ID:    "shell-session-status",
+				ID:    id + "-label",
+				Props: map[string]any{"text": label, "color": shellText, "fontSize": 12},
+				Bind:  map[string]string{"color": "signal:theme.text"},
+			},
+		},
+	}
+}
+
+func workspaceViewRow() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeButton,
+		ID:   "shell-workspace-row-button",
+		Props: map[string]any{
+			"text": "", "label": "", "color": shellText, "plain": true, "hoverBg": shellHoverBg,
+			"padding": []int{5, 6}, "radius": 6, "width": shellContentWidth, "fontSize": 12,
+			"gap": 6, "align": "center", "justify": "start",
+		},
+		Bind: map[string]string{"bg": "item:bg", "color": "item:color"},
+		On: map[string]uidesc.CommandRef{
+			"click": {Command: "workspace.select", Args: []any{"item:path"}},
+		},
+		Children: []uidesc.DescNode{
+			{Type: uidesc.TypeBox, ID: "shell-workspace-row-indent", Props: map[string]any{"width": 0}, Bind: map[string]string{"width": "item:indent"}},
+			iconNode("shell-workspace-row-icon", "folder", 14, shellTextMuted, "item:icon_color"),
+			{
+				Type:  uidesc.TypeText,
+				ID:    "shell-workspace-row-title",
+				Props: map[string]any{"text": "", "color": "#c2c2c2", "fontSize": 12, "flex": 1},
+				Bind:  map[string]string{"text": "item:title", "color": "item:color"},
+			},
+		},
+	}
+}
+
+func sessionViewRow() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeButton,
+		ID:   "shell-session-button",
+		Props: map[string]any{
+			"text": "", "label": "", "color": shellText, "plain": true, "hoverable": true, "hoverBg": shellHoverBg,
+			"padding": []int{5, 8}, "radius": 6, "width": shellContentWidth, "fontSize": 12,
+			"gap": 6, "align": "center", "justify": "start",
+		},
+		Bind: map[string]string{"bg": "item:bg", "color": "item:color"},
+		On: map[string]uidesc.CommandRef{
+			"click": {Command: "session.switch", Args: []any{"item:id"}},
+		},
+		Children: []uidesc.DescNode{
+			{Type: uidesc.TypeBox, ID: "shell-session-indent", Props: map[string]any{"width": 0}, Bind: map[string]string{"width": "item:indent"}},
+			{
+				Type:  uidesc.TypeText,
+				ID:    "shell-session-title",
+				Props: map[string]any{"text": "", "color": "#c2c2c2", "fontSize": 12, "flex": 1},
+				Bind:  map[string]string{"text": "item:title", "color": "item:color"},
+			},
+			{
+				Type:  uidesc.TypeText,
+				ID:    "shell-session-time",
 				Props: map[string]any{"text": "", "color": shellTextMuted, "fontSize": 10},
-				Bind:  map[string]string{"text": "item:status_label"},
+				Bind:  map[string]string{"text": "item:updated_label"},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-session-options-button-show",
+				Bind: map[string]string{"when": "or:hover|item:options_open"},
+				Children: []uidesc.DescNode{
+					{
+						Type: uidesc.TypeButton,
+						ID:   "shell-session-options-button",
+						Props: map[string]any{
+							"text": "", "label": "Session options", "color": shellTextMuted, "plain": true, "hoverBg": shellSelectedBg,
+							"anchorKey": "options",
+							"padding":   []int{2, 4}, "radius": 4, "fontSize": 12, "gap": 0, "align": "center", "justify": "center",
+						},
+						Bind: map[string]string{"color": "signal:theme.muted"},
+						On: map[string]uidesc.CommandRef{
+							"click": {Command: "shell.session.options.toggle", Args: []any{"item:id"}},
+						},
+						Children: []uidesc.DescNode{
+							iconNode("shell-session-options-button-icon", "more", 14, shellTextMuted, "signal:theme.muted"),
+						},
+					},
+				},
 			},
 		},
 	}

@@ -50,6 +50,37 @@ func main() {
 	}
 	h := host.New()
 	h.SetStateRoot(home)
+
+	var winMu sync.Mutex
+	var win *gom.Window
+	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		if title == "" {
+			title = "Select workspace folder"
+		}
+		winMu.Lock()
+		parent := win
+		winMu.Unlock()
+		paths, err := gom.Dialog.Open(gom.OpenDialogOptions{
+			Parent:            parent,
+			Title:             title,
+			DefaultPath:       defaultPath,
+			ButtonLabel:       "Select",
+			Directory:         true,
+			Multiple:          false,
+			CreateDirectories: true,
+		})
+		if err != nil {
+			return "", false, err
+		}
+		if len(paths) == 0 {
+			return "", false, nil
+		}
+		return paths[0], true, nil
+	})
+	h.SetClipboardWriter(func(text string) error {
+		gom.Clipboard.WriteText(text)
+		return nil
+	})
 	l := loader.New(root, h)
 
 	if _, err := l.LoadCorePlugins(coreplugins.Core); err != nil {
@@ -132,8 +163,6 @@ func main() {
 
 	r := renderer.New(h)
 
-	var winMu sync.Mutex
-	var win *gom.Window
 	invalidateCh := make(chan struct{}, 1)
 	go func() {
 		for range invalidateCh {

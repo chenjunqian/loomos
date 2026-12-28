@@ -231,9 +231,18 @@ func nodeWithChildren(node uidesc.DescNode, children []uidesc.DescNode) uidesc.D
 }
 
 type bindContext struct {
-	item    any
-	hasItem bool
-	index   int
+	item     any
+	hasItem  bool
+	index    int
+	hovered  bool
+	hasHover bool
+	anchors  map[string]ui.Element
+}
+
+func (bc bindContext) withHover(hovered bool) bindContext {
+	bc.hovered = hovered
+	bc.hasHover = true
+	return bc
 }
 
 func (r *Renderer) renderChildren(c *ui.Context, nodes []uidesc.DescNode, bc bindContext, path string) {
@@ -250,6 +259,10 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 	}
 	switch node.Type {
 	case uidesc.TypeColumn:
+		if overlay, _ := node.Props["overlay"].(bool); overlay {
+			r.renderOverlayColumn(c, node, bc, path)
+			return
+		}
 		el := r.applyStyle(ui.Column(cc), node, bc)
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
@@ -277,11 +290,9 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 		text := r.textValue(node, bc)
 		r.applyStyle(ui.Text(cc, text), node, bc)
 	case uidesc.TypeButton:
-		label := r.textValue(node, bc)
-		el := r.applyStyle(ui.Button(cc, label), node, bc)
-		if el.Clicked() {
-			r.runCommand(c, node.On["click"], bc)
-		}
+		r.renderButton(c, cc, node, bc, path)
+	case uidesc.TypeIcon:
+		r.renderIcon(cc, node, bc)
 	case uidesc.TypeTextInput:
 		r.renderTextInput(cc, node, bc, path)
 	case uidesc.TypeShow:
@@ -291,7 +302,7 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 	case uidesc.TypeFor:
 		items := r.itemsValue(node, bc)
 		for i, item := range items {
-			childBC := bindContext{item: item, hasItem: true, index: i}
+			childBC := bindContext{item: item, hasItem: true, index: i, anchors: map[string]ui.Element{}}
 			childPath := fmt.Sprintf("%s[%d]", path, i)
 			r.renderChildren(c, node.Children, childBC, childPath)
 		}
@@ -302,6 +313,129 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 		// Validated trees never reach this branch.
 		r.applyStyle(ui.Text(cc, "Unsupported node: "+node.Type), node, bc)
 	}
+}
+
+func (r *Renderer) renderButton(c *ui.Context, cc *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	label := r.textValue(node, bc)
+	plain, _ := node.Props["plain"].(bool)
+	hoverable, _ := node.Props["hoverable"].(bool)
+	var el ui.Element
+	if plain {
+		el = ui.ButtonBase(cc)
+	} else {
+		el = ui.Button(cc, label)
+	}
+	el = r.applyStyle(el, node, bc)
+	hovered := false
+	if plain || hoverable {
+		hovered = el.Hovered()
+	}
+	if plain && hovered && !r.hasResolvedBackground(node, bc) {
+		if hover := propString(node.Props, "hoverBg"); hover != "" {
+			if color, ok := safeHex(hover); ok {
+				el = el.Background(color)
+			}
+		}
+	}
+	childBC := bc
+	if hoverable {
+		childBC = bc.withHover(hovered)
+	}
+	if len(node.Children) > 0 {
+		el.Children(func() {
+			r.renderChildren(c, node.Children, childBC, path)
+		})
+	} else if plain && label != "" {
+		el.Children(func() {
+			r.applyStyle(ui.Text(cc, label), node, bc)
+		})
+	}
+	if anchorKey := propString(node.Props, "anchorKey"); anchorKey != "" && bc.anchors != nil {
+		bc.anchors[anchorKey] = el
+	}
+	if el.Clicked() {
+		r.runCommand(c, node.On["click"], bc)
+	}
+}
+
+func (r *Renderer) renderOverlayColumn(c *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	anchorKey := propString(node.Props, "anchorKey")
+	var anchor ui.Element
+	if bc.anchors != nil {
+		anchor = bc.anchors[anchorKey]
+	}
+	ui.Overlay(c, func() {
+		cc := c
+		if key := nodeKey(node, path); key != "" {
+			cc = c.Key(key)
+		}
+		el := r.applyStyle(ui.Column(cc), node, bc)
+		if anchor.Valid() {
+			at := parseAnchor(propString(node.Props, "attachAt"), ui.AnchorBottomEnd)
+			self := parseAnchor(propString(node.Props, "attachSelf"), ui.AnchorTopEnd)
+			el = el.AttachTo(anchor, at, self)
+		}
+		el.Children(func() {
+			r.renderChildren(c, node.Children, bc, path)
+		})
+	})
+}
+
+func parseAnchor(s string, fallback ui.Anchor) ui.Anchor {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "top-left":
+		return ui.AnchorTopLeft
+	case "top":
+		return ui.AnchorTop
+	case "top-right":
+		return ui.AnchorTopRight
+	case "top-start":
+		return ui.AnchorTopStart
+	case "top-end":
+		return ui.AnchorTopEnd
+	case "bottom-left":
+		return ui.AnchorBottomLeft
+	case "bottom":
+		return ui.AnchorBottom
+	case "bottom-right":
+		return ui.AnchorBottomRight
+	case "bottom-start":
+		return ui.AnchorBottomStart
+	case "bottom-end":
+		return ui.AnchorBottomEnd
+	case "center":
+		return ui.AnchorCenter
+	case "left":
+		return ui.AnchorLeft
+	case "right":
+		return ui.AnchorRight
+	default:
+		return fallback
+	}
+}
+
+func (r *Renderer) hasResolvedBackground(node uidesc.DescNode, bc bindContext) bool {
+	if expr, ok := node.Bind["bg"]; ok {
+		if v, found := r.resolveBinding(expr, bc); found && strings.TrimSpace(stringify(v)) != "" {
+			return true
+		}
+	}
+	return strings.TrimSpace(propString(node.Props, "bg")) != ""
+}
+
+func (r *Renderer) renderIcon(c *ui.Context, node uidesc.DescNode, bc bindContext) {
+	name := propString(node.Props, "name")
+	if expr, ok := node.Bind["name"]; ok {
+		if v, found := r.resolveBinding(expr, bc); found {
+			name = stringify(v)
+		}
+	}
+	icon := iconByName(name)
+	if icon == nil {
+		r.applyStyle(ui.Text(c, "•"), node, bc)
+		return
+	}
+	r.applyStyle(ui.Icon(c, icon), node, bc)
 }
 
 func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
@@ -329,11 +463,6 @@ func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindC
 	if placeholder := propString(node.Props, "placeholder"); placeholder != "" {
 		el.Placeholder(placeholder)
 	}
-	if el.Submitted() {
-		if ref, ok := node.On["submit"]; ok {
-			r.runCommand(c, ref, bc)
-		}
-	}
 	if r.host != nil && signalName != "" {
 		current, ok := r.host.SignalValue(signalName)
 		curString := ""
@@ -342,6 +471,11 @@ func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindC
 		}
 		if *buf != curString {
 			_ = r.host.SetSignalValue(signalName, *buf)
+		}
+	}
+	if el.Submitted() {
+		if ref, ok := node.On["submit"]; ok {
+			r.runCommand(c, ref, bc)
 		}
 	}
 }
@@ -493,6 +627,26 @@ func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
 	if expr == "index" {
 		return bc.index, true
 	}
+	if expr == "hover" {
+		if bc.hasHover {
+			return bc.hovered, true
+		}
+		return false, false
+	}
+	if strings.HasPrefix(expr, "or:") {
+		resolved := false
+		for _, part := range strings.Split(strings.TrimPrefix(expr, "or:"), "|") {
+			v, ok := r.resolveBinding(strings.TrimSpace(part), bc)
+			if !ok {
+				continue
+			}
+			resolved = true
+			if truthy(v) {
+				return true, true
+			}
+		}
+		return false, resolved
+	}
 	if strings.HasPrefix(expr, "signal:") {
 		if r.host == nil {
 			return nil, false
@@ -616,6 +770,11 @@ func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContex
 		el = el.Padding(v)
 	} else if nums, ok := propNumbers(props, "padding"); ok {
 		el = el.Padding(nums...)
+	}
+	if v, ok := propNumber(props, "margin"); ok {
+		el = el.Margin(v)
+	} else if nums, ok := propNumbers(props, "margin"); ok {
+		el = el.Margin(nums...)
 	}
 	if v, ok := propNumber(props, "gap"); ok {
 		el = el.Gap(v)

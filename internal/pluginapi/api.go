@@ -74,6 +74,10 @@ type HostAPI interface {
 	Command(name string, handler CommandHandler) Disposer
 	ExecCommand(ctx context.Context, name string, args []any) (any, error)
 
+	// PickFolder opens the host's native folder chooser and returns the
+	// selected path. The bool is false when the user cancels.
+	PickFolder(ctx context.Context, title string, defaultPath string) (string, bool, error)
+
 	On(event string, handler func(payload any)) Disposer
 	Emit(event string, payload any)
 

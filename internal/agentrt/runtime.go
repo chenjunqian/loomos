@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,9 @@ type Runtime struct {
 	mu                sync.Mutex
 	sessions          map[string]*sessionState
 	activeID          string
+	workspace         string
+	workspaces        []string
+	workspaceMu       sync.Mutex
 	dirty             map[string]bool
 	flushTimer        *time.Timer
 	closed            bool
@@ -117,7 +121,8 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 	}
 	r.loadIndex()
 	if h != nil {
-		h.SetSignalValueIfExists("sessions.list", r.projectSessions())
+		r.projectSessionSignals()
+		r.projectWorkspace()
 		r.flushActiveMeta()
 	}
 	return r
@@ -135,6 +140,8 @@ func clampInt(v, lo, hi int) int {
 
 func (r *Runtime) registerSignals() {
 	r.host.EnsureSignal("sessions.list", []any{})
+	r.host.EnsureSignal("sessions.view", []any{})
+	r.host.EnsureSignal("sessions.view_empty", false)
 	r.host.EnsureSignal("agent.timeline", []any{})
 	r.host.EnsureSignal("agent.has_earlier", false)
 	r.host.EnsureSignal("agent.active.status", "idle")
@@ -148,6 +155,8 @@ func (r *Runtime) registerSignals() {
 	r.host.EnsureSignal("agent.adapters", []any{})
 	r.host.EnsureSignal("agent.plan", []any{})
 	r.host.EnsureSignal("agent.running", false)
+	r.host.EnsureSignal("workspace.active", "")
+	r.host.EnsureSignal("workspace.active_name", "")
 }
 
 func (r *Runtime) registerCommands() {
@@ -163,8 +172,14 @@ func (r *Runtime) registerCommands() {
 		{"session.set_adapter", r.cmdSetAdapter},
 		{"session.set_option", r.cmdSetOption},
 		{"session.delete", r.cmdDeleteSession},
+		{"session.rename", r.cmdRenameSession},
+		{"session.archive", r.cmdArchiveSession},
+		{"session.copy_id", r.cmdCopySessionID},
 		{"session.search", r.cmdSearch},
+		{"session.view.refresh", r.cmdRefreshSessionView},
 		{"session.load_earlier", r.cmdLoadEarlier},
+		{"workspace.add", r.cmdAddWorkspace},
+		{"workspace.select", r.cmdSelectWorkspace},
 		{"interaction.reply", r.cmdInteractionReply},
 		{"tool.expand", r.cmdToolExpand},
 	}
@@ -211,6 +226,9 @@ func (r *Runtime) loadIndex() {
 		}
 		if rec.Status != status {
 			rec.Status = status
+		}
+		if rec.CWD != "" {
+			r.addWorkspaceLocked(rec.CWD)
 		}
 		st := &sessionState{
 			rec:       cloneRecord(rec),
@@ -378,6 +396,127 @@ func (r *Runtime) adapterFor(id string) (host.RegisteredAdapter, error) {
 	return reg, nil
 }
 
+// ActiveWorkspace returns the folder currently selected as the workspace, or
+// the empty string when no workspace has been selected yet.
+func (r *Runtime) ActiveWorkspace() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.workspace
+}
+
+func normalizeWorkspacePath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	return filepath.Clean(path)
+}
+
+func (r *Runtime) addWorkspaceLocked(path string) bool {
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return false
+	}
+	for _, ws := range r.workspaces {
+		if ws == path {
+			return false
+		}
+	}
+	r.workspaces = append(r.workspaces, path)
+	return true
+}
+
+// AddWorkspace records path in the workspace list. It returns true when the
+// workspace was not already known.
+func (r *Runtime) AddWorkspace(path string) bool {
+	r.mu.Lock()
+	added := r.addWorkspaceLocked(path)
+	r.mu.Unlock()
+	if added {
+		r.projectSessionSignals()
+	}
+	return added
+}
+
+// Workspaces returns a copy of the known workspace paths.
+func (r *Runtime) Workspaces() []string {
+	r.mu.Lock()
+	out := append([]string(nil), r.workspaces...)
+	r.mu.Unlock()
+	return out
+}
+
+// SetWorkspace selects path as the active workspace and projects it to the UI.
+func (r *Runtime) SetWorkspace(path string) {
+	r.mu.Lock()
+	r.workspace = normalizeWorkspacePath(path)
+	r.mu.Unlock()
+	r.projectWorkspace()
+	r.projectSessionSignals()
+}
+
+func (r *Runtime) projectWorkspace() {
+	if r.host == nil {
+		return
+	}
+	path := r.ActiveWorkspace()
+	r.host.SetSignalValueIfExists("workspace.active", path)
+	r.host.SetSignalValueIfExists("workspace.active_name", workspaceName(path))
+}
+
+func workspaceName(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	base := filepath.Base(cleaned)
+	if base == "." || base == string(filepath.Separator) || base == "" {
+		return cleaned
+	}
+	return base
+}
+
+// EnsureWorkspace returns the active workspace, opening the host's native
+// folder chooser when none has been selected. It returns ("", nil) when the
+// user cancels the chooser.
+func (r *Runtime) EnsureWorkspace(ctx context.Context) (string, error) {
+	r.workspaceMu.Lock()
+	defer r.workspaceMu.Unlock()
+	if ws := r.ActiveWorkspace(); ws != "" {
+		return ws, nil
+	}
+	if r.host == nil {
+		return "", fmt.Errorf("workspace selection requires a host")
+	}
+	return r.pickWorkspace(ctx)
+}
+
+// PickWorkspace always opens the folder chooser, adds the selected folder to
+// the workspace list and makes it active. It returns ("", nil) on cancel.
+func (r *Runtime) PickWorkspace(ctx context.Context) (string, error) {
+	r.workspaceMu.Lock()
+	defer r.workspaceMu.Unlock()
+	return r.pickWorkspace(ctx)
+}
+
+func (r *Runtime) pickWorkspace(ctx context.Context) (string, error) {
+	if r.host == nil {
+		return "", fmt.Errorf("workspace selection requires a host")
+	}
+	path, ok, err := r.host.PickFolder(ctx, "Select workspace folder", "")
+	if err != nil {
+		return "", err
+	}
+	path = normalizeWorkspacePath(path)
+	if !ok || path == "" {
+		return "", nil
+	}
+	r.AddWorkspace(path)
+	r.SetWorkspace(path)
+	return path, nil
+}
+
 // NewSession creates a new local session record and makes it active.
 func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRecord, error) {
 	if adapterID == "" {
@@ -387,10 +526,14 @@ func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRec
 	if title == "" {
 		title = "New session"
 	}
+	workspace := workspaceName(cwd)
+	if workspace == "" {
+		workspace = "Default workspace"
+	}
 	rec := pluginapi.SessionRecord{
 		ID:        r.nextID("ls_"),
 		Title:     title,
-		Workspace: "Default workspace",
+		Workspace: workspace,
 		CWD:       cwd,
 		AdapterID: adapterID,
 		Status:    "idle",
@@ -477,6 +620,64 @@ func (r *Runtime) ListSessions() []pluginapi.SessionRecord {
 		return out[i].ID < out[j].ID
 	})
 	return out
+}
+
+// RenameSession changes a session's title and persists the index.
+func (r *Runtime) RenameSession(sessionID, title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return fmt.Errorf("session title must not be empty")
+	}
+	st, err := r.getSession(sessionID)
+	if err != nil {
+		return err
+	}
+	st.mu.Lock()
+	st.rec.Title = title
+	st.mu.Unlock()
+	r.persistIndex()
+	r.flushActiveMeta()
+	if r.host != nil {
+		r.host.Emit("session.renamed", map[string]any{"session_id": sessionID, "title": title})
+	}
+	return nil
+}
+
+// ArchiveSession marks a session archived so it no longer appears in the
+// sidebar view. The session record remains in the ledger.
+func (r *Runtime) ArchiveSession(sessionID string) error {
+	st, err := r.getSession(sessionID)
+	if err != nil {
+		return err
+	}
+	st.mu.Lock()
+	if st.rec.Meta == nil {
+		st.rec.Meta = map[string]any{}
+	}
+	st.rec.Meta["archived"] = true
+	st.mu.Unlock()
+	r.mu.Lock()
+	if r.activeID == sessionID {
+		r.activeID = ""
+	}
+	r.mu.Unlock()
+	st.openMu.Lock()
+	st.mu.Lock()
+	adapter := st.adapter
+	open := st.open
+	st.open = false
+	st.adapter = nil
+	st.mu.Unlock()
+	if open && adapter != nil {
+		_ = adapter.CloseSession(context.Background(), sessionID)
+	}
+	st.openMu.Unlock()
+	r.persistIndex()
+	r.flushActiveMeta()
+	if r.host != nil {
+		r.host.Emit("session.archived", map[string]any{"session_id": sessionID})
+	}
+	return nil
 }
 
 // DeleteSession removes a session from memory and storage.
@@ -1312,9 +1513,15 @@ func (r *Runtime) cmdNewSession(ctx context.Context, args []any) (any, error) {
 		}
 	}
 	if cwd == "" {
-		if wd, err := osGetwd(); err == nil {
-			cwd = wd
+		ws, err := r.EnsureWorkspace(ctx)
+		if err != nil {
+			return nil, err
 		}
+		if ws == "" {
+			// The user dismissed the folder chooser; do not create a session.
+			return nil, nil
+		}
+		cwd = ws
 	}
 	rec, err := r.NewSession(title, cwd, adapterID)
 	if err != nil {
@@ -1410,6 +1617,49 @@ func (r *Runtime) cmdDeleteSession(ctx context.Context, args []any) (any, error)
 	return nil, nil
 }
 
+func (r *Runtime) cmdRenameSession(ctx context.Context, args []any) (any, error) {
+	if len(args) < 2 {
+		return nil, fmt.Errorf("session.rename requires [session_id, title]")
+	}
+	id, _ := args[0].(string)
+	title, _ := args[1].(string)
+	if err := r.RenameSession(id, title); err != nil {
+		return nil, err
+	}
+	return strings.TrimSpace(title), nil
+}
+
+func (r *Runtime) cmdArchiveSession(ctx context.Context, args []any) (any, error) {
+	if len(args) == 0 {
+		return nil, fmt.Errorf("session.archive requires a session id")
+	}
+	id, _ := args[0].(string)
+	if err := r.ArchiveSession(id); err != nil {
+		return nil, err
+	}
+	return id, nil
+}
+
+func (r *Runtime) cmdCopySessionID(ctx context.Context, args []any) (any, error) {
+	if len(args) == 0 {
+		return nil, fmt.Errorf("session.copy_id requires a session id")
+	}
+	id, _ := args[0].(string)
+	if id == "" {
+		return nil, fmt.Errorf("session.copy_id requires a session id")
+	}
+	if _, err := r.getSession(id); err != nil {
+		return nil, err
+	}
+	if r.host == nil {
+		return nil, fmt.Errorf("clipboard requires a host")
+	}
+	if err := r.host.WriteClipboard(id); err != nil {
+		return nil, err
+	}
+	return id, nil
+}
+
 func (r *Runtime) cmdSearch(ctx context.Context, args []any) (any, error) {
 	query := ""
 	limit := 20
@@ -1430,6 +1680,29 @@ func (r *Runtime) cmdSearch(ctx context.Context, args []any) (any, error) {
 		out[i] = map[string]any{"session_id": hit.SessionID, "title": hit.Title, "snippet": hit.Snippet, "score": hit.Score}
 	}
 	return out, nil
+}
+
+func (r *Runtime) cmdRefreshSessionView(ctx context.Context, args []any) (any, error) {
+	r.projectSessionSignals()
+	return nil, nil
+}
+
+func (r *Runtime) cmdAddWorkspace(ctx context.Context, args []any) (any, error) {
+	return r.PickWorkspace(ctx)
+}
+
+func (r *Runtime) cmdSelectWorkspace(ctx context.Context, args []any) (any, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	path, _ := args[0].(string)
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return nil, nil
+	}
+	r.AddWorkspace(path)
+	r.SetWorkspace(path)
+	return path, nil
 }
 
 func (r *Runtime) cmdLoadEarlier(ctx context.Context, args []any) (any, error) {

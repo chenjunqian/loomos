@@ -1,6 +1,8 @@
 package host
 
 import (
+	"context"
+	"fmt"
 	"sort"
 	"sync"
 
@@ -303,6 +305,46 @@ func (h *Host) RegisterCommand(name string, handler pluginapi.CommandHandler) pl
 	return func() {
 		once.Do(func() { h.removeCommand(name, entry) })
 	}
+}
+
+// SetFolderPicker installs the native folder chooser used by PickFolder.
+func (h *Host) SetFolderPicker(picker FolderPicker) {
+	h.mu.Lock()
+	h.folderPicker = picker
+	h.mu.Unlock()
+}
+
+// PickFolder opens the configured native folder chooser. It returns
+// ("", false, err) when no picker is installed or the picker fails.
+func (h *Host) PickFolder(ctx context.Context, title, defaultPath string) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.mu.RLock()
+	picker := h.folderPicker
+	h.mu.RUnlock()
+	if picker == nil {
+		return "", false, fmt.Errorf("native folder picker is not available")
+	}
+	return picker(ctx, title, defaultPath)
+}
+
+// SetClipboardWriter installs the host clipboard writer used by WriteClipboard.
+func (h *Host) SetClipboardWriter(writer func(string) error) {
+	h.mu.Lock()
+	h.clipboardWriter = writer
+	h.mu.Unlock()
+}
+
+// WriteClipboard copies text to the host system clipboard.
+func (h *Host) WriteClipboard(text string) error {
+	h.mu.RLock()
+	writer := h.clipboardWriter
+	h.mu.RUnlock()
+	if writer == nil {
+		return fmt.Errorf("clipboard is not available")
+	}
+	return writer(text)
 }
 
 // SetStateRoot configures the root directory used by scoped KV stores.

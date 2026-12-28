@@ -146,6 +146,7 @@ type _loomos_internal_pluginapi_HostAPI struct {
 	WNavigate              func(pageID string)
 	WOn                    func(event string, handler func(payload any)) pluginapi.Disposer
 	WPage                  func(id string, provider pluginapi.PageProvider) pluginapi.Disposer
+	WPickFolder            func(ctx context.Context, title string, defaultPath string) (string, bool, error)
 	WSessionSearchProvider func(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer
 	WSessionStoreProvider  func(priority int, provider pluginapi.SessionStoreProvider) pluginapi.Disposer
 	WSignal                func(name string, initial any) (pluginapi.Signal, pluginapi.Disposer, error)
@@ -174,6 +175,9 @@ func (W _loomos_internal_pluginapi_HostAPI) On(event string, handler func(payloa
 }
 func (W _loomos_internal_pluginapi_HostAPI) Page(id string, provider pluginapi.PageProvider) pluginapi.Disposer {
 	return W.WPage(id, provider)
+}
+func (W _loomos_internal_pluginapi_HostAPI) PickFolder(ctx context.Context, title string, defaultPath string) (string, bool, error) {
+	return W.WPickFolder(ctx, title, defaultPath)
 }
 func (W _loomos_internal_pluginapi_HostAPI) SessionSearchProvider(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer {
 	return W.WSessionSearchProvider(priority, provider)

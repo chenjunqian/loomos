@@ -2,6 +2,7 @@ package agentrt_test
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -92,6 +93,246 @@ func setupRuntime(t *testing.T, adapter pluginapi.AgentAdapter, opts ...agentrt.
 	}
 	t.Cleanup(cleanup)
 	return rt, h, store, cleanup
+}
+
+func TestSessionNewPromptsForWorkspaceOnce(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	dir := t.TempDir()
+	var mu sync.Mutex
+	calls := 0
+	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			return "", false, nil
+		}
+		return dir, true, nil
+	})
+
+	result, err := h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new canceled: %v", err)
+	}
+	if result != nil {
+		t.Fatalf("session.new canceled returned %#v, want nil", result)
+	}
+	if len(rt.ListSessions()) != 0 {
+		t.Fatalf("canceled folder chooser created sessions: %d", len(rt.ListSessions()))
+	}
+
+	result, err = h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new: %v", err)
+	}
+	id, _ := result.(string)
+	if id == "" {
+		t.Fatal("session.new returned no session id")
+	}
+	records := rt.ListSessions()
+	if len(records) != 1 {
+		t.Fatalf("sessions after new = %d, want 1", len(records))
+	}
+	if records[0].CWD != dir {
+		t.Fatalf("session cwd = %q, want %q", records[0].CWD, dir)
+	}
+	if records[0].Workspace != filepath.Base(dir) {
+		t.Fatalf("session workspace = %q, want %q", records[0].Workspace, filepath.Base(dir))
+	}
+	if got, _ := h.SignalValue("workspace.active_name"); got != filepath.Base(dir) {
+		t.Fatalf("workspace.active_name = %#v, want %q", got, filepath.Base(dir))
+	}
+
+	if _, err := h.ExecCommand(context.Background(), "session.new", nil); err != nil {
+		t.Fatalf("second session.new: %v", err)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("folder picker calls = %d, want 2", gotCalls)
+	}
+	for _, rec := range rt.ListSessions() {
+		if rec.CWD != dir {
+			t.Fatalf("reused workspace session cwd = %q, want %q", rec.CWD, dir)
+		}
+	}
+}
+
+func TestSessionViewModesSearchAndWorkspaceAdd(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	if _, err := rt.NewSession("Alpha task", dirA, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.NewSession("Beta task", dirB, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	h.EnsureSignal("shell.order_mode", "workspace")
+	h.EnsureSignal("shell.search_query", "")
+	refresh := func() {
+		t.Helper()
+		if _, err := h.ExecCommand(context.Background(), "session.view.refresh", nil); err != nil {
+			t.Fatalf("session.view.refresh: %v", err)
+		}
+	}
+	view := func() []any {
+		t.Helper()
+		v, ok := h.SignalValue("sessions.view")
+		if !ok {
+			t.Fatal("sessions.view signal missing")
+		}
+		rows, _ := v.([]any)
+		return rows
+	}
+	countRows := func(rows []any) (workspaces, sessions int) {
+		for _, row := range rows {
+			m, _ := row.(map[string]any)
+			if m["is_workspace"] == true {
+				workspaces++
+			}
+			if m["is_session"] == true {
+				sessions++
+			}
+		}
+		return
+	}
+
+	refresh()
+	rows := view()
+	workspaces, sessions := countRows(rows)
+	if workspaces != 2 || sessions != 2 {
+		t.Fatalf("workspace view rows = (%d workspaces, %d sessions), want (2, 2)", workspaces, sessions)
+	}
+
+	if err := h.SetSignalValue("shell.order_mode", "recent"); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	workspaces, sessions = countRows(view())
+	if workspaces != 0 || sessions != 2 {
+		t.Fatalf("recent view rows = (%d workspaces, %d sessions), want (0, 2)", workspaces, sessions)
+	}
+
+	if err := h.SetSignalValue("shell.order_mode", "tree"); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	workspaces, sessions = countRows(view())
+	if workspaces == 0 || sessions != 2 {
+		t.Fatalf("tree view rows = (%d workspaces, %d sessions), want >0 workspaces and 2 sessions", workspaces, sessions)
+	}
+
+	if err := h.SetSignalValue("shell.order_mode", "workspace"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SetSignalValue("shell.search_query", "alpha"); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	rows = view()
+	_, sessions = countRows(rows)
+	if sessions != 1 {
+		t.Fatalf("filtered view sessions = %d, want 1", sessions)
+	}
+	foundAlpha := false
+	for _, row := range rows {
+		m, _ := row.(map[string]any)
+		if m["title"] == "Alpha task" {
+			foundAlpha = true
+		}
+	}
+	if !foundAlpha {
+		t.Fatalf("filtered view missing Alpha task: %#v", rows)
+	}
+
+	if err := h.SetSignalValue("shell.search_query", "no-such-session"); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	if rows = view(); len(rows) != 0 {
+		t.Fatalf("no-match view rows = %d, want 0", len(rows))
+	}
+	if empty, _ := h.SignalValue("sessions.view_empty"); empty != true {
+		t.Fatalf("sessions.view_empty = %#v, want true", empty)
+	}
+
+	dirC := t.TempDir()
+	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		return dirC, true, nil
+	})
+	added, err := h.ExecCommand(context.Background(), "workspace.add", nil)
+	if err != nil {
+		t.Fatalf("workspace.add: %v", err)
+	}
+	if added != dirC {
+		t.Fatalf("workspace.add = %#v, want %q", added, dirC)
+	}
+	if got := rt.ActiveWorkspace(); got != dirC {
+		t.Fatalf("active workspace = %q, want %q", got, dirC)
+	}
+	foundWorkspace := false
+	for _, ws := range rt.Workspaces() {
+		if ws == dirC {
+			foundWorkspace = true
+		}
+	}
+	if !foundWorkspace {
+		t.Fatalf("workspaces = %v, missing %q", rt.Workspaces(), dirC)
+	}
+}
+
+func TestSessionRenameCopyArchive(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	dir := t.TempDir()
+	rec, err := rt.NewSession("Original title", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copied string
+	h.SetClipboardWriter(func(text string) error {
+		copied = text
+		return nil
+	})
+
+	if _, err := h.ExecCommand(context.Background(), "session.rename", []any{rec.ID, "Renamed title"}); err != nil {
+		t.Fatalf("session.rename: %v", err)
+	}
+	found := false
+	for _, r := range rt.ListSessions() {
+		if r.ID == rec.ID && r.Title == "Renamed title" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("renamed session not found: %+v", rt.ListSessions())
+	}
+
+	if _, err := h.ExecCommand(context.Background(), "session.copy_id", []any{rec.ID}); err != nil {
+		t.Fatalf("session.copy_id: %v", err)
+	}
+	if copied != rec.ID {
+		t.Fatalf("clipboard = %q, want %q", copied, rec.ID)
+	}
+
+	if _, err := h.ExecCommand(context.Background(), "session.archive", []any{rec.ID}); err != nil {
+		t.Fatalf("session.archive: %v", err)
+	}
+	if view, _ := h.SignalValue("sessions.view"); view != nil {
+		if rows, ok := view.([]any); ok && len(rows) != 0 {
+			t.Fatalf("archived session still in sidebar view: %#v", rows)
+		}
+	}
+	if empty, _ := h.SignalValue("sessions.view_empty"); empty != true {
+		t.Fatalf("sessions.view_empty = %#v, want true", empty)
+	}
+	for _, r := range rt.ListSessions() {
+		if r.ID == rec.ID && r.Meta["archived"] != true {
+			t.Fatalf("archived flag missing: %#v", r.Meta)
+		}
+	}
 }
 
 func TestStreamingSegmentationToolSpillAndResume(t *testing.T) {

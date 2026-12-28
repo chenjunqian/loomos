@@ -205,6 +205,14 @@ func (s *pluginScope) ExecCommand(ctx context.Context, name string, args []any) 
 	return s.host.ExecCommand(ctx, name, args)
 }
 
+// PickFolder opens the host's native folder chooser.
+func (s *pluginScope) PickFolder(ctx context.Context, title, defaultPath string) (string, bool, error) {
+	if !s.active.Load() {
+		return "", false, fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	return s.host.PickFolder(ctx, title, defaultPath)
+}
+
 // On registers an event listener scoped to this plugin.
 func (s *pluginScope) On(event string, handler func(payload any)) pluginapi.Disposer {
 	if !s.active.Load() || event == "" || handler == nil {

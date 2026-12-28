@@ -335,6 +335,9 @@ func TestFullUIFlowApprovalSwitchingThemeAndBlockSlots(t *testing.T) {
 	}
 	dir := t.TempDir()
 	h.SetStateRoot(dir)
+	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		return dir, true, nil
+	})
 	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
 	if err != nil {
 		t.Fatal(err)
@@ -347,7 +350,7 @@ func TestFullUIFlowApprovalSwitchingThemeAndBlockSlots(t *testing.T) {
 	tt.Frame()
 
 	// New session via shell sidebar.
-	if err := tt.Click("＋  New Session"); err != nil {
+	if err := tt.Click("New Session"); err != nil {
 		t.Fatalf("click new session: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -591,6 +594,180 @@ func TestSidebarCollapseAndHomeRemoved(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("New Session") {
 		t.Fatalf("expanded sidebar content missing after expand; texts=%q", tt.Texts())
+	}
+}
+
+func TestSidebarWorkspaceControls(t *testing.T) {
+	h, _ := setup(t, "shell")
+	h.Navigate("shell")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+
+	if !tt.HasText("Workspace") {
+		t.Fatalf("workspace header missing; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Search sessions"); err != nil {
+		t.Fatalf("click search button: %v", err)
+	}
+	tt.Frame()
+	if open, _ := h.SignalValue("shell.search_open"); open != true {
+		t.Fatalf("shell.search_open = %#v, want true", open)
+	}
+
+	if err := tt.Click("Order workspaces and sessions"); err != nil {
+		t.Fatalf("click order button: %v", err)
+	}
+	tt.Frame()
+	if open, _ := h.SignalValue("shell.order_menu_open"); open != true {
+		t.Fatalf("shell.order_menu_open = %#v, want true", open)
+	}
+	if !tt.HasText("By workspace") || !tt.HasText("Folder tree") || !tt.HasText("Recent sessions") {
+		t.Fatalf("order menu missing choices; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Folder tree"); err != nil {
+		t.Fatalf("click folder tree: %v", err)
+	}
+	tt.Frame()
+	if mode, _ := h.SignalValue("shell.order_mode"); mode != "tree" {
+		t.Fatalf("shell.order_mode = %#v, want tree", mode)
+	}
+	if selected, _ := h.SignalValue("shell.order_tree_selected"); selected != true {
+		t.Fatalf("shell.order_tree_selected = %#v, want true", selected)
+	}
+}
+
+func TestSidebarSessionOptionsHoverAndActions(t *testing.T) {
+	h, _ := setup(t, "shell")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	rec, err := rt.NewSession("Options target", dir, "loomos/model-echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.NewSession("Second row", dir, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	var copied string
+	h.SetClipboardWriter(func(text string) error {
+		copied = text
+		return nil
+	})
+	h.Navigate("shell")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	if tt.HasText("Session options") {
+		t.Fatalf("options button visible before hover; texts=%q", tt.Texts())
+	}
+	secondBefore, ok := tt.Find("Second row")
+	if !ok {
+		t.Fatalf("second session row missing; texts=%q", tt.Texts())
+	}
+	rect, ok := tt.Find("Options target")
+	if !ok {
+		t.Fatalf("session title missing; texts=%q", tt.Texts())
+	}
+	tt.Move(rect.X+rect.W/2, rect.Y+rect.H/2)
+	tt.Frame()
+	if !tt.HasText("Session options") {
+		t.Fatalf("options button not shown on hover; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Session options"); err != nil {
+		t.Fatalf("click session options: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Rename session") && tt.HasText("Copy session ID") && tt.HasText("Archive session")
+	})
+	secondAfter, ok := tt.Find("Second row")
+	if !ok {
+		t.Fatalf("second session row vanished after menu opened; texts=%q", tt.Texts())
+	}
+	if delta := secondAfter.Y - secondBefore.Y; delta > 0.5 || delta < -0.5 {
+		t.Fatalf("session rows shifted by %v when options menu opened; before=%+v after=%+v", delta, secondBefore, secondAfter)
+	}
+	if open, _ := h.SignalValue("shell.session_options_id"); open != rec.ID {
+		t.Fatalf("shell.session_options_id = %#v, want %q", open, rec.ID)
+	}
+
+	if err := tt.Click("Copy session ID"); err != nil {
+		t.Fatalf("click copy session id: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for copied != rec.ID && time.Now().Before(deadline) {
+		tt.Frame()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if copied != rec.ID {
+		t.Fatalf("clipboard = %q, want %q", copied, rec.ID)
+	}
+
+	hoverSession(t, tt, "Options target")
+	if err := tt.Click("Session options"); err != nil {
+		t.Fatalf("open session options for rename: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Rename session") })
+	if err := tt.Click("Rename session"); err != nil {
+		t.Fatalf("click rename session: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Rename session input") })
+	if err := tt.Click("Rename session input"); err != nil {
+		t.Fatalf("focus rename input: %v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("Renamed inline")
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool { return tt.HasText("Renamed inline") })
+	renamed := false
+	for _, r := range rt.ListSessions() {
+		if r.ID == rec.ID && r.Title == "Renamed inline" {
+			renamed = true
+		}
+	}
+	if !renamed {
+		t.Fatalf("session not renamed: %+v", rt.ListSessions())
+	}
+
+	hoverSession(t, tt, "Renamed inline")
+	if err := tt.Click("Session options"); err != nil {
+		t.Fatalf("open session options for archive: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Archive session") })
+	if err := tt.Click("Archive session"); err != nil {
+		t.Fatalf("click archive session: %v", err)
+	}
+	waitFor(t, tt, func() bool { return !tt.HasText("Renamed inline") && tt.HasText("Second row") })
+}
+
+func hoverSession(t *testing.T, tt *ui.Tester, title string) {
+	t.Helper()
+	rect, ok := tt.Find(title)
+	if !ok {
+		t.Fatalf("session title %q missing; texts=%q", title, tt.Texts())
+	}
+	tt.Move(rect.X+rect.W/2, rect.Y+rect.H/2)
+	tt.Frame()
+}
+
+func waitFor(t *testing.T, tt *ui.Tester, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	tt.Frame()
+	if !cond() {
+		t.Fatalf("condition not met; texts=%q", tt.Texts())
 	}
 }
 

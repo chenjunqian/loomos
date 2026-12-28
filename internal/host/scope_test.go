@@ -11,6 +11,38 @@ import (
 	"loomos/internal/uidesc"
 )
 
+func TestScopePickFolder(t *testing.T) {
+	root := cordis.New()
+	h := New()
+	scope := h.Scope(root, "test-plugin")
+
+	if _, _, err := scope.PickFolder(context.Background(), "Choose", ""); err == nil {
+		t.Fatal("PickFolder without installed picker succeeded")
+	}
+
+	var gotTitle, gotDefault string
+	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		gotTitle = title
+		gotDefault = defaultPath
+		return "/tmp/workspace", true, nil
+	})
+	path, ok, err := scope.PickFolder(context.Background(), "Choose workspace", "/tmp")
+	if err != nil {
+		t.Fatalf("PickFolder() = %v", err)
+	}
+	if !ok || path != "/tmp/workspace" {
+		t.Fatalf("PickFolder() = (%q, %v), want (/tmp/workspace, true)", path, ok)
+	}
+	if gotTitle != "Choose workspace" || gotDefault != "/tmp" {
+		t.Fatalf("picker args = (%q, %q)", gotTitle, gotDefault)
+	}
+
+	root.Fiber().Dispose()
+	if _, _, err := scope.PickFolder(context.Background(), "Choose", ""); err == nil {
+		t.Fatal("PickFolder on disposed scope succeeded")
+	}
+}
+
 func TestScopeResourcesUnwindInReverseOrder(t *testing.T) {
 	root := cordis.New()
 	h := New()

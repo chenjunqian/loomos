@@ -25,6 +25,7 @@ func init() {
 		"TypeColumn":    reflect.ValueOf(constant.MakeFromLiteral("\"Column\"", token.STRING, 0)),
 		"TypeDivider":   reflect.ValueOf(constant.MakeFromLiteral("\"Divider\"", token.STRING, 0)),
 		"TypeFor":       reflect.ValueOf(constant.MakeFromLiteral("\"For\"", token.STRING, 0)),
+		"TypeIcon":      reflect.ValueOf(constant.MakeFromLiteral("\"Icon\"", token.STRING, 0)),
 		"TypeRow":       reflect.ValueOf(constant.MakeFromLiteral("\"Row\"", token.STRING, 0)),
 		"TypeScroll":    reflect.ValueOf(constant.MakeFromLiteral("\"Scroll\"", token.STRING, 0)),
 		"TypeShow":      reflect.ValueOf(constant.MakeFromLiteral("\"Show\"", token.STRING, 0)),
