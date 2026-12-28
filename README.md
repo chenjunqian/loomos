@@ -5,10 +5,13 @@ the host is intentionally small, and pages, layouts, slots, commands, signals,
 model providers and agent behavior are supplied by pure Go source plugins that
 can be loaded, replaced and unloaded at runtime.
 
-The application ships with a native MyGo desktop shell and an in-tree AI agent
-UI/model example, but the architecture is broader than the example: the goal is
-a plugin-first application runtime where third-party extensions can contribute
-new agent capabilities without rebuilding or changing the host binary.
+The application ships with a native [MyGo](https://github.com/egoist/mygo)
+desktop shell, a [Yaegi](https://github.com/traefik/yaegi) runtime for Go source
+plugins, and a [cordis-go](https://github.com/chenjunqian/cordis-go) lifecycle
+kernel. An in-tree AI agent UI/model example is included, but the architecture
+is broader than the example: the goal is a plugin-first application runtime
+where third-party extensions can contribute new agent capabilities without
+rebuilding or changing the host binary.
 
 ## Core idea
 
@@ -17,11 +20,11 @@ binary. `loomos` inverts that relationship:
 
 - The host owns only the window, the plugin lifecycle kernel, the host API
   registry, the UI description protocol and the renderer.
-- Plugins describe their UI as `uidesc.DescNode` trees. They never import MyGo
-  or any GUI toolkit directly.
-- Plugins are plain Go source directories evaluated at runtime by Yaegi, so a
-  plugin can be installed from git without compiling a `.so` or rebuilding the
-  application.
+- Plugins describe their UI as `uidesc.DescNode` trees. They never import
+  [MyGo](https://github.com/egoist/mygo) or any GUI toolkit directly.
+- Plugins are plain Go source directories evaluated at runtime by
+  [Yaegi](https://github.com/traefik/yaegi), so a plugin can be installed from
+  git without compiling a `.so` or rebuilding the application.
 - Every registration a plugin makes (page, slot, signal, command, event
   listener) is a reversible cordis-go effect. Unloading a plugin removes its
   pages, UI contributions, state, commands and listeners in reverse order.
@@ -72,11 +75,11 @@ real model provider can replace `model-echo` without touching the agent UI.
   `pluginapi.HostAPI`, wrapping every plugin callback with panic recovery and
   context timeout protection.
 - `internal/loader/yaegi`: loads source plugins from embedded or filesystem
-  stores, creates one Yaegi interpreter per plugin, injects the standard
+  stores, creates one [Yaegi](https://github.com/traefik/yaegi) interpreter per plugin, injects the standard
   library and generated loomos symbols, and maps each plugin to a cordis-go
   fiber plus reverse-order disposers.
-- `internal/renderer/mygo`: translates a validated description tree into MyGo
-  native UI. It caches the resolved page/slot structure and keeps signals,
+- `internal/renderer/mygo`: translates a validated description tree into
+  [MyGo](https://github.com/egoist/mygo) native UI. It caches the resolved page/slot structure and keeps signals,
   text inputs, `Show` and `For` bindings local to the host so typing does not
   invoke Yaegi on every keystroke.
 - `internal/pluginapi` and `internal/uidesc`: the public contract exposed to
@@ -292,7 +295,7 @@ description tree:
 
 ## Security and trust model
 
-Yaegi is a **runtime guardrail, not a security sandbox**. Plugins are trusted
+[Yaegi](https://github.com/traefik/yaegi) is a **runtime guardrail, not a security sandbox**. Plugins are trusted
 local Go source and can use the standard library exposed to the interpreter.
 The current project deliberately does not expose arbitrary third-party Go
 module dependencies to plugins; the supported imports are the standard library
@@ -312,7 +315,8 @@ milestone. Do not rely on Yaegi for sandboxing adversarial code.
 
 ## Development
 
-Requirements: Go 1.27+ and the platform requirements of MyGo (`github.com/egoist/mygo`).
+Requirements: Go 1.27+ and the platform requirements of
+[MyGo](https://github.com/egoist/mygo).
 `cordis-go` is referenced locally via `replace ../cordis-go` in `go.mod` (its
 repository currently declares the upstream module path); see `AGENTS.md` for
 agent-facing development rules.
