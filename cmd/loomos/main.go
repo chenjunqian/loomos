@@ -62,7 +62,7 @@ func main() {
 		log.Fatalf("loomos: load user plugins from %s: %v", storeDir, err)
 	}
 
-	// Test hook used by the agent/hello plugins' unload buttons.
+	// Plugin unload hook used by plugins that expose a runtime unload action.
 	h.OnListener("loomos:unload", func(payload any) {
 		name, ok := payload.(string)
 		if !ok || name == "" {
@@ -75,16 +75,11 @@ func main() {
 		}()
 	})
 
-	// Startup renders the agent page when present, then hello, then the shell.
-	switch {
-	case h.HasPage("agent"):
+	// Startup renders the agent page when present, otherwise the default page.
+	if h.HasPage("agent") {
 		h.Navigate("agent")
-	case h.HasPage("hello"):
-		h.Navigate("hello")
-	default:
-		if id := h.DefaultPageID(); id != "" {
-			h.Navigate(id)
-		}
+	} else if id := h.DefaultPageID(); id != "" {
+		h.Navigate(id)
 	}
 
 	r := renderer.New(h)

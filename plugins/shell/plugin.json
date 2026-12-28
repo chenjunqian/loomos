@@ -1,6 +1,6 @@
 {
   "name": "shell",
   "version": "0.1.0",
-  "description": "Main loomos layout shell with default header, sidebar and content slots.",
+  "description": "Main loomos layout shell: dark sidebar, top bar and content area with extensible slots.",
   "entry": "main.go"
 }

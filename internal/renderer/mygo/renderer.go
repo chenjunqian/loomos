@@ -568,6 +568,25 @@ func applyStyle(el ui.Element, node uidesc.DescNode) ui.Element {
 	if v, ok := propNumber(props, "height"); ok {
 		el = el.Height(v)
 	}
+	if v, ok := propNumber(props, "minWidth"); ok {
+		el = el.MinWidth(v)
+	}
+	if v, ok := propNumber(props, "maxWidth"); ok {
+		el = el.MaxWidth(v)
+	}
+	if v, ok := propNumber(props, "radius"); ok {
+		el = el.Radius(v)
+	} else if nums, ok := propNumbers(props, "radius"); ok && len(nums) == 4 {
+		el = el.Radius(nums...)
+	}
+	if v, ok := propNumber(props, "border"); ok {
+		el = el.BorderWidth(v)
+	}
+	if s, ok := props["borderColor"].(string); ok {
+		if color, ok := safeHex(s); ok {
+			el = el.BorderColor(color)
+		}
+	}
 	if v, ok := propNumber(props, "fontSize"); ok {
 		el = el.FontSize(v)
 	}

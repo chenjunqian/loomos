@@ -109,8 +109,6 @@ tools and agent capabilities should follow the plugin model.
 - `plugins/shell/` — layout and default header/sidebar/content slots.
 - `plugins/agent/` — AI agent chat page, signals, commands and slot entries.
 - `plugins/model-echo/` — deterministic `model.complete` provider plugin.
-- `plugins/hello/` — example plugin retained for page/slot/command/signal
-  examples.
 
 ## Plugin model rules
 

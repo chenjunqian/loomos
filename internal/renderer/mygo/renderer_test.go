@@ -32,75 +32,7 @@ func setup(t *testing.T, pluginNames ...string) (*host.Host, *loader.Loader) {
 	return h, l
 }
 
-func TestHelloInteractiveBindingFocusAndUnload(t *testing.T) {
-	h, l := setup(t, "shell", "hello")
-	h.Navigate("hello")
-	r := renderer.New(h)
-	tt := ui.NewTester(r.View, 960, 640)
-
-	if !tt.HasText("Hello plugin") {
-		t.Fatalf("hello page not rendered; texts=%q", tt.Texts())
-	}
-	if !tt.HasText("loomos + hello plugin") {
-		t.Fatalf("hello header slot replace not rendered; texts=%q", tt.Texts())
-	}
-	if !tt.HasText("Hello") {
-		t.Fatalf("hello sidebar append not rendered; texts=%q", tt.Texts())
-	}
-
-	if err := tt.Click("Task input"); err != nil {
-		t.Fatalf("click Task input: %v", err)
-	}
-	if !tt.Focused("Task input") {
-		t.Fatal("Task input did not take focus")
-	}
-	for _, ch := range []string{"a", "b", "c"} {
-		tt.Type(ch)
-		if !tt.Focused("Task input") {
-			t.Fatalf("focus lost after typing %q", ch)
-		}
-	}
-	if got, _ := h.SignalValue("hello.draft"); got != "abc" {
-		t.Fatalf("hello.draft = %#v, want abc", got)
-	}
-
-	if err := tt.Click("Add"); err != nil {
-		t.Fatalf("click Add: %v", err)
-	}
-	if got, _ := h.SignalValue("hello.draft"); got != "" {
-		t.Fatalf("hello.draft after Add = %#v, want empty", got)
-	}
-	items, _ := h.SignalValue("hello.items")
-	list, ok := items.([]any)
-	if !ok || len(list) != 1 || list[0] != "abc" {
-		t.Fatalf("hello.items = %#v, want [abc]", items)
-	}
-	if !tt.HasText("abc") {
-		t.Fatalf("list item not rendered; texts=%q", tt.Texts())
-	}
-	if !tt.HasText("Added: abc") {
-		t.Fatalf("status binding not updated; texts=%q", tt.Texts())
-	}
-
-	if err := l.Unload("hello"); err != nil {
-		t.Fatalf("Unload(hello) = %v", err)
-	}
-	tt.Frame()
-	if tt.HasText("loomos + hello plugin") {
-		t.Fatal("hello header still rendered after unload")
-	}
-	if tt.HasText("Hello") {
-		t.Fatal("hello sidebar entry still rendered after unload")
-	}
-	if !tt.HasText("loomos") {
-		t.Fatalf("default shell header not restored; texts=%q", tt.Texts())
-	}
-	if !tt.HasText("Welcome to loomos") {
-		t.Fatalf("default shell content not restored; texts=%q", tt.Texts())
-	}
-}
-
-func TestAgentHelloWorldAndPluginUnload(t *testing.T) {
+func TestAgentChatAndPluginUnload(t *testing.T) {
 	h, l := setup(t, "shell", "model-echo", "agent")
 	h.Navigate("agent")
 	r := renderer.New(h)
@@ -145,9 +77,10 @@ func TestAgentHelloWorldAndPluginUnload(t *testing.T) {
 		t.Fatalf("agent.messages = %#v, want 2 messages", messages)
 	}
 
-	if err := tt.Click("Clear chat"); err != nil {
-		t.Fatalf("click Clear chat: %v", err)
+	if _, err := h.ExecCommand(nil, "agent.clear", nil); err != nil {
+		t.Fatalf("agent.clear: %v", err)
 	}
+	tt.Frame()
 	if tt.HasText(wantReply) {
 		t.Fatalf("transcript not cleared; texts=%q", tt.Texts())
 	}
@@ -177,6 +110,43 @@ func TestAgentHelloWorldAndPluginUnload(t *testing.T) {
 	}
 	if !tt.HasText("loomos") || !tt.HasText("Welcome to loomos") {
 		t.Fatalf("shell defaults not restored after agent unload; texts=%q", tt.Texts())
+	}
+}
+
+func TestInternalPluginUISlotsAreExtendable(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	l := loader.New(root, h)
+	plugins, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"shell", "agent"} {
+		if _, err := l.LoadDir(filepath.Join(plugins, name)); err != nil {
+			t.Fatalf("LoadDir(%s) = %v", name, err)
+		}
+	}
+	scope := h.Scope(root, "third.party")
+	scope.Slot("sidebar.brand", pluginapi.SlotReplace, 50, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
+		return []uidesc.DescNode{{Type: uidesc.TypeText, Props: map[string]any{"text": "Third-party brand"}}}, nil
+	})
+	scope.Slot("sidebar.sessions", pluginapi.SlotAppend, 50, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
+		return []uidesc.DescNode{{Type: uidesc.TypeText, Props: map[string]any{"text": "Third-party session"}}}, nil
+	})
+	scope.Slot("chat.composer.actions", pluginapi.SlotAppend, 50, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
+		return []uidesc.DescNode{{Type: uidesc.TypeText, Props: map[string]any{"text": "Third-party action"}}}, nil
+	})
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	for _, want := range []string{"Third-party brand", "Third-party session", "Third-party action"} {
+		if !tt.HasText(want) {
+			t.Fatalf("third-party slot contribution %q missing; texts=%q", want, tt.Texts())
+		}
+	}
+	if !tt.HasText("Meet loomos Harness") || !tt.HasText("New Session") {
+		t.Fatalf("default internal UI missing; texts=%q", tt.Texts())
 	}
 }
 

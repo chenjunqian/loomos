@@ -69,7 +69,7 @@ directory with the `loomos plugin` CLI.
 
 ```go
 func Init(api pluginapi.HostAPI) error {
-    api.Page("hello", func(ctx pluginapi.PageContext) (uidesc.DescNode, error) {
+    api.Page("notes", func(ctx pluginapi.PageContext) (uidesc.DescNode, error) {
         return uidesc.DescNode{
             Type: uidesc.TypeText,
             Props: map[string]any{"text": "Hello from my plugin"},
@@ -78,6 +78,35 @@ func Init(api pluginapi.HostAPI) error {
     return nil
 }
 ```
+
+## UI protocol
+
+Plugins describe UI with `uidesc.DescNode` trees instead of importing MyGo.
+Each node has a whitelisted `Type` (`Column`, `Row`, `Box`, `Scroll`,
+`Spacer`, `Divider`, `Text`, `Button`, `TextInput`, `Show`, `For`, `Slot`),
+static `Props`, dynamic `Bind` expressions (`signal:name`, `item`, `item.field`,
+`index`) and `On` command references (`click`, `submit`).
+
+Position comes from nesting and child order, not coordinates. `Column` stacks
+vertically, `Row` horizontally, `Box` overlays, and `Scroll` scrolls. Styling
+props supported by the renderer include `padding`, `gap`, `flex`, `width`,
+`height`, `minWidth`, `maxWidth`, `fill`, `align`, `justify`, `bg`, `color`,
+`fontSize`, `bold`, `label`, `radius`, `border` and `borderColor`.
+
+### Extensible internal UI slots
+
+Core plugins keep their layouts modifiable by third-party plugins through
+`Slot` nodes. Shell defaults live in `loomos/shell`; chat defaults live in
+`loomos/agent`:
+
+- Shell: `sidebar`, `sidebar.brand`, `sidebar.new-session`, `sidebar.nav`,
+  `sidebar.workspace`, `sidebar.sessions`, `sidebar.footer`, `header`,
+  `content`
+- Agent: `chat.transcript`, `chat.empty`, `chat.messages`, `chat.composer`,
+  `chat.composer.input`, `chat.composer.actions`
+
+A third-party plugin can target any of these with `api.Slot(name, mode,
+priority, provider)` using `SlotReplace`, `SlotAppend` or `SlotWrap`.
 
 ## Development
 

@@ -45,73 +45,62 @@ func writePlugin(t *testing.T, name, source string) string {
 	return dir
 }
 
-func TestLoadBuiltinPluginsAndUnloadHello(t *testing.T) {
+func TestLoadBuiltinPluginsAndUnloadAgent(t *testing.T) {
 	l, h := newTestLoader(t)
 	loaded, err := l.LoadCorePlugins(os.DirFS(pluginDir(t)))
 	if err != nil {
 		t.Fatalf("LoadCorePlugins() = %v", err)
 	}
-	if len(loaded) != 4 {
-		t.Fatalf("loaded %d plugins, want 4", len(loaded))
+	if len(loaded) != 3 {
+		t.Fatalf("loaded %d plugins, want 3", len(loaded))
 	}
-	if !h.HasPage("shell") || !h.HasPage("hello") || !h.HasPage("agent") {
-		t.Fatalf("expected shell, hello and agent pages, got shell=%v hello=%v agent=%v",
-			h.HasPage("shell"), h.HasPage("hello"), h.HasPage("agent"))
+	if !h.HasPage("shell") || !h.HasPage("agent") {
+		t.Fatalf("expected shell and agent pages, got shell=%v agent=%v",
+			h.HasPage("shell"), h.HasPage("agent"))
 	}
-	if _, ok := h.SignalValue("hello.draft"); !ok {
-		t.Fatal("hello.draft signal was not registered")
+	if _, ok := h.SignalValue("agent.draft"); !ok {
+		t.Fatal("agent.draft signal was not registered")
 	}
-	h.Navigate("hello")
-	if h.CurrentPage() != "hello" {
-		t.Fatalf("CurrentPage() = %q, want hello", h.CurrentPage())
+	h.Navigate("agent")
+	if h.CurrentPage() != "agent" {
+		t.Fatalf("CurrentPage() = %q, want agent", h.CurrentPage())
 	}
 
-	if err := h.SetSignalValue("hello.draft", "write tests"); err != nil {
+	if err := h.SetSignalValue("agent.draft", "write tests"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.ExecCommand(nil, "hello.add", nil); err != nil {
-		t.Fatalf("hello.add command failed: %v", err)
-	}
-	items, ok := h.SignalValue("hello.items")
-	if !ok {
-		t.Fatal("hello.items missing")
-	}
-	list, ok := items.([]any)
-	if !ok || len(list) != 1 || list[0] != "write tests" {
-		t.Fatalf("hello.items = %#v, want [write tests]", items)
-	}
-
-	if len(h.SlotContributions("header")) != 2 {
-		t.Fatalf("header contributions = %d, want 2", len(h.SlotContributions("header")))
-	}
-	if len(h.SlotContributions("sidebar")) != 2 {
-		t.Fatalf("sidebar contributions = %d, want 2", len(h.SlotContributions("sidebar")))
+	if got, _ := h.SignalValue("agent.draft"); got != "write tests" {
+		t.Fatalf("agent.draft = %#v, want write tests", got)
 	}
 	reply, err := h.ExecCommand(nil, "model.complete", []any{"loomos"})
 	if err != nil || !strings.Contains(fmt.Sprint(reply), "Hello, loomos!") {
 		t.Fatalf("model.complete = %v, %v", reply, err)
 	}
 
-	if err := l.Unload("loomos/hello"); err != nil {
-		t.Fatalf("Unload(hello) = %v", err)
+	if len(h.SlotContributions("header")) != 1 {
+		t.Fatalf("header contributions = %d, want 1", len(h.SlotContributions("header")))
 	}
-	if h.HasPage("hello") {
-		t.Fatal("hello page still registered after unload")
+	if len(h.SlotContributions("sidebar")) != 0 {
+		t.Fatalf("sidebar contributions = %d, want 0", len(h.SlotContributions("sidebar")))
 	}
-	if h.HasPage("shell") == false {
-		t.Fatal("shell page disappeared after unloading hello")
+
+	if err := l.Unload("loomos/agent"); err != nil {
+		t.Fatalf("Unload(agent) = %v", err)
 	}
-	if _, ok := h.SignalValue("hello.draft"); ok {
-		t.Fatal("hello.draft still registered after unload")
+	if h.HasPage("agent") {
+		t.Fatal("agent page still registered after unload")
 	}
-	if _, err := h.ExecCommand(nil, "hello.add", nil); err == nil {
-		t.Fatal("hello.add command still registered after unload")
+	if !h.HasPage("shell") {
+		t.Fatal("shell page disappeared after unloading agent")
 	}
-	if len(h.SlotContributions("header")) != 1 || len(h.SlotContributions("sidebar")) != 1 {
-		t.Fatal("hello slot contributions still registered after unload")
+	if _, ok := h.SignalValue("agent.draft"); ok {
+		t.Fatal("agent.draft still registered after unload")
 	}
-	if !h.HasPage("agent") {
-		t.Fatal("agent page disappeared after unloading hello")
+	if _, err := h.ExecCommand(nil, "agent.send", nil); err == nil {
+		t.Fatal("agent.send command still registered after unload")
+	}
+	if len(h.SlotContributions("header")) != 0 {
+		t.Fatal("agent header contribution still registered after unload")
 	}
 	if h.CurrentPage() != "shell" {
 		t.Fatalf("CurrentPage() = %q after unload, want fallback shell", h.CurrentPage())
