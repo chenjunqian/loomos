@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -10,6 +11,7 @@ import (
 	cordis "github.com/chenjunqian/cordis-go"
 
 	"loomos/internal/pluginapi"
+	"loomos/internal/procmgr"
 	"loomos/internal/uidesc"
 )
 
@@ -280,4 +282,387 @@ func (g *callGuard) call(parent context.Context, label string, fn func(context.C
 	case res := <-ch:
 		return res.value, res.err
 	}
+}
+
+// AgentAdapter registers an agent backend adapter scoped to this plugin.
+func (s *pluginScope) AgentAdapter(desc pluginapi.AgentAdapterDescriptor, adapter pluginapi.AgentAdapter) pluginapi.Disposer {
+	if !s.active.Load() || adapter == nil || desc.ID == "" {
+		return noopDisposer
+	}
+	wrapped := s.wrapAdapter(adapter)
+	entry := &adapterEntry{desc: desc, adapter: wrapped, plugin: s.plugin}
+	h := s.host
+	if !h.addAdapter(entry) {
+		return noopDisposer
+	}
+	h.notifyChange()
+	return s.bindDispose(func() {
+		if h.removeAdapter(desc.ID, entry) {
+			h.notifyChange()
+		}
+	})
+}
+
+func (s *pluginScope) wrapAdapter(adapter pluginapi.AgentAdapter) pluginapi.AgentAdapter {
+	return &guardedAdapter{scope: s, adapter: adapter, plugin: s.plugin}
+}
+
+type guardedAdapter struct {
+	scope   *pluginScope
+	adapter pluginapi.AgentAdapter
+	plugin  string
+}
+
+func (a *guardedAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
+	v, err := a.scope.guard.call(ctx, "adapter probe", func(c context.Context) (any, error) {
+		return a.adapter.Probe(c)
+	})
+	if err != nil {
+		return pluginapi.AgentProbeResult{}, err
+	}
+	res, _ := v.(pluginapi.AgentProbeResult)
+	return res, nil
+}
+
+func (a *guardedAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	v, err := a.scope.guard.call(ctx, "adapter open", func(c context.Context) (any, error) {
+		return a.adapter.OpenSession(c, req)
+	})
+	if err != nil {
+		return pluginapi.AgentOpenResult{}, err
+	}
+	res, ok := v.(pluginapi.AgentOpenResult)
+	if !ok {
+		return pluginapi.AgentOpenResult{}, fmt.Errorf("adapter %s OpenSession returned %T", a.plugin, v)
+	}
+	return res, nil
+}
+
+func (a *guardedAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error {
+	_, err := a.scope.guard.call(ctx, "adapter prompt", func(c context.Context) (any, error) {
+		return nil, a.adapter.SendPrompt(c, req)
+	})
+	return err
+}
+
+func (a *guardedAdapter) Cancel(ctx context.Context, sessionID string, turnID string) error {
+	_, err := a.scope.guard.call(ctx, "adapter cancel", func(c context.Context) (any, error) {
+		return nil, a.adapter.Cancel(c, sessionID, turnID)
+	})
+	return err
+}
+
+func (a *guardedAdapter) ReplyInteraction(ctx context.Context, reply pluginapi.AgentInteractionReply) error {
+	_, err := a.scope.guard.call(ctx, "adapter interaction reply", func(c context.Context) (any, error) {
+		return nil, a.adapter.ReplyInteraction(c, reply)
+	})
+	return err
+}
+
+func (a *guardedAdapter) SetOption(ctx context.Context, sessionID string, optionID string, value string) error {
+	_, err := a.scope.guard.call(ctx, "adapter set option", func(c context.Context) (any, error) {
+		return nil, a.adapter.SetOption(c, sessionID, optionID, value)
+	})
+	return err
+}
+
+func (a *guardedAdapter) CloseSession(ctx context.Context, sessionID string) error {
+	_, err := a.scope.guard.call(ctx, "adapter close", func(c context.Context) (any, error) {
+		return nil, a.adapter.CloseSession(c, sessionID)
+	})
+	return err
+}
+
+// SpawnProcess starts a host-managed subprocess whose callbacks and teardown
+// are bound to this plugin's cordis-go lifecycle.
+func (s *pluginScope) SpawnProcess(spec pluginapi.ProcessSpec) (pluginapi.ManagedProcess, error) {
+	if !s.active.Load() {
+		return nil, fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	wrapped := spec
+	if spec.OnLines != nil {
+		fn := spec.OnLines
+		wrapped.OnLines = func(lines []string) {
+			cp := append([]string(nil), lines...)
+			_, _ = s.guard.call(context.Background(), "process lines", func(context.Context) (any, error) {
+				fn(cp)
+				return nil, nil
+			})
+		}
+	}
+	if spec.OnStderrLines != nil {
+		fn := spec.OnStderrLines
+		wrapped.OnStderrLines = func(lines []string) {
+			cp := append([]string(nil), lines...)
+			_, _ = s.guard.call(context.Background(), "process stderr", func(context.Context) (any, error) {
+				fn(cp)
+				return nil, nil
+			})
+		}
+	}
+	if spec.OnExit != nil {
+		fn := spec.OnExit
+		wrapped.OnExit = func(code int, err error) {
+			_, _ = s.guard.call(context.Background(), "process exit", func(context.Context) (any, error) {
+				fn(code, err)
+				return nil, nil
+			})
+		}
+	}
+	proc, err := procmgr.Start(wrapped)
+	if err != nil {
+		return nil, err
+	}
+	s.bindDispose(func() { _ = proc.Close() })
+	return proc, nil
+}
+
+// SessionStoreProvider registers a pluggable session persistence backend.
+func (s *pluginScope) SessionStoreProvider(priority int, provider pluginapi.SessionStoreProvider) pluginapi.Disposer {
+	if !s.active.Load() || provider == nil {
+		return noopDisposer
+	}
+	entry := &storeProviderEntry{priority: priority, plugin: s.plugin, provider: s.wrapStoreProvider(provider)}
+	h := s.host
+	h.addStoreProvider(entry)
+	return s.bindDispose(func() { h.removeStoreProvider(entry) })
+}
+
+func (s *pluginScope) wrapStoreProvider(provider pluginapi.SessionStoreProvider) pluginapi.SessionStoreProvider {
+	return &guardedStoreProvider{scope: s, provider: provider}
+}
+
+type guardedStoreProvider struct {
+	scope    *pluginScope
+	provider pluginapi.SessionStoreProvider
+}
+
+func (p *guardedStoreProvider) SaveIndex(ctx context.Context, records []pluginapi.SessionRecord) error {
+	_, err := p.scope.guard.call(ctx, "store SaveIndex", func(c context.Context) (any, error) {
+		return nil, p.provider.SaveIndex(c, records)
+	})
+	return err
+}
+
+func (p *guardedStoreProvider) AppendEvents(ctx context.Context, sessionID string, events []pluginapi.AgentEvent) error {
+	_, err := p.scope.guard.call(ctx, "store AppendEvents", func(c context.Context) (any, error) {
+		return nil, p.provider.AppendEvents(c, sessionID, events)
+	})
+	return err
+}
+
+func (p *guardedStoreProvider) LoadEvents(ctx context.Context, sessionID string, offset int, limit int) ([]pluginapi.AgentEvent, error) {
+	v, err := p.scope.guard.call(ctx, "store LoadEvents", func(c context.Context) (any, error) {
+		return p.provider.LoadEvents(c, sessionID, offset, limit)
+	})
+	if err != nil {
+		return nil, err
+	}
+	events, _ := v.([]pluginapi.AgentEvent)
+	return events, nil
+}
+
+func (p *guardedStoreProvider) PutBlob(ctx context.Context, sessionID string, blobID string, data []byte) error {
+	cp := append([]byte(nil), data...)
+	_, err := p.scope.guard.call(ctx, "store PutBlob", func(c context.Context) (any, error) {
+		return nil, p.provider.PutBlob(c, sessionID, blobID, cp)
+	})
+	return err
+}
+
+func (p *guardedStoreProvider) ReadBlob(ctx context.Context, sessionID string, blobID string, offset int64, limit int64) ([]byte, error) {
+	v, err := p.scope.guard.call(ctx, "store ReadBlob", func(c context.Context) (any, error) {
+		return p.provider.ReadBlob(c, sessionID, blobID, offset, limit)
+	})
+	if err != nil {
+		return nil, err
+	}
+	data, _ := v.([]byte)
+	return data, nil
+}
+
+func (p *guardedStoreProvider) DeleteSession(ctx context.Context, sessionID string) error {
+	_, err := p.scope.guard.call(ctx, "store DeleteSession", func(c context.Context) (any, error) {
+		return nil, p.provider.DeleteSession(c, sessionID)
+	})
+	return err
+}
+
+// SessionSearchProvider registers a pluggable session search provider.
+func (s *pluginScope) SessionSearchProvider(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer {
+	if !s.active.Load() || provider == nil {
+		return noopDisposer
+	}
+	wrapped := &guardedSearchProvider{scope: s, provider: provider}
+	entry := &searchProviderEntry{priority: priority, plugin: s.plugin, provider: wrapped}
+	h := s.host
+	h.addSearchProvider(entry)
+	return s.bindDispose(func() { h.removeSearchProvider(entry) })
+}
+
+type guardedSearchProvider struct {
+	scope    *pluginScope
+	provider pluginapi.SessionSearchProvider
+}
+
+func (p *guardedSearchProvider) Search(ctx context.Context, query string, limit int) ([]pluginapi.SessionSearchHit, error) {
+	v, err := p.scope.guard.call(ctx, "session search", func(c context.Context) (any, error) {
+		return p.provider.Search(c, query, limit)
+	})
+	if err != nil {
+		return nil, err
+	}
+	hits, _ := v.([]pluginapi.SessionSearchHit)
+	return hits, nil
+}
+
+// AgentMiddleware registers control-plane hooks with a priority.
+func (s *pluginScope) AgentMiddleware(priority int, middleware pluginapi.AgentMiddleware) pluginapi.Disposer {
+	if !s.active.Load() {
+		return noopDisposer
+	}
+	wrapped := s.wrapMiddleware(middleware)
+	entry := &middlewareEntry{priority: priority, plugin: s.plugin, hooks: wrapped}
+	h := s.host
+	h.addAgentMiddleware(entry)
+	return s.bindDispose(func() { h.removeAgentMiddleware(entry) })
+}
+
+func (s *pluginScope) wrapMiddleware(mw pluginapi.AgentMiddleware) pluginapi.AgentMiddleware {
+	out := mw
+	if mw.BeforePrompt != nil {
+		fn := mw.BeforePrompt
+		out.BeforePrompt = func(ctx context.Context, req pluginapi.PromptRequest) (pluginapi.PromptRequest, string, error) {
+			v, err := s.guard.call(ctx, "middleware BeforePrompt", func(c context.Context) (any, error) {
+				next, abort, err := fn(c, req)
+				return beforePromptResult{next: next, abort: abort}, err
+			})
+			if err != nil {
+				return req, "", err
+			}
+			res, _ := v.(beforePromptResult)
+			if reflect.ValueOf(res.next).IsZero() && !reflect.ValueOf(req).IsZero() {
+				return req, res.abort, nil
+			}
+			return res.next, res.abort, nil
+		}
+	}
+	if mw.OnInteraction != nil {
+		fn := mw.OnInteraction
+		out.OnInteraction = func(ctx context.Context, req pluginapi.InteractionRequest) (string, pluginapi.AgentInteractionReply, error) {
+			v, err := s.guard.call(ctx, "middleware OnInteraction", func(c context.Context) (any, error) {
+				decision, reply, err := fn(c, req)
+				return interactionResult{decision: decision, reply: reply}, err
+			})
+			if err != nil {
+				return "", pluginapi.AgentInteractionReply{}, err
+			}
+			res, _ := v.(interactionResult)
+			return res.decision, res.reply, nil
+		}
+	}
+	if mw.OnDiscreteEvent != nil {
+		fn := mw.OnDiscreteEvent
+		out.OnDiscreteEvent = func(ctx context.Context, event pluginapi.AgentEvent) {
+			_, _ = s.guard.call(ctx, "middleware OnDiscreteEvent", func(c context.Context) (any, error) {
+				fn(c, event)
+				return nil, nil
+			})
+		}
+	}
+	if mw.HandoffBuilder != nil {
+		fn := mw.HandoffBuilder
+		out.HandoffBuilder = func(ctx context.Context, srcSessionID string, targetAdapterID string) (string, error) {
+			v, err := s.guard.call(ctx, "middleware HandoffBuilder", func(c context.Context) (any, error) {
+				return fn(c, srcSessionID, targetAdapterID)
+			})
+			if err != nil {
+				return "", err
+			}
+			s, _ := v.(string)
+			return s, nil
+		}
+	}
+	if mw.RuntimePolicy != nil {
+		fn := mw.RuntimePolicy
+		out.RuntimePolicy = func(ctx context.Context, current pluginapi.RuntimePolicy) pluginapi.RuntimePolicy {
+			v, err := s.guard.call(ctx, "middleware RuntimePolicy", func(c context.Context) (any, error) {
+				return fn(c, current), nil
+			})
+			if err != nil {
+				return current
+			}
+			p, ok := v.(pluginapi.RuntimePolicy)
+			if !ok {
+				return current
+			}
+			return p
+		}
+	}
+	return out
+}
+
+type beforePromptResult struct {
+	next  pluginapi.PromptRequest
+	abort string
+}
+
+type interactionResult struct {
+	decision string
+	reply    pluginapi.AgentInteractionReply
+}
+
+// WrapCommand registers command interception middleware.
+func (s *pluginScope) WrapCommand(name string, priority int, middleware pluginapi.CommandMiddleware) pluginapi.Disposer {
+	if !s.active.Load() || name == "" {
+		return noopDisposer
+	}
+	entry := &commandMiddlewareEntry{pattern: name, priority: priority, plugin: s.plugin}
+	if middleware.Before != nil {
+		fn := middleware.Before
+		entry.before = func(ctx context.Context, call pluginapi.CommandCall) (pluginapi.CommandCall, error) {
+			v, err := s.guard.call(ctx, "command middleware before", func(c context.Context) (any, error) {
+				return fn(c, call)
+			})
+			if err != nil {
+				return call, err
+			}
+			next, ok := v.(pluginapi.CommandCall)
+			if !ok {
+				return call, fmt.Errorf("command middleware before returned %T", v)
+			}
+			// Some interpreted returns leave zero-valued struct copies when a
+			// nested slice was mutated in place; preserve the original fields.
+			if next.Name == "" {
+				next.Name = call.Name
+			}
+			if next.Args == nil {
+				next.Args = call.Args
+			}
+			return next, nil
+		}
+	}
+	if middleware.After != nil {
+		fn := middleware.After
+		entry.after = func(ctx context.Context, call pluginapi.CommandCall, result any, callErr error) (any, error) {
+			v, err := s.guard.call(ctx, "command middleware after", func(c context.Context) (any, error) {
+				return fn(c, call, result, callErr)
+			})
+			if err != nil {
+				return result, err
+			}
+			return v, nil
+		}
+	}
+	h := s.host
+	h.addCommandMiddleware(entry)
+	return s.bindDispose(func() { h.removeCommandMiddleware(entry) })
+}
+
+// KV returns a scoped persistent key-value store for this plugin.
+func (s *pluginScope) KV() (pluginapi.KVStore, error) {
+	if !s.active.Load() {
+		return nil, fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	return s.host.newScopedKV(s.plugin), nil
 }

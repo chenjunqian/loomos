@@ -1,0 +1,6 @@
+{
+  "name": "loomos-adapter-pi",
+  "version": "0.1.0",
+  "description": "Reference third-party native adapter for Pi Coding Agent (pi --mode rpc).",
+  "entry": "main.go"
+}

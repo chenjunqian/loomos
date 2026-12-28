@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	gom "github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -43,6 +44,9 @@ func New(h *host.Host) *Renderer {
 // NewStatic creates a renderer that always renders one hardcoded tree. It is
 // useful for the M0 bootstrap window and for isolated renderer tests.
 func NewStatic(tree uidesc.DescNode) *Renderer {
+	if err := uidesc.Validate(tree); err != nil {
+		tree = uidesc.ErrorNode(err.Error())
+	}
 	return &Renderer{staticTree: &tree, inputs: map[string]*string{}}
 }
 
@@ -52,11 +56,11 @@ func (r *Renderer) Content() gom.Content {
 }
 
 // View is the MyGo view function. MyGo calls it on the main thread.
+//
+// Validation happens only when buildTree() rebuilds the cached description
+// tree, never on frames served from the structural cache.
 func (r *Renderer) View(c *ui.Context) {
 	tree := r.resolveTree()
-	if err := uidesc.Validate(tree); err != nil {
-		tree = uidesc.ErrorNode(err.Error())
-	}
 	r.renderNode(c, tree, bindContext{}, "root")
 }
 
@@ -246,37 +250,37 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 	}
 	switch node.Type {
 	case uidesc.TypeColumn:
-		el := applyStyle(ui.Column(cc), node)
+		el := r.applyStyle(ui.Column(cc), node, bc)
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
 	case uidesc.TypeRow:
-		el := applyStyle(ui.Row(cc), node)
+		el := r.applyStyle(ui.Row(cc), node, bc)
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
 	case uidesc.TypeBox:
-		el := applyStyle(ui.Box(cc), node)
+		el := r.applyStyle(ui.Box(cc), node, bc)
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
 	case uidesc.TypeScroll:
-		el := applyStyle(ui.Scroll(cc), node)
+		el := r.applyStyle(ui.Scroll(cc), node, bc)
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
 	case uidesc.TypeSpacer:
-		applyStyle(ui.Spacer(cc), node)
+		r.applyStyle(ui.Spacer(cc), node, bc)
 	case uidesc.TypeDivider:
-		applyStyle(ui.Divider(cc), node)
+		r.applyStyle(ui.Divider(cc), node, bc)
 	case uidesc.TypeText:
 		text := r.textValue(node, bc)
-		applyStyle(ui.Text(cc, text), node)
+		r.applyStyle(ui.Text(cc, text), node, bc)
 	case uidesc.TypeButton:
-		label := propString(node.Props, "text")
-		el := applyStyle(ui.Button(cc, label), node)
+		label := r.textValue(node, bc)
+		el := r.applyStyle(ui.Button(cc, label), node, bc)
 		if el.Clicked() {
-			r.runCommand(c, node.On["click"])
+			r.runCommand(c, node.On["click"], bc)
 		}
 	case uidesc.TypeTextInput:
 		r.renderTextInput(cc, node, bc, path)
@@ -296,7 +300,7 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 		r.renderChildren(c, node.Children, bc, path)
 	default:
 		// Validated trees never reach this branch.
-		applyStyle(ui.Text(cc, "Unsupported node: "+node.Type), node)
+		r.applyStyle(ui.Text(cc, "Unsupported node: "+node.Type), node, bc)
 	}
 }
 
@@ -321,13 +325,13 @@ func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindC
 			}
 		}
 	}
-	el := applyStyle(ui.TextInput(c, buf), node)
+	el := r.applyStyle(ui.TextInput(c, buf), node, bc)
 	if placeholder := propString(node.Props, "placeholder"); placeholder != "" {
 		el.Placeholder(placeholder)
 	}
 	if el.Submitted() {
 		if ref, ok := node.On["submit"]; ok {
-			r.runCommand(c, ref)
+			r.runCommand(c, ref, bc)
 		}
 	}
 	if r.host != nil && signalName != "" {
@@ -357,17 +361,58 @@ func (r *Renderer) inputBuffer(signalName, nodeID, path string) *string {
 	return ptr
 }
 
-func (r *Renderer) runCommand(c *ui.Context, ref uidesc.CommandRef) {
+func (r *Renderer) runCommand(c *ui.Context, ref uidesc.CommandRef, bc bindContext) {
 	if r.host == nil || strings.TrimSpace(ref.Command) == "" {
 		return
 	}
-	_, err := r.host.ExecCommand(context.Background(), ref.Command, ref.Args)
-	if err != nil {
-		// A failed command must not crash the UI. The next frame shows the
-		// current host state.
-		log.Printf("loomos: command %s failed: %v", ref.Command, err)
+	args := r.resolveArgs(ref.Args, bc)
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.host.ExecCommand(context.Background(), ref.Command, args)
+		if err != nil {
+			log.Printf("loomos: command %s failed: %v", ref.Command, err)
+		}
+		r.host.NotifyChange()
+		done <- err
+	}()
+	// Give fast control-plane commands a tiny grace window so a single click
+	// is reflected in the same frame; slow commands keep running off the UI
+	// thread and publish state when they finish.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Millisecond):
 	}
 	c.Invalidate()
+}
+
+func (r *Renderer) resolveArgs(args []any, bc bindContext) []any {
+	if len(args) == 0 {
+		return args
+	}
+	out := make([]any, len(args))
+	for i, arg := range args {
+		out[i] = r.resolveArgValue(arg, bc)
+	}
+	return out
+}
+
+func (r *Renderer) resolveArgValue(v any, bc bindContext) any {
+	s, ok := v.(string)
+	if !ok {
+		return v
+	}
+	trimmed := strings.TrimSpace(s)
+	isExpr := trimmed == "item" || trimmed == "index" ||
+		strings.HasPrefix(trimmed, "item:") ||
+		strings.HasPrefix(trimmed, "item.") ||
+		strings.HasPrefix(trimmed, "signal:")
+	if !isExpr {
+		return v
+	}
+	if resolved, found := r.resolveBinding(trimmed, bc); found {
+		return resolved
+	}
+	return v
 }
 
 func (r *Renderer) textValue(node uidesc.DescNode, bc bindContext) string {
@@ -543,11 +588,27 @@ func nodeKey(node uidesc.DescNode, path string) string {
 	return "loomos:" + path
 }
 
-func applyStyle(el ui.Element, node uidesc.DescNode) ui.Element {
+func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContext) ui.Element {
 	if !el.Valid() {
 		return el
 	}
 	props := node.Props
+	if len(node.Bind) > 0 {
+		resolved := make(map[string]any, len(props)+len(node.Bind))
+		for k, v := range props {
+			resolved[k] = v
+		}
+		for k, expr := range node.Bind {
+			switch k {
+			case "text", "value", "items", "when":
+				continue
+			}
+			if v, ok := r.resolveBinding(expr, bc); ok {
+				resolved[k] = v
+			}
+		}
+		props = resolved
+	}
 	if props == nil {
 		return el
 	}

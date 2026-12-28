@@ -52,6 +52,9 @@ type LoadedPlugin struct {
 	Manifest Manifest
 	Fiber    *cordis.Fiber
 	Interp   *interp.Interpreter
+
+	sourceLabel string
+	source      string
 }
 
 // Loader loads and unloads source plugins under a cordis root context.
@@ -259,7 +262,7 @@ func (l *Loader) loadPlugin(id pluginid.ID, sourceLabel, dir string, manifest Ma
 		return nil, err
 	}
 
-	interpreter := interp.New(interp.Options{})
+	interpreter := interp.New(interp.Options{Env: os.Environ()})
 	if err := interpreter.Use(stdlib.Symbols); err != nil {
 		return nil, fmt.Errorf("plugin %s: inject stdlib symbols: %w", canonical, err)
 	}
@@ -296,12 +299,14 @@ func (l *Loader) loadPlugin(id pluginid.ID, sourceLabel, dir string, manifest Ma
 	}
 
 	lp := &LoadedPlugin{
-		ID:       id,
-		Name:     canonical,
-		Dir:      dir,
-		Manifest: manifest,
-		Fiber:    fiber,
-		Interp:   interpreter,
+		ID:          id,
+		Name:        canonical,
+		Dir:         dir,
+		Manifest:    manifest,
+		Fiber:       fiber,
+		Interp:      interpreter,
+		sourceLabel: sourceLabel,
+		source:      src,
 	}
 	l.mu.Lock()
 	if _, exists := l.loaded[canonical]; exists {
@@ -312,6 +317,15 @@ func (l *Loader) loadPlugin(id pluginid.ID, sourceLabel, dir string, manifest Ma
 	}
 	l.loaded[canonical] = lp
 	l.mu.Unlock()
+	if l.host != nil {
+		l.host.Emit("loomos:plugin.loaded", map[string]any{
+			"id":           canonical,
+			"name":         manifest.Name,
+			"version":      manifest.Version,
+			"description":  manifest.Description,
+			"display_name": manifest.DisplayName,
+		})
+	}
 	return lp, nil
 }
 
@@ -372,7 +386,37 @@ func (l *Loader) Unload(name string) error {
 	}
 	lp.Fiber.Dispose()
 	waitDisposed(lp.Fiber, 2*time.Second)
+	if l.host != nil {
+		l.host.Emit("loomos:plugin.unloaded", map[string]any{
+			"id":   canonical,
+			"name": lp.Manifest.Name,
+		})
+	}
 	return nil
+}
+
+// Reload disposes and reloads a loaded plugin from its original source.
+func (l *Loader) Reload(name string) error {
+	canonical, err := l.resolveLoadedID(name)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	lp := l.loaded[canonical]
+	if lp != nil {
+		delete(l.loaded, canonical)
+	}
+	l.mu.Unlock()
+	if lp == nil {
+		return fmt.Errorf("plugin %s is not loaded", name)
+	}
+	lp.Fiber.Dispose()
+	waitDisposed(lp.Fiber, 2*time.Second)
+	if l.host != nil {
+		l.host.Emit("loomos:plugin.unloaded", map[string]any{"id": canonical, "name": lp.Manifest.Name})
+	}
+	_, err = l.loadPlugin(lp.ID, lp.sourceLabel, lp.Dir, lp.Manifest, lp.source)
+	return err
 }
 
 func (l *Loader) resolveLoadedID(name string) (string, error) {

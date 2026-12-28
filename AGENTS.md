@@ -85,6 +85,9 @@ tools and agent capabilities should follow the plugin model.
    - Keep dependencies on latest stable versions; do not introduce legacy
      workarounds or stack debt.
 
+9. **Only update `README.md` when the user explicitly asks to.**
+   - Do not modify `README.md` as part of code changes unless requested.
+
 ## Repository map
 
 - `cmd/loomos/main.go` — host entry, startup loading order, unload hook,
@@ -99,7 +102,16 @@ tools and agent capabilities should follow the plugin model.
 - `internal/loader/yaegi/` — core/user plugin loading, Yaegi setup, cordis
   fiber creation, timeout/recover around `Init`, unload/lookup.
 - `internal/renderer/mygo/` — descriptor renderer, structural cache, slot
-  resolution, local signal/Show/For/TextInput bindings, style props.
+  resolution, local signal/Show/For/TextInput bindings, dynamic `CommandRef.Args`
+  resolution, style props and bound theme tokens.
+- `internal/sessionstore/` — local session ledger (`index.json`,
+  `events.jsonl`, `blobs/`), atomic writes and pluggable storage/search
+  providers.
+- `internal/agentrt/` — adapter registry, warm LRU session pool, normalized
+  event ingestion, coalesced timeline projection, text segmentation, tool
+  output folding/spilling and runtime middleware/handoff.
+- `internal/procmgr/` — managed subprocesses with process-group teardown,
+  bounded line readers and batched `OnLines` callbacks bound to `cordis-go`.
 - `internal/pluginid/` — canonical IDs and store paths:
   `loomos/<name>` (core), `local/<name>`, `github.com/<org>/<name>`.
 - `internal/pluginmanifest/` — `plugin.json` schema/parser.
@@ -108,7 +120,12 @@ tools and agent capabilities should follow the plugin model.
 - `plugins/embed.go` — embeds core plugin source directories via `//go:embed`.
 - `plugins/shell/` — layout and default header/sidebar/content slots.
 - `plugins/agent/` — AI agent chat page, signals, commands and slot entries.
-- `plugins/model-echo/` — deterministic `model.complete` provider plugin.
+- `plugins/model-echo/` — deterministic `model.complete` provider and
+  in-process `AgentAdapter` reference plugin.
+- `plugins/adapter-acp/` — generic ACP adapter profiles (Antigravity, Claude
+  Code, Codex, Pi bridges) over `HostAPI.SpawnProcess`.
+- `examples/loomos-adapter-pi/` — reference third-party native adapter plugin
+  for `pi --mode rpc` (installed with `loomos plugin install`).
 
 ## Plugin model rules
 
@@ -144,7 +161,9 @@ tools and agent capabilities should follow the plugin model.
 2. Regenerate symbols:
    `PATH="$(go env GOPATH)/bin:$PATH" go generate ./internal/pluginapi/symbols`.
 3. Implement registration/cleanup and guarded invocation in
-   `internal/host/host.go` + `scope.go`; bind cleanup to cordis context.
+   `internal/host/host.go` + `scope.go` + extension registries; wrap every
+   adapter/middleware/provider/process callback with `callGuard` and bind
+   cleanup to the plugin's cordis context (including process-group teardown).
 4. Expose read-side methods needed by the renderer/host as appropriate.
 5. Add host lifecycle/reverse-disposal tests and loader/renderer tests.
 6. Update README/AGENTS if semantics change.
@@ -182,7 +201,8 @@ go test ./...
 CGO_ENABLED=0 go test ./internal/uidesc/... ./internal/pluginapi/... \
   ./internal/host/... ./internal/loader/yaegi/... ./internal/pluginid/... \
   ./internal/pluginmanifest/... ./internal/pluginmgr/... \
-  ./internal/renderer/mygo/...
+  ./internal/renderer/mygo/... ./internal/procmgr/... \
+  ./internal/sessionstore/... ./internal/agentrt/...
 go build -o /tmp/loomos-app ./cmd/loomos
 ```
 

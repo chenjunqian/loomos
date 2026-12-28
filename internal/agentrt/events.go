@@ -1,0 +1,577 @@
+package agentrt
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"loomos/internal/pluginapi"
+)
+
+type interactionPolicyCall struct {
+	sessionID string
+	req       pluginapi.InteractionRequest
+}
+
+func normalizeEventType(t string) string {
+	return strings.ToLower(strings.TrimSpace(t))
+}
+
+func isImmediateEvent(t string) bool {
+	switch normalizeEventType(t) {
+	case "interaction", "interaction_request", "interaction_update", "interaction_resolved",
+		"plan", "metrics", "status", "error", "ext", "turn_done", "tool_call", "tool_call_update", "tool_output":
+		return true
+	}
+	return false
+}
+
+func isDiscreteEvent(t string) bool {
+	switch normalizeEventType(t) {
+	case "tool_call", "plan", "metrics", "error", "ext", "turn_done":
+		return true
+	}
+	return false
+}
+
+func payloadString(p map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := p[key]; ok && v != nil {
+			if s, ok := v.(string); ok {
+				return s
+			}
+			return fmt.Sprint(v)
+		}
+	}
+	return ""
+}
+
+func payloadBool(p map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if v, ok := p[key]; ok {
+			switch b := v.(type) {
+			case bool:
+				return b
+			case string:
+				return strings.EqualFold(b, "true") || b == "1"
+			}
+		}
+	}
+	return false
+}
+
+func payloadInt64(p map[string]any, keys ...string) (int64, bool) {
+	for _, key := range keys {
+		if v, ok := p[key]; ok && v != nil {
+			switch n := v.(type) {
+			case int:
+				return int64(n), true
+			case int32:
+				return int64(n), true
+			case int64:
+				return n, true
+			case float32:
+				return int64(n), true
+			case float64:
+				return int64(n), true
+			case uint:
+				return int64(n), true
+			case uint64:
+				return int64(n), true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (st *sessionState) nextBlockSeqLocked(prefix string) string {
+	if st.turnID != "" {
+		return prefix + ":" + st.turnID
+	}
+	return prefix
+}
+
+func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *interactionPolicyCall {
+	typ := normalizeEventType(ev.Type)
+	p := ev.Payload
+	if p == nil {
+		p = map[string]any{}
+	}
+	if ev.TurnID != "" {
+		st.turnID = ev.TurnID
+	}
+	switch typ {
+	case "text_delta", "text", "text_done":
+		role := payloadString(p, "role")
+		if role == "" {
+			role = "assistant"
+		}
+		blockID := ev.BlockID
+		if blockID == "" {
+			blockID = payloadString(p, "block_id", "blockId")
+		}
+		b := st.ensureTextBlockLocked("text", blockID, role)
+		delta := payloadString(p, "delta", "text")
+		b.appendText(delta)
+		if typ == "text_done" || payloadBool(p, "done") {
+			b.done = true
+		}
+	case "thought_delta", "thought", "thought_done", "thinking_delta":
+		blockID := ev.BlockID
+		if blockID == "" {
+			blockID = payloadString(p, "block_id", "blockId")
+		}
+		b := st.ensureTextBlockLocked("thought", blockID, "")
+		delta := payloadString(p, "delta", "text")
+		b.appendText(delta)
+		if d, ok := payloadInt64(p, "duration_ms", "durationMs"); ok {
+			b.durationMS = d
+		}
+		if d, ok := p["collapsed"].(bool); ok {
+			b.collapsed = d
+		}
+		if typ == "thought_done" || payloadBool(p, "done") {
+			b.done = true
+		}
+	case "tool_call", "tool_call_update", "tool_output":
+		callID := payloadString(p, "call_id", "callId", "tool_call_id", "id")
+		if callID == "" {
+			callID = ev.BlockID
+		}
+		if callID == "" {
+			callID = st.nextBlockSeqLocked("tool")
+		}
+		blockID := ev.BlockID
+		if blockID == "" {
+			blockID = callID
+		}
+		key := "tool:" + callID
+		b := st.ensureBlockLocked(key, "tool_call", blockID)
+		b.callID = callID
+		b.category = firstNonEmpty(payloadString(p, "category", "kind"), b.category)
+		if name := payloadString(p, "name", "title", "tool_name"); name != "" {
+			b.name = name
+		}
+		if status := payloadString(p, "status", "state"); status != "" {
+			b.toolStatus = status
+		} else if b.toolStatus == "" {
+			b.toolStatus = "running"
+		}
+		if args, ok := p["args"]; ok {
+			b.args = args
+		} else if args, ok := p["arguments"]; ok {
+			b.args = args
+		}
+		if diff, ok := p["diff"]; ok {
+			b.diff = diff
+		}
+		if out := payloadString(p, "output", "content", "result"); out != "" || p["output"] != nil {
+			appendMode := payloadBool(p, "append")
+			r.applyToolOutputLocked(st.rec.ID, b, out, appendMode)
+		} else if delta := payloadString(p, "output_delta", "delta"); delta != "" {
+			r.applyToolOutputLocked(st.rec.ID, b, delta, true)
+		} else if prev := payloadString(p, "output_preview", "preview"); prev != "" {
+			b.outputPreview = prev
+		}
+		if b.outputBytes == 0 && b.outputPreview != "" {
+			b.outputBytes = int64(len(b.outputPreview))
+			b.totalLines = countContentLines(b.outputPreview)
+		}
+		if typ == "tool_call" && payloadBool(p, "done") {
+			b.toolStatus = "done"
+		}
+	case "interaction", "interaction_request", "interaction_update", "interaction_resolved":
+		requestID := payloadString(p, "request_id", "requestId", "id")
+		if requestID == "" {
+			requestID = ev.BlockID
+		}
+		if requestID == "" {
+			requestID = st.nextBlockSeqLocked("interaction")
+		}
+		key := interactionBlockKey(requestID)
+		b := st.ensureBlockLocked(key, "interaction", requestID)
+		b.requestID = requestID
+		b.interactionKind = firstNonEmpty(payloadString(p, "kind", "interaction_kind"), b.interactionKind, "permission")
+		b.title = firstNonEmpty(payloadString(p, "title", "message"), b.title)
+		b.detail = firstNonEmpty(payloadString(p, "detail", "description", "body"), b.detail)
+		if rawOpts, ok := p["options"]; ok {
+			b.options = normalizeInteractionOptions(rawOpts)
+		}
+		status := payloadString(p, "status", "state")
+		if status == "" && b.interactionStatus == "" {
+			status = "pending"
+		}
+		if status != "" {
+			b.interactionStatus = status
+		}
+		if res := payloadString(p, "resolution", "selected_option", "option_id"); res != "" {
+			b.resolution = res
+		}
+		if b.interactionStatus == "pending" && typ != "interaction_resolved" {
+			st.status = "waiting_interaction"
+			st.rec.Status = "waiting_interaction"
+			req := pluginapi.InteractionRequest{
+				SessionID: st.rec.ID,
+				RequestID: b.requestID,
+				Kind:      b.interactionKind,
+				Title:     b.title,
+				Detail:    b.detail,
+				Options:   interactionOptions(b.options),
+			}
+			st.rec.UpdatedAt = time.Now().UTC()
+			return &interactionPolicyCall{sessionID: st.rec.ID, req: req}
+		}
+	case "plan":
+		steps := normalizeSteps(p["steps"])
+		if steps == nil {
+			steps = []any{}
+		}
+		st.planSteps = steps
+		key := "plan:" + st.turnID
+		b := st.blockByID[key]
+		if b == nil {
+			b = &block{kind: "plan", blockID: "plan-" + st.turnID}
+			st.blocks = append(st.blocks, b)
+			st.blockByID[key] = b
+		}
+		b.steps = steps
+	case "metrics":
+		model := payloadString(p, "model")
+		mode := payloadString(p, "mode")
+		in, _ := payloadInt64(p, "input_tokens", "inputTokens")
+		out, _ := payloadInt64(p, "output_tokens", "outputTokens")
+		cached, _ := payloadInt64(p, "cached_tokens", "cachedTokens")
+		latency, _ := payloadInt64(p, "latency_ms", "latencyMs")
+		ctxUsed, _ := payloadInt64(p, "context_used", "contextUsed")
+		ctxMax, _ := payloadInt64(p, "context_max", "contextMax")
+		key := "metrics:" + st.turnID
+		b := st.blockByID[key]
+		if b == nil {
+			b = &block{kind: "metrics", blockID: "metrics-" + st.turnID, metrics: map[string]any{}}
+			st.blocks = append(st.blocks, b)
+			st.blockByID[key] = b
+		}
+		if b.metrics == nil {
+			b.metrics = map[string]any{}
+		}
+		prevIn, _ := payloadInt64(b.metrics, "input_tokens")
+		prevOut, _ := payloadInt64(b.metrics, "output_tokens")
+		prevCached, _ := payloadInt64(b.metrics, "cached_tokens")
+		b.metrics["input_tokens"] = in
+		b.metrics["output_tokens"] = out
+		b.metrics["cached_tokens"] = cached
+		if model != "" {
+			b.metrics["model"] = model
+		}
+		if mode != "" {
+			b.metrics["mode"] = mode
+		}
+		if latency > 0 {
+			b.metrics["latency_ms"] = latency
+		}
+		if ctxUsed > 0 {
+			b.metrics["context_used"] = ctxUsed
+		}
+		if ctxMax > 0 {
+			b.metrics["context_max"] = ctxMax
+		}
+		if in > prevIn {
+			st.rec.MetricsTotal.InputTokens += in - prevIn
+		}
+		if out > prevOut {
+			st.rec.MetricsTotal.OutputTokens += out - prevOut
+		}
+		if cached > prevCached {
+			st.rec.MetricsTotal.CachedTokens += cached - prevCached
+		}
+		st.metrics = map[string]any{
+			"model":               firstNonEmpty(model, payloadString(st.metrics, "model")),
+			"mode":                firstNonEmpty(mode, payloadString(st.metrics, "mode")),
+			"input_tokens":        in,
+			"output_tokens":       out,
+			"cached_tokens":       cached,
+			"latency_ms":          latency,
+			"context_used":        ctxUsed,
+			"context_max":         ctxMax,
+			"total_input_tokens":  st.rec.MetricsTotal.InputTokens,
+			"total_output_tokens": st.rec.MetricsTotal.OutputTokens,
+			"total_cached_tokens": st.rec.MetricsTotal.CachedTokens,
+			"turns":               st.rec.MetricsTotal.Turns,
+		}
+	case "status":
+		state := payloadString(p, "state", "status")
+		if state != "" {
+			st.status = state
+			st.rec.Status = state
+		}
+		if tid := payloadString(p, "turn_id", "turnId"); tid != "" {
+			st.turnID = tid
+		}
+		if msg := payloadString(p, "message"); msg != "" && st.status == "error" {
+			b := st.ensureBlockLocked("error:"+st.nextBlockSeqLocked("status"), "error", "error-"+st.nextBlockSeqLocked("status"))
+			b.message = msg
+			b.code = payloadString(p, "code")
+		}
+	case "error":
+		message := firstNonEmpty(payloadString(p, "message", "error", "text"), "agent error")
+		code := payloadString(p, "code")
+		blockID := ev.BlockID
+		if blockID == "" {
+			blockID = st.nextBlockSeqLocked("error")
+		}
+		b := st.ensureBlockLocked("error:"+blockID, "error", blockID)
+		b.message = message
+		b.code = code
+		b.state = "error"
+		st.status = "error"
+		st.rec.Status = "error"
+		if msg := payloadString(p, "state"); msg != "" && msg != "error" {
+			// keep error status
+		}
+	case "ext":
+		extType := payloadString(p, "ext_type", "extType", "type")
+		if extType == "" {
+			extType = ev.BlockID
+		}
+		if extType == "" {
+			extType = "ext.unknown"
+		}
+		blockID := ev.BlockID
+		if blockID == "" {
+			blockID = extType
+		}
+		key := "ext:" + blockID
+		b := st.ensureBlockLocked(key, "ext", blockID)
+		b.extType = extType
+		if payload, ok := p["payload"]; ok {
+			b.payload = payload
+		} else if payload, ok := p["payload_json"]; ok {
+			b.payload = payload
+		} else {
+			b.payload = p
+		}
+		b.collapsed = true
+	case "turn_done":
+		st.status = "idle"
+		st.rec.Status = "idle"
+		turnID := ev.TurnID
+		if turnID == "" {
+			turnID = st.turnID
+		}
+		for _, b := range st.blocks {
+			if b.kind == "text" || b.kind == "thought" {
+				b.done = true
+			}
+		}
+		if turnID != "" && !st.turnSeen[turnID] {
+			st.turnSeen[turnID] = true
+			st.rec.MetricsTotal.Turns++
+		}
+		if st.metrics == nil {
+			st.metrics = map[string]any{}
+		}
+		st.metrics["turns"] = st.rec.MetricsTotal.Turns
+		st.metrics["total_input_tokens"] = st.rec.MetricsTotal.InputTokens
+		st.metrics["total_output_tokens"] = st.rec.MetricsTotal.OutputTokens
+		st.metrics["total_cached_tokens"] = st.rec.MetricsTotal.CachedTokens
+	case "cancel_done":
+		st.status = "idle"
+		st.rec.Status = "idle"
+	}
+	st.rec.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func normalizeInteractionOptions(raw any) []map[string]any {
+	var out []map[string]any
+	switch list := raw.(type) {
+	case []any:
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, normalizeOptionMap(m))
+			} else if s, ok := item.(string); ok {
+				out = append(out, map[string]any{"id": s, "label": s, "option_id": s})
+			}
+		}
+	case []map[string]any:
+		for _, m := range list {
+			out = append(out, normalizeOptionMap(m))
+		}
+	case []string:
+		for _, s := range list {
+			out = append(out, map[string]any{"id": s, "label": s, "option_id": s})
+		}
+	}
+	return out
+}
+
+func normalizeOptionMap(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m)+3)
+	for k, v := range m {
+		out[k] = v
+	}
+	id := firstNonEmpty(payloadString(out, "option_id", "optionId", "id", "value"))
+	label := firstNonEmpty(payloadString(out, "label", "name", "title"), id)
+	if id != "" {
+		out["id"] = id
+		out["option_id"] = id
+	}
+	if label != "" {
+		out["label"] = label
+	}
+	if _, ok := out["kind"]; !ok {
+		out["kind"] = "option"
+	}
+	return out
+}
+
+func interactionOptions(maps []map[string]any) []pluginapi.InteractionOption {
+	out := make([]pluginapi.InteractionOption, 0, len(maps))
+	for _, m := range maps {
+		out = append(out, pluginapi.InteractionOption{
+			ID:          payloadString(m, "id", "option_id", "optionId"),
+			Label:       payloadString(m, "label", "name"),
+			Kind:        payloadString(m, "kind"),
+			Description: payloadString(m, "description", "detail"),
+		})
+	}
+	return out
+}
+
+func normalizeSteps(raw any) []any {
+	switch list := raw.(type) {
+	case []any:
+		out := make([]any, 0, len(list))
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				cp := make(map[string]any, len(m)+2)
+				for k, v := range m {
+					cp[k] = v
+				}
+				if _, ok := cp["id"]; !ok {
+					cp["id"] = fmt.Sprint(len(out) + 1)
+				}
+				if _, ok := cp["title"]; !ok {
+					if step, ok := cp["step"]; ok {
+						cp["title"] = step
+					}
+				}
+				if _, ok := cp["status"]; !ok {
+					cp["status"] = "pending"
+				}
+				out = append(out, cp)
+			} else {
+				out = append(out, map[string]any{"id": fmt.Sprint(len(out) + 1), "title": fmt.Sprint(item), "status": "pending"})
+			}
+		}
+		return out
+	case []map[string]any:
+		converted := make([]any, len(list))
+		for i := range list {
+			converted[i] = list[i]
+		}
+		return normalizeSteps(converted)
+	case []string:
+		out := make([]any, 0, len(list))
+		for i, s := range list {
+			out = append(out, map[string]any{"id": fmt.Sprint(i + 1), "title": s, "status": "pending"})
+		}
+		return out
+	}
+	return nil
+}
+
+// applyIncomingEvent persists and applies one live event. It returns whether an
+// immediate projection flush is needed, plus any policy interaction request.
+func (r *Runtime) applyIncomingEvent(st *sessionState, ev pluginapi.AgentEvent) (bool, *interactionPolicyCall) {
+	st.mu.Lock()
+	if ev.SessionID == "" {
+		ev.SessionID = st.rec.ID
+	}
+	if ev.TurnID == "" {
+		ev.TurnID = st.turnID
+	}
+	st.pending = append(st.pending, ev)
+	policy := r.applyEventLocked(st, ev)
+	st.mu.Unlock()
+	return isImmediateEvent(ev.Type), policy
+}
+
+func (r *Runtime) replayEventLocked(st *sessionState, ev pluginapi.AgentEvent) {
+	_ = r.applyEventLocked(st, ev)
+}
+
+func (r *Runtime) scheduleInteractionPolicy(call *interactionPolicyCall) {
+	if call == nil || r.host == nil || r.isClosed() {
+		return
+	}
+	r.evtWG.Add(1)
+	go func() {
+		defer r.evtWG.Done()
+		r.runInteractionPolicy(call)
+	}()
+}
+
+func (r *Runtime) runInteractionPolicy(call *interactionPolicyCall) {
+	if call == nil || r.host == nil {
+		return
+	}
+	ctx := context.Background()
+	for _, mw := range r.host.AgentMiddlewares() {
+		if mw.OnInteraction == nil {
+			continue
+		}
+		decision, reply, err := mw.OnInteraction(ctx, call.req)
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(decision)) {
+		case "", "pass":
+			continue
+		case "auto_reply", "deny":
+			if reply.SessionID == "" {
+				reply.SessionID = call.sessionID
+			}
+			if reply.RequestID == "" {
+				reply.RequestID = call.req.RequestID
+			}
+			if strings.EqualFold(decision, "deny") {
+				if reply.OptionID == "" && reply.Text == "" {
+					reply.Cancelled = true
+				}
+			}
+			_ = r.ReplyInteraction(ctx, reply)
+			return
+		default:
+			return
+		}
+	}
+}
+
+func (r *Runtime) notifyDiscrete(event pluginapi.AgentEvent) {
+	if r.host == nil || r.isClosed() {
+		return
+	}
+	ev := event
+	ev.Type = normalizeEventType(ev.Type)
+	r.evtWG.Add(1)
+	go func() {
+		defer r.evtWG.Done()
+		ctx := context.Background()
+		for _, mw := range r.host.AgentMiddlewares() {
+			if mw.OnDiscreteEvent != nil {
+				mw.OnDiscreteEvent(ctx, ev)
+			}
+		}
+	}()
+}

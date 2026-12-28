@@ -16,14 +16,17 @@ import (
 	"sync"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	cordis "github.com/chenjunqian/cordis-go"
 	gom "github.com/egoist/mygo"
 
+	"loomos/internal/agentrt"
 	"loomos/internal/host"
 	loader "loomos/internal/loader/yaegi"
 	"loomos/internal/pluginmgr"
 	renderer "loomos/internal/renderer/mygo"
+	"loomos/internal/sessionstore"
 	coreplugins "loomos/plugins"
 )
 
@@ -41,7 +44,12 @@ func main() {
 	root := cordis.New(cordis.WithBaseContext(ctx))
 	defer root.Fiber().Dispose()
 
+	home, err := pluginmgr.DefaultRoot()
+	if err != nil {
+		log.Fatalf("loomos: resolve loomos home: %v", err)
+	}
 	h := host.New()
+	h.SetStateRoot(home)
 	l := loader.New(root, h)
 
 	if _, err := l.LoadCorePlugins(coreplugins.Core); err != nil {
@@ -50,10 +58,6 @@ func main() {
 
 	storeDir := *userPluginsDir
 	if storeDir == "" {
-		home, err := pluginmgr.DefaultRoot()
-		if err != nil {
-			log.Fatalf("loomos: resolve plugin store: %v", err)
-		}
 		storeDir = pluginmgr.New(home).PluginsDir
 	} else if abs, err := filepath.Abs(storeDir); err == nil {
 		storeDir = abs
@@ -61,6 +65,50 @@ func main() {
 	if _, err := l.LoadUserPluginsDir(storeDir); err != nil {
 		log.Fatalf("loomos: load user plugins from %s: %v", storeDir, err)
 	}
+
+	store, err := sessionstore.New(sessionstore.DefaultRoot(home))
+	if err != nil {
+		log.Fatalf("loomos: open session store: %v", err)
+	}
+	rt := agentrt.New(h, store)
+	defer rt.Close()
+
+	publishPlugins(h, l)
+	for _, event := range []string{"loomos:plugin.loaded", "loomos:plugin.unloaded"} {
+		h.OnListener(event, func(any) { publishPlugins(h, l) })
+	}
+	h.RegisterCommand("plugin.reload", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("plugin.reload requires a plugin id")
+		}
+		id, _ := args[0].(string)
+		return nil, l.Reload(id)
+	})
+	h.RegisterCommand("plugin.disable", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("plugin.disable requires a plugin id")
+		}
+		id, _ := args[0].(string)
+		return nil, l.Unload(id)
+	})
+	h.RegisterCommand("plugin.enable", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("plugin.enable requires a plugin id")
+		}
+		id, _ := args[0].(string)
+		if l.Get(id) != nil {
+			return id, nil
+		}
+		dir := filepath.Join(storeDir, filepath.FromSlash(id))
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			lp, err := l.LoadDir(dir)
+			if err != nil {
+				return nil, err
+			}
+			return lp.Name, nil
+		}
+		return nil, fmt.Errorf("plugin %s is not available locally", id)
+	})
 
 	// Plugin unload hook used by plugins that expose a runtime unload action.
 	h.OnListener("loomos:unload", func(payload any) {
@@ -86,12 +134,27 @@ func main() {
 
 	var winMu sync.Mutex
 	var win *gom.Window
+	invalidateCh := make(chan struct{}, 1)
+	go func() {
+		for range invalidateCh {
+			// Coalesce bursts of host notifications into a single repaint.
+			time.Sleep(8 * time.Millisecond)
+			select {
+			case <-invalidateCh:
+			default:
+			}
+			winMu.Lock()
+			w := win
+			winMu.Unlock()
+			if w != nil {
+				w.Invalidate()
+			}
+		}
+	}()
 	h.OnChange(func() {
-		winMu.Lock()
-		w := win
-		winMu.Unlock()
-		if w != nil {
-			w.Invalidate()
+		select {
+		case invalidateCh <- struct{}{}:
+		default:
 		}
 	})
 
@@ -109,6 +172,34 @@ func main() {
 	if err := gom.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func publishPlugins(h *host.Host, l *loader.Loader) {
+	names := l.Names()
+	list := make([]any, 0, len(names))
+	for _, id := range names {
+		lp := l.Get(id)
+		if lp == nil {
+			continue
+		}
+		caps := make([]any, len(lp.Manifest.Capabilities))
+		for i, c := range lp.Manifest.Capabilities {
+			caps[i] = c
+		}
+		entry := map[string]any{
+			"id":           id,
+			"name":         lp.Manifest.Name,
+			"version":      lp.Manifest.Version,
+			"description":  lp.Manifest.Description,
+			"display_name": lp.Manifest.DisplayName,
+			"capabilities": caps,
+			"contributes":  lp.Manifest.Contributes,
+			"loaded":       true,
+		}
+		list = append(list, entry)
+	}
+	h.EnsureSignal("plugins.list", []any{})
+	_ = h.SetSignalValue("plugins.list", list)
 }
 
 func runPluginCLI(args []string, stdout, stderr io.Writer) int {

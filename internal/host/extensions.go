@@ -1,0 +1,321 @@
+package host
+
+import (
+	"sort"
+	"sync"
+
+	"loomos/internal/pluginapi"
+)
+
+// RegisteredAdapter is a snapshot of one adapter registered by a plugin.
+type RegisteredAdapter struct {
+	Desc    pluginapi.AgentAdapterDescriptor
+	Adapter pluginapi.AgentAdapter
+	Plugin  string
+}
+
+type adapterEntry struct {
+	desc    pluginapi.AgentAdapterDescriptor
+	adapter pluginapi.AgentAdapter
+	plugin  string
+}
+
+func (h *Host) addAdapter(entry *adapterEntry) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if entry.desc.ID == "" {
+		return false
+	}
+	if _, exists := h.adapters[entry.desc.ID]; exists {
+		return false
+	}
+	h.adapters[entry.desc.ID] = entry
+	return true
+}
+
+func (h *Host) removeAdapter(id string, entry *adapterEntry) bool {
+	h.mu.Lock()
+	current, exists := h.adapters[id]
+	if !exists || current != entry {
+		h.mu.Unlock()
+		return false
+	}
+	delete(h.adapters, id)
+	h.mu.Unlock()
+	h.logDispose("adapter:" + id)
+	return true
+}
+
+// AgentAdapters returns a deterministic snapshot of registered adapters.
+func (h *Host) AgentAdapters() []RegisteredAdapter {
+	h.mu.RLock()
+	out := make([]RegisteredAdapter, 0, len(h.adapters))
+	for _, e := range h.adapters {
+		out = append(out, RegisteredAdapter{Desc: e.desc, Adapter: e.adapter, Plugin: e.plugin})
+	}
+	h.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Desc.ID < out[j].Desc.ID })
+	return out
+}
+
+// AgentAdapterByID returns a registered adapter by descriptor ID.
+func (h *Host) AgentAdapterByID(id string) (RegisteredAdapter, bool) {
+	h.mu.RLock()
+	e, ok := h.adapters[id]
+	h.mu.RUnlock()
+	if !ok {
+		return RegisteredAdapter{}, false
+	}
+	return RegisteredAdapter{Desc: e.desc, Adapter: e.adapter, Plugin: e.plugin}, true
+}
+
+type middlewareEntry struct {
+	priority int
+	seq      uint64
+	plugin   string
+	hooks    pluginapi.AgentMiddleware
+}
+
+func (h *Host) addAgentMiddleware(entry *middlewareEntry) {
+	h.mu.Lock()
+	entry.seq = h.nextSeqID
+	h.nextSeqID++
+	h.middlewares = append(h.middlewares, entry)
+	h.mu.Unlock()
+}
+
+func (h *Host) removeAgentMiddleware(entry *middlewareEntry) bool {
+	h.mu.Lock()
+	idx := -1
+	for i, e := range h.middlewares {
+		if e == entry {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		h.mu.Unlock()
+		return false
+	}
+	h.middlewares = append(h.middlewares[:idx], h.middlewares[idx+1:]...)
+	h.mu.Unlock()
+	h.logDispose("middleware")
+	return true
+}
+
+// AgentMiddlewares returns middleware hooks sorted by ascending priority.
+func (h *Host) AgentMiddlewares() []pluginapi.AgentMiddleware {
+	h.mu.RLock()
+	entries := append([]*middlewareEntry(nil), h.middlewares...)
+	h.mu.RUnlock()
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].priority != entries[j].priority {
+			return entries[i].priority < entries[j].priority
+		}
+		return entries[i].seq < entries[j].seq
+	})
+	out := make([]pluginapi.AgentMiddleware, len(entries))
+	for i, e := range entries {
+		out[i] = e.hooks
+	}
+	return out
+}
+
+type storeProviderEntry struct {
+	priority int
+	seq      uint64
+	plugin   string
+	provider pluginapi.SessionStoreProvider
+}
+
+type searchProviderEntry struct {
+	priority int
+	seq      uint64
+	plugin   string
+	provider pluginapi.SessionSearchProvider
+}
+
+func (h *Host) addStoreProvider(entry *storeProviderEntry) {
+	h.mu.Lock()
+	entry.seq = h.nextSeqID
+	h.nextSeqID++
+	h.storeProviders = append(h.storeProviders, entry)
+	h.mu.Unlock()
+}
+
+func (h *Host) removeStoreProvider(entry *storeProviderEntry) bool {
+	h.mu.Lock()
+	idx := -1
+	for i, e := range h.storeProviders {
+		if e == entry {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		h.mu.Unlock()
+		return false
+	}
+	h.storeProviders = append(h.storeProviders[:idx], h.storeProviders[idx+1:]...)
+	h.mu.Unlock()
+	h.logDispose("sessionstore")
+	return true
+}
+
+// SessionStoreProvider returns the highest-priority registered provider, or
+// nil when the host default local store should be used.
+func (h *Host) SessionStoreProvider() pluginapi.SessionStoreProvider {
+	h.mu.RLock()
+	entries := append([]*storeProviderEntry(nil), h.storeProviders...)
+	h.mu.RUnlock()
+	if len(entries) == 0 {
+		return nil
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].priority != entries[j].priority {
+			return entries[i].priority > entries[j].priority
+		}
+		return entries[i].seq > entries[j].seq
+	})
+	return entries[0].provider
+}
+
+func (h *Host) addSearchProvider(entry *searchProviderEntry) {
+	h.mu.Lock()
+	entry.seq = h.nextSeqID
+	h.nextSeqID++
+	h.searchProviders = append(h.searchProviders, entry)
+	h.mu.Unlock()
+}
+
+func (h *Host) removeSearchProvider(entry *searchProviderEntry) bool {
+	h.mu.Lock()
+	idx := -1
+	for i, e := range h.searchProviders {
+		if e == entry {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		h.mu.Unlock()
+		return false
+	}
+	h.searchProviders = append(h.searchProviders[:idx], h.searchProviders[idx+1:]...)
+	h.mu.Unlock()
+	h.logDispose("sessionsearch")
+	return true
+}
+
+// SessionSearchProvider returns the highest-priority registered search
+// provider, or nil for the default substring search.
+func (h *Host) SessionSearchProvider() pluginapi.SessionSearchProvider {
+	h.mu.RLock()
+	entries := append([]*searchProviderEntry(nil), h.searchProviders...)
+	h.mu.RUnlock()
+	if len(entries) == 0 {
+		return nil
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].priority != entries[j].priority {
+			return entries[i].priority > entries[j].priority
+		}
+		return entries[i].seq > entries[j].seq
+	})
+	return entries[0].provider
+}
+
+type commandMiddlewareEntry struct {
+	pattern  string
+	priority int
+	seq      uint64
+	plugin   string
+	before   pluginapi.CommandBeforeFunc
+	after    pluginapi.CommandAfterFunc
+}
+
+func (h *Host) addCommandMiddleware(entry *commandMiddlewareEntry) {
+	h.mu.Lock()
+	entry.seq = h.nextSeqID
+	h.nextSeqID++
+	h.commandMW = append(h.commandMW, entry)
+	h.mu.Unlock()
+}
+
+func (h *Host) removeCommandMiddleware(entry *commandMiddlewareEntry) bool {
+	h.mu.Lock()
+	idx := -1
+	for i, e := range h.commandMW {
+		if e == entry {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		h.mu.Unlock()
+		return false
+	}
+	h.commandMW = append(h.commandMW[:idx], h.commandMW[idx+1:]...)
+	h.mu.Unlock()
+	h.logDispose("commandmw:" + entry.pattern)
+	return true
+}
+
+// EnsureSignal returns the named signal, creating it as a host-owned signal if
+// it does not exist yet.
+func (h *Host) EnsureSignal(name string, initial any) pluginapi.Signal {
+	h.mu.Lock()
+	if sig, ok := h.signals[name]; ok {
+		h.mu.Unlock()
+		return sig
+	}
+	sig := &signalImpl{host: h, name: name, value: initial}
+	h.signals[name] = sig
+	h.bumpStructureLocked()
+	h.mu.Unlock()
+	return sig
+}
+
+// SetSignalValueIfExists updates a signal when it is registered. It returns
+// true when the signal existed.
+func (h *Host) SetSignalValueIfExists(name string, v any) bool {
+	h.mu.RLock()
+	sig, ok := h.signals[name]
+	h.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	sig.Set(v)
+	return true
+}
+
+// RegisterCommand registers a host-owned command outside any plugin scope.
+// The returned disposer removes it.
+func (h *Host) RegisterCommand(name string, handler pluginapi.CommandHandler) pluginapi.Disposer {
+	if name == "" || handler == nil {
+		return func() {}
+	}
+	entry := &commandEntry{name: name, plugin: "host", handler: handler}
+	if !h.addCommand(entry) {
+		return func() {}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() { h.removeCommand(name, entry) })
+	}
+}
+
+// SetStateRoot configures the root directory used by scoped KV stores.
+func (h *Host) SetStateRoot(root string) {
+	h.mu.Lock()
+	h.stateRoot = root
+	h.mu.Unlock()
+}
+
+// StateRoot returns the configured root directory used for plugin state.
+func (h *Host) StateRoot() string {
+	h.mu.RLock()
+	root := h.stateRoot
+	h.mu.RUnlock()
+	return root
+}

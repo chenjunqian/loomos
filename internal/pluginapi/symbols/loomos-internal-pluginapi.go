@@ -19,35 +19,147 @@ func init() {
 		"SlotWrap":    reflect.ValueOf(pluginapi.SlotWrap),
 
 		// type definitions
-		"CommandHandler": reflect.ValueOf((*pluginapi.CommandHandler)(nil)),
-		"Disposer":       reflect.ValueOf((*pluginapi.Disposer)(nil)),
-		"HostAPI":        reflect.ValueOf((*pluginapi.HostAPI)(nil)),
-		"PageContext":    reflect.ValueOf((*pluginapi.PageContext)(nil)),
-		"PageProvider":   reflect.ValueOf((*pluginapi.PageProvider)(nil)),
-		"Signal":         reflect.ValueOf((*pluginapi.Signal)(nil)),
-		"SlotContext":    reflect.ValueOf((*pluginapi.SlotContext)(nil)),
-		"SlotMode":       reflect.ValueOf((*pluginapi.SlotMode)(nil)),
-		"SlotProvider":   reflect.ValueOf((*pluginapi.SlotProvider)(nil)),
+		"AgentAdapter":           reflect.ValueOf((*pluginapi.AgentAdapter)(nil)),
+		"AgentAdapterDescriptor": reflect.ValueOf((*pluginapi.AgentAdapterDescriptor)(nil)),
+		"AgentCapabilities":      reflect.ValueOf((*pluginapi.AgentCapabilities)(nil)),
+		"AgentEvent":             reflect.ValueOf((*pluginapi.AgentEvent)(nil)),
+		"AgentInteractionReply":  reflect.ValueOf((*pluginapi.AgentInteractionReply)(nil)),
+		"AgentMiddleware":        reflect.ValueOf((*pluginapi.AgentMiddleware)(nil)),
+		"AgentOpenRequest":       reflect.ValueOf((*pluginapi.AgentOpenRequest)(nil)),
+		"AgentOpenResult":        reflect.ValueOf((*pluginapi.AgentOpenResult)(nil)),
+		"AgentOption":            reflect.ValueOf((*pluginapi.AgentOption)(nil)),
+		"AgentProbeResult":       reflect.ValueOf((*pluginapi.AgentProbeResult)(nil)),
+		"AgentPromptRequest":     reflect.ValueOf((*pluginapi.AgentPromptRequest)(nil)),
+		"AgentStreamSink":        reflect.ValueOf((*pluginapi.AgentStreamSink)(nil)),
+		"BeforePromptFunc":       reflect.ValueOf((*pluginapi.BeforePromptFunc)(nil)),
+		"CommandAfterFunc":       reflect.ValueOf((*pluginapi.CommandAfterFunc)(nil)),
+		"CommandBeforeFunc":      reflect.ValueOf((*pluginapi.CommandBeforeFunc)(nil)),
+		"CommandCall":            reflect.ValueOf((*pluginapi.CommandCall)(nil)),
+		"CommandHandler":         reflect.ValueOf((*pluginapi.CommandHandler)(nil)),
+		"CommandMiddleware":      reflect.ValueOf((*pluginapi.CommandMiddleware)(nil)),
+		"Disposer":               reflect.ValueOf((*pluginapi.Disposer)(nil)),
+		"HandoffBuilderFunc":     reflect.ValueOf((*pluginapi.HandoffBuilderFunc)(nil)),
+		"HostAPI":                reflect.ValueOf((*pluginapi.HostAPI)(nil)),
+		"InteractionOption":      reflect.ValueOf((*pluginapi.InteractionOption)(nil)),
+		"InteractionRequest":     reflect.ValueOf((*pluginapi.InteractionRequest)(nil)),
+		"KVStore":                reflect.ValueOf((*pluginapi.KVStore)(nil)),
+		"ManagedProcess":         reflect.ValueOf((*pluginapi.ManagedProcess)(nil)),
+		"OnDiscreteEventFunc":    reflect.ValueOf((*pluginapi.OnDiscreteEventFunc)(nil)),
+		"OnInteractionFunc":      reflect.ValueOf((*pluginapi.OnInteractionFunc)(nil)),
+		"PageContext":            reflect.ValueOf((*pluginapi.PageContext)(nil)),
+		"PageProvider":           reflect.ValueOf((*pluginapi.PageProvider)(nil)),
+		"ProcessSpec":            reflect.ValueOf((*pluginapi.ProcessSpec)(nil)),
+		"PromptRequest":          reflect.ValueOf((*pluginapi.PromptRequest)(nil)),
+		"RuntimePolicy":          reflect.ValueOf((*pluginapi.RuntimePolicy)(nil)),
+		"RuntimePolicyFunc":      reflect.ValueOf((*pluginapi.RuntimePolicyFunc)(nil)),
+		"SessionMetrics":         reflect.ValueOf((*pluginapi.SessionMetrics)(nil)),
+		"SessionRecord":          reflect.ValueOf((*pluginapi.SessionRecord)(nil)),
+		"SessionSearchHit":       reflect.ValueOf((*pluginapi.SessionSearchHit)(nil)),
+		"SessionSearchProvider":  reflect.ValueOf((*pluginapi.SessionSearchProvider)(nil)),
+		"SessionStoreProvider":   reflect.ValueOf((*pluginapi.SessionStoreProvider)(nil)),
+		"Signal":                 reflect.ValueOf((*pluginapi.Signal)(nil)),
+		"SlotContext":            reflect.ValueOf((*pluginapi.SlotContext)(nil)),
+		"SlotMode":               reflect.ValueOf((*pluginapi.SlotMode)(nil)),
+		"SlotProvider":           reflect.ValueOf((*pluginapi.SlotProvider)(nil)),
 
 		// interface wrapper definitions
-		"_HostAPI": reflect.ValueOf((*_loomos_internal_pluginapi_HostAPI)(nil)),
-		"_Signal":  reflect.ValueOf((*_loomos_internal_pluginapi_Signal)(nil)),
+		"_AgentAdapter":          reflect.ValueOf((*_loomos_internal_pluginapi_AgentAdapter)(nil)),
+		"_AgentStreamSink":       reflect.ValueOf((*_loomos_internal_pluginapi_AgentStreamSink)(nil)),
+		"_HostAPI":               reflect.ValueOf((*_loomos_internal_pluginapi_HostAPI)(nil)),
+		"_KVStore":               reflect.ValueOf((*_loomos_internal_pluginapi_KVStore)(nil)),
+		"_ManagedProcess":        reflect.ValueOf((*_loomos_internal_pluginapi_ManagedProcess)(nil)),
+		"_SessionSearchProvider": reflect.ValueOf((*_loomos_internal_pluginapi_SessionSearchProvider)(nil)),
+		"_SessionStoreProvider":  reflect.ValueOf((*_loomos_internal_pluginapi_SessionStoreProvider)(nil)),
+		"_Signal":                reflect.ValueOf((*_loomos_internal_pluginapi_Signal)(nil)),
 	}
+}
+
+// _loomos_internal_pluginapi_AgentAdapter is an interface wrapper for AgentAdapter type
+type _loomos_internal_pluginapi_AgentAdapter struct {
+	IValue            interface{}
+	WCancel           func(ctx context.Context, sessionID string, turnID string) error
+	WCloseSession     func(ctx context.Context, sessionID string) error
+	WOpenSession      func(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error)
+	WProbe            func(ctx context.Context) (pluginapi.AgentProbeResult, error)
+	WReplyInteraction func(ctx context.Context, reply pluginapi.AgentInteractionReply) error
+	WSendPrompt       func(ctx context.Context, req pluginapi.AgentPromptRequest) error
+	WSetOption        func(ctx context.Context, sessionID string, optionID string, value string) error
+}
+
+func (W _loomos_internal_pluginapi_AgentAdapter) Cancel(ctx context.Context, sessionID string, turnID string) error {
+	return W.WCancel(ctx, sessionID, turnID)
+}
+func (W _loomos_internal_pluginapi_AgentAdapter) CloseSession(ctx context.Context, sessionID string) error {
+	return W.WCloseSession(ctx, sessionID)
+}
+func (W _loomos_internal_pluginapi_AgentAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	return W.WOpenSession(ctx, req)
+}
+func (W _loomos_internal_pluginapi_AgentAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
+	return W.WProbe(ctx)
+}
+func (W _loomos_internal_pluginapi_AgentAdapter) ReplyInteraction(ctx context.Context, reply pluginapi.AgentInteractionReply) error {
+	return W.WReplyInteraction(ctx, reply)
+}
+func (W _loomos_internal_pluginapi_AgentAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error {
+	return W.WSendPrompt(ctx, req)
+}
+func (W _loomos_internal_pluginapi_AgentAdapter) SetOption(ctx context.Context, sessionID string, optionID string, value string) error {
+	return W.WSetOption(ctx, sessionID, optionID, value)
+}
+
+// _loomos_internal_pluginapi_AgentStreamSink is an interface wrapper for AgentStreamSink type
+type _loomos_internal_pluginapi_AgentStreamSink struct {
+	IValue            interface{}
+	WEmit             func(events []pluginapi.AgentEvent)
+	WEmitTextDelta    func(sessionID string, turnID string, blockID string, role string, delta string)
+	WEmitThoughtDelta func(sessionID string, turnID string, blockID string, delta string)
+	WUpdateBackendRef func(sessionID string, ref map[string]any)
+	WUpdateOptions    func(sessionID string, options []pluginapi.AgentOption)
+}
+
+func (W _loomos_internal_pluginapi_AgentStreamSink) Emit(events []pluginapi.AgentEvent) {
+	W.WEmit(events)
+}
+func (W _loomos_internal_pluginapi_AgentStreamSink) EmitTextDelta(sessionID string, turnID string, blockID string, role string, delta string) {
+	W.WEmitTextDelta(sessionID, turnID, blockID, role, delta)
+}
+func (W _loomos_internal_pluginapi_AgentStreamSink) EmitThoughtDelta(sessionID string, turnID string, blockID string, delta string) {
+	W.WEmitThoughtDelta(sessionID, turnID, blockID, delta)
+}
+func (W _loomos_internal_pluginapi_AgentStreamSink) UpdateBackendRef(sessionID string, ref map[string]any) {
+	W.WUpdateBackendRef(sessionID, ref)
+}
+func (W _loomos_internal_pluginapi_AgentStreamSink) UpdateOptions(sessionID string, options []pluginapi.AgentOption) {
+	W.WUpdateOptions(sessionID, options)
 }
 
 // _loomos_internal_pluginapi_HostAPI is an interface wrapper for HostAPI type
 type _loomos_internal_pluginapi_HostAPI struct {
-	IValue       interface{}
-	WCommand     func(name string, handler pluginapi.CommandHandler) pluginapi.Disposer
-	WEmit        func(event string, payload any)
-	WExecCommand func(ctx context.Context, name string, args []any) (any, error)
-	WNavigate    func(pageID string)
-	WOn          func(event string, handler func(payload any)) pluginapi.Disposer
-	WPage        func(id string, provider pluginapi.PageProvider) pluginapi.Disposer
-	WSignal      func(name string, initial any) (pluginapi.Signal, pluginapi.Disposer, error)
-	WSlot        func(name string, mode pluginapi.SlotMode, priority int, provider pluginapi.SlotProvider) pluginapi.Disposer
+	IValue                 interface{}
+	WAgentAdapter          func(desc pluginapi.AgentAdapterDescriptor, adapter pluginapi.AgentAdapter) pluginapi.Disposer
+	WAgentMiddleware       func(priority int, middleware pluginapi.AgentMiddleware) pluginapi.Disposer
+	WCommand               func(name string, handler pluginapi.CommandHandler) pluginapi.Disposer
+	WEmit                  func(event string, payload any)
+	WExecCommand           func(ctx context.Context, name string, args []any) (any, error)
+	WKV                    func() (pluginapi.KVStore, error)
+	WNavigate              func(pageID string)
+	WOn                    func(event string, handler func(payload any)) pluginapi.Disposer
+	WPage                  func(id string, provider pluginapi.PageProvider) pluginapi.Disposer
+	WSessionSearchProvider func(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer
+	WSessionStoreProvider  func(priority int, provider pluginapi.SessionStoreProvider) pluginapi.Disposer
+	WSignal                func(name string, initial any) (pluginapi.Signal, pluginapi.Disposer, error)
+	WSlot                  func(name string, mode pluginapi.SlotMode, priority int, provider pluginapi.SlotProvider) pluginapi.Disposer
+	WSpawnProcess          func(spec pluginapi.ProcessSpec) (pluginapi.ManagedProcess, error)
+	WWrapCommand           func(name string, priority int, middleware pluginapi.CommandMiddleware) pluginapi.Disposer
 }
 
+func (W _loomos_internal_pluginapi_HostAPI) AgentAdapter(desc pluginapi.AgentAdapterDescriptor, adapter pluginapi.AgentAdapter) pluginapi.Disposer {
+	return W.WAgentAdapter(desc, adapter)
+}
+func (W _loomos_internal_pluginapi_HostAPI) AgentMiddleware(priority int, middleware pluginapi.AgentMiddleware) pluginapi.Disposer {
+	return W.WAgentMiddleware(priority, middleware)
+}
 func (W _loomos_internal_pluginapi_HostAPI) Command(name string, handler pluginapi.CommandHandler) pluginapi.Disposer {
 	return W.WCommand(name, handler)
 }
@@ -55,18 +167,101 @@ func (W _loomos_internal_pluginapi_HostAPI) Emit(event string, payload any) { W.
 func (W _loomos_internal_pluginapi_HostAPI) ExecCommand(ctx context.Context, name string, args []any) (any, error) {
 	return W.WExecCommand(ctx, name, args)
 }
-func (W _loomos_internal_pluginapi_HostAPI) Navigate(pageID string) { W.WNavigate(pageID) }
+func (W _loomos_internal_pluginapi_HostAPI) KV() (pluginapi.KVStore, error) { return W.WKV() }
+func (W _loomos_internal_pluginapi_HostAPI) Navigate(pageID string)         { W.WNavigate(pageID) }
 func (W _loomos_internal_pluginapi_HostAPI) On(event string, handler func(payload any)) pluginapi.Disposer {
 	return W.WOn(event, handler)
 }
 func (W _loomos_internal_pluginapi_HostAPI) Page(id string, provider pluginapi.PageProvider) pluginapi.Disposer {
 	return W.WPage(id, provider)
 }
+func (W _loomos_internal_pluginapi_HostAPI) SessionSearchProvider(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer {
+	return W.WSessionSearchProvider(priority, provider)
+}
+func (W _loomos_internal_pluginapi_HostAPI) SessionStoreProvider(priority int, provider pluginapi.SessionStoreProvider) pluginapi.Disposer {
+	return W.WSessionStoreProvider(priority, provider)
+}
 func (W _loomos_internal_pluginapi_HostAPI) Signal(name string, initial any) (pluginapi.Signal, pluginapi.Disposer, error) {
 	return W.WSignal(name, initial)
 }
 func (W _loomos_internal_pluginapi_HostAPI) Slot(name string, mode pluginapi.SlotMode, priority int, provider pluginapi.SlotProvider) pluginapi.Disposer {
 	return W.WSlot(name, mode, priority, provider)
+}
+func (W _loomos_internal_pluginapi_HostAPI) SpawnProcess(spec pluginapi.ProcessSpec) (pluginapi.ManagedProcess, error) {
+	return W.WSpawnProcess(spec)
+}
+func (W _loomos_internal_pluginapi_HostAPI) WrapCommand(name string, priority int, middleware pluginapi.CommandMiddleware) pluginapi.Disposer {
+	return W.WWrapCommand(name, priority, middleware)
+}
+
+// _loomos_internal_pluginapi_KVStore is an interface wrapper for KVStore type
+type _loomos_internal_pluginapi_KVStore struct {
+	IValue  interface{}
+	WDelete func(key string) error
+	WGet    func(key string) (any, bool)
+	WList   func() map[string]any
+	WSet    func(key string, value any) error
+}
+
+func (W _loomos_internal_pluginapi_KVStore) Delete(key string) error    { return W.WDelete(key) }
+func (W _loomos_internal_pluginapi_KVStore) Get(key string) (any, bool) { return W.WGet(key) }
+func (W _loomos_internal_pluginapi_KVStore) List() map[string]any       { return W.WList() }
+func (W _loomos_internal_pluginapi_KVStore) Set(key string, value any) error {
+	return W.WSet(key, value)
+}
+
+// _loomos_internal_pluginapi_ManagedProcess is an interface wrapper for ManagedProcess type
+type _loomos_internal_pluginapi_ManagedProcess struct {
+	IValue     interface{}
+	WClose     func() error
+	WPID       func() int
+	WWriteLine func(line string) error
+}
+
+func (W _loomos_internal_pluginapi_ManagedProcess) Close() error { return W.WClose() }
+func (W _loomos_internal_pluginapi_ManagedProcess) PID() int     { return W.WPID() }
+func (W _loomos_internal_pluginapi_ManagedProcess) WriteLine(line string) error {
+	return W.WWriteLine(line)
+}
+
+// _loomos_internal_pluginapi_SessionSearchProvider is an interface wrapper for SessionSearchProvider type
+type _loomos_internal_pluginapi_SessionSearchProvider struct {
+	IValue  interface{}
+	WSearch func(ctx context.Context, query string, limit int) ([]pluginapi.SessionSearchHit, error)
+}
+
+func (W _loomos_internal_pluginapi_SessionSearchProvider) Search(ctx context.Context, query string, limit int) ([]pluginapi.SessionSearchHit, error) {
+	return W.WSearch(ctx, query, limit)
+}
+
+// _loomos_internal_pluginapi_SessionStoreProvider is an interface wrapper for SessionStoreProvider type
+type _loomos_internal_pluginapi_SessionStoreProvider struct {
+	IValue         interface{}
+	WAppendEvents  func(ctx context.Context, sessionID string, events []pluginapi.AgentEvent) error
+	WDeleteSession func(ctx context.Context, sessionID string) error
+	WLoadEvents    func(ctx context.Context, sessionID string, offset int, limit int) ([]pluginapi.AgentEvent, error)
+	WPutBlob       func(ctx context.Context, sessionID string, blobID string, data []byte) error
+	WReadBlob      func(ctx context.Context, sessionID string, blobID string, offset int64, limit int64) ([]byte, error)
+	WSaveIndex     func(ctx context.Context, records []pluginapi.SessionRecord) error
+}
+
+func (W _loomos_internal_pluginapi_SessionStoreProvider) AppendEvents(ctx context.Context, sessionID string, events []pluginapi.AgentEvent) error {
+	return W.WAppendEvents(ctx, sessionID, events)
+}
+func (W _loomos_internal_pluginapi_SessionStoreProvider) DeleteSession(ctx context.Context, sessionID string) error {
+	return W.WDeleteSession(ctx, sessionID)
+}
+func (W _loomos_internal_pluginapi_SessionStoreProvider) LoadEvents(ctx context.Context, sessionID string, offset int, limit int) ([]pluginapi.AgentEvent, error) {
+	return W.WLoadEvents(ctx, sessionID, offset, limit)
+}
+func (W _loomos_internal_pluginapi_SessionStoreProvider) PutBlob(ctx context.Context, sessionID string, blobID string, data []byte) error {
+	return W.WPutBlob(ctx, sessionID, blobID, data)
+}
+func (W _loomos_internal_pluginapi_SessionStoreProvider) ReadBlob(ctx context.Context, sessionID string, blobID string, offset int64, limit int64) ([]byte, error) {
+	return W.WReadBlob(ctx, sessionID, blobID, offset, limit)
+}
+func (W _loomos_internal_pluginapi_SessionStoreProvider) SaveIndex(ctx context.Context, records []pluginapi.SessionRecord) error {
+	return W.WSaveIndex(ctx, records)
 }
 
 // _loomos_internal_pluginapi_Signal is an interface wrapper for Signal type

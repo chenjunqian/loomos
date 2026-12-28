@@ -12,6 +12,7 @@ package pluginapi
 
 import (
 	"context"
+	"time"
 
 	"loomos/internal/uidesc"
 )
@@ -75,4 +76,280 @@ type HostAPI interface {
 
 	On(event string, handler func(payload any)) Disposer
 	Emit(event string, payload any)
+
+	AgentAdapter(desc AgentAdapterDescriptor, adapter AgentAdapter) Disposer
+	SpawnProcess(spec ProcessSpec) (ManagedProcess, error)
+	SessionStoreProvider(priority int, provider SessionStoreProvider) Disposer
+	SessionSearchProvider(priority int, provider SessionSearchProvider) Disposer
+	AgentMiddleware(priority int, middleware AgentMiddleware) Disposer
+	WrapCommand(name string, priority int, middleware CommandMiddleware) Disposer
+	KV() (KVStore, error)
 }
+
+// AgentCapabilities declares optional features supported by an adapter.
+type AgentCapabilities struct {
+	Streaming    bool
+	Resume       bool
+	Cancel       bool
+	Options      bool
+	Interactions bool
+	Steering     bool
+	Fork         bool
+}
+
+// AgentOption describes a user-selectable runtime knob (model, mode, etc.).
+type AgentOption struct {
+	ID       string
+	Label    string
+	Value    string
+	Choices  []string
+	Category string // "model", "mode", "thinking", "custom"
+}
+
+// AgentAdapterDescriptor identifies an adapter registered by a plugin.
+type AgentAdapterDescriptor struct {
+	ID           string
+	DisplayName  string
+	Description  string
+	Capabilities AgentCapabilities
+	Options      []AgentOption
+}
+
+// AgentEvent is one normalized event emitted by an adapter into the host.
+type AgentEvent struct {
+	Type      string         `json:"type"`
+	SessionID string         `json:"session_id,omitempty"`
+	TurnID    string         `json:"turn_id,omitempty"`
+	BlockID   string         `json:"block_id,omitempty"`
+	Payload   map[string]any `json:"payload,omitempty"`
+}
+
+// AgentStreamSink is implemented by the host (compiled Go). It is safe to call
+// from any goroutine and never blocks waiting for UI rendering or disk sync.
+type AgentStreamSink interface {
+	Emit(events []AgentEvent)
+	EmitTextDelta(sessionID, turnID, blockID, role, delta string)
+	EmitThoughtDelta(sessionID, turnID, blockID, delta string)
+	UpdateBackendRef(sessionID string, ref map[string]any)
+	UpdateOptions(sessionID string, options []AgentOption)
+}
+
+// AgentOpenRequest opens or resumes one session.
+type AgentOpenRequest struct {
+	SessionID  string
+	CWD        string
+	BackendRef map[string]any
+	Options    map[string]string
+	Sink       AgentStreamSink
+}
+
+// AgentOpenResult returns the adapter's opaque resume anchor and active options.
+type AgentOpenResult struct {
+	BackendRef map[string]any
+	Options    []AgentOption
+	Title      string
+}
+
+// AgentPromptRequest initiates or steers one turn.
+type AgentPromptRequest struct {
+	SessionID string
+	TurnID    string
+	Text      string
+	Mode      string // "prompt" or "steer"
+	Meta      map[string]any
+}
+
+// AgentInteractionReply returns the user's decision for a pending interaction.
+type AgentInteractionReply struct {
+	SessionID string
+	RequestID string
+	OptionID  string
+	Text      string
+	Cancelled bool
+}
+
+// AgentProbeResult reports whether the backing CLI/service is available.
+type AgentProbeResult struct {
+	Available bool
+	Version   string
+	Detail    string
+}
+
+// AgentAdapter is implemented by plugins providing an agent backend.
+// All callbacks are invoked asynchronously on the control plane, wrapped by
+// the host's callGuard (panic recovery + timeout).
+type AgentAdapter interface {
+	Probe(ctx context.Context) (AgentProbeResult, error)
+	OpenSession(ctx context.Context, req AgentOpenRequest) (AgentOpenResult, error)
+	SendPrompt(ctx context.Context, req AgentPromptRequest) error
+	Cancel(ctx context.Context, sessionID string, turnID string) error
+	ReplyInteraction(ctx context.Context, reply AgentInteractionReply) error
+	SetOption(ctx context.Context, sessionID string, optionID string, value string) error
+	CloseSession(ctx context.Context, sessionID string) error
+}
+
+// ProcessSpec configures a host-managed line-oriented subprocess.
+type ProcessSpec struct {
+	Command         string
+	Args            []string
+	CWD             string
+	Env             []string
+	FlushIntervalMS int // default 20ms (bounded 5..100ms)
+	MaxBatchLines   int // default 64
+	MaxBatchBytes   int // default 32768
+	MaxLineBytes    int // default 4194304 (4 MiB; oversized lines truncated safely)
+	OnLines         func(lines []string)
+	OnStderrLines   func(lines []string)
+	OnExit          func(exitCode int, err error)
+}
+
+// ManagedProcess is bound to the plugin's cordis-go lifecycle. Unloading the
+// plugin or calling Close terminates the entire OS process group.
+type ManagedProcess interface {
+	PID() int
+	WriteLine(line string) error
+	Close() error
+}
+
+// SessionMetrics aggregates token usage and turn counts for a session.
+type SessionMetrics struct {
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+	CachedTokens int64 `json:"cached_tokens"`
+	Turns        int64 `json:"turns"`
+}
+
+// SessionRecord is one entry in the local session index.
+type SessionRecord struct {
+	ID              string         `json:"id"`
+	Title           string         `json:"title"`
+	Workspace       string         `json:"workspace,omitempty"`
+	CWD             string         `json:"cwd,omitempty"`
+	AdapterID       string         `json:"adapter_id,omitempty"`
+	Profile         string         `json:"profile,omitempty"`
+	Status          string         `json:"status,omitempty"`
+	ParentSessionID string         `json:"parent_session_id,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	BackendRef      map[string]any `json:"backend_ref,omitempty"`
+	MetricsTotal    SessionMetrics `json:"metrics_total"`
+	Meta            map[string]any `json:"meta,omitempty"`
+}
+
+// SessionSearchHit is one search result returned by a SessionSearchProvider.
+type SessionSearchHit struct {
+	SessionID string  `json:"session_id"`
+	Title     string  `json:"title,omitempty"`
+	Snippet   string  `json:"snippet,omitempty"`
+	Score     float64 `json:"score,omitempty"`
+}
+
+// SessionStoreProvider is a pluggable persistence backend. The highest
+// priority provider replaces the default local files backend.
+type SessionStoreProvider interface {
+	SaveIndex(ctx context.Context, records []SessionRecord) error
+	AppendEvents(ctx context.Context, sessionID string, events []AgentEvent) error
+	LoadEvents(ctx context.Context, sessionID string, offset int, limit int) ([]AgentEvent, error)
+	PutBlob(ctx context.Context, sessionID string, blobID string, data []byte) error
+	ReadBlob(ctx context.Context, sessionID string, blobID string, offset int64, limit int64) ([]byte, error)
+	DeleteSession(ctx context.Context, sessionID string) error
+}
+
+// SessionSearchProvider ranks sessions for a sidebar search query.
+type SessionSearchProvider interface {
+	Search(ctx context.Context, query string, limit int) ([]SessionSearchHit, error)
+}
+
+// PromptRequest is the mutable prompt context passed through BeforePrompt
+// middleware before it is dispatched to an adapter.
+type PromptRequest struct {
+	SessionID string
+	TurnID    string
+	Text      string
+	Mode      string
+	AdapterID string
+	CWD       string
+	Options   map[string]string
+	Meta      map[string]any
+}
+
+// BeforePromptFunc may rewrite a prompt, route it to another adapter, or abort
+// the turn by returning a non-empty abort reason.
+type BeforePromptFunc func(ctx context.Context, req PromptRequest) (PromptRequest, string, error)
+
+// InteractionOption is one selectable choice on an interaction request.
+type InteractionOption struct {
+	ID          string
+	Label       string
+	Kind        string
+	Description string
+}
+
+// InteractionRequest is a normalized human-in-the-loop prompt.
+type InteractionRequest struct {
+	SessionID string
+	RequestID string
+	Kind      string
+	Title     string
+	Detail    string
+	Options   []InteractionOption
+}
+
+// OnInteractionFunc returns a policy decision ("pass", "auto_reply" or "deny")
+// and the reply to dispatch when the decision is not "pass".
+type OnInteractionFunc func(ctx context.Context, req InteractionRequest) (decision string, reply AgentInteractionReply, err error)
+
+// OnDiscreteEventFunc observes discrete events asynchronously.
+type OnDiscreteEventFunc func(ctx context.Context, event AgentEvent)
+
+// HandoffBuilderFunc builds the context bundle used for cross-agent handoff.
+type HandoffBuilderFunc func(ctx context.Context, srcSessionID string, targetAdapterID string) (string, error)
+
+// RuntimePolicy controls warm-pool and retry behavior. Values are clamped to
+// safe host bounds before use.
+type RuntimePolicy struct {
+	MaxWarmSessions int
+	IdleTimeoutMS   int
+	MaxRetries      int
+	RetryBackoffMS  int
+}
+
+// RuntimePolicyFunc may override the runtime policy from loaded middleware.
+type RuntimePolicyFunc func(ctx context.Context, current RuntimePolicy) RuntimePolicy
+
+// AgentMiddleware groups optional control-plane hooks. Any field may be nil.
+type AgentMiddleware struct {
+	BeforePrompt    BeforePromptFunc
+	OnInteraction   OnInteractionFunc
+	OnDiscreteEvent OnDiscreteEventFunc
+	HandoffBuilder  HandoffBuilderFunc
+	RuntimePolicy   RuntimePolicyFunc
+}
+
+// CommandCall is the mutable call context passed to command middleware.
+type CommandCall struct {
+	Name string
+	Args []any
+}
+
+// CommandBeforeFunc runs before a command handler.
+type CommandBeforeFunc func(ctx context.Context, call CommandCall) (CommandCall, error)
+
+// CommandAfterFunc runs after a command handler and may replace its result.
+type CommandAfterFunc func(ctx context.Context, call CommandCall, result any, err error) (any, error)
+
+// CommandMiddleware intercepts host command execution. Any field may be nil.
+type CommandMiddleware struct {
+	Before CommandBeforeFunc
+	After  CommandAfterFunc
+}
+
+// KVStore is a scoped, persistent per-plugin JSON key-value store.
+type KVStore interface {
+	Get(key string) (any, bool)
+	Set(key string, value any) error
+	Delete(key string) error
+	List() map[string]any
+}
+
+// HostAPI method additions are declared in the HostAPI interface below.

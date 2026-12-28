@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,24 +26,33 @@ type Host struct {
 	slots            map[string][]*slotEntry
 	signals          map[string]*signalImpl
 	commands         map[string]*commandEntry
+	commandMW        []*commandMiddlewareEntry
 	listeners        map[string]map[uint64]*listenerEntry
+	adapters         map[string]*adapterEntry
+	middlewares      []*middlewareEntry
+	storeProviders   []*storeProviderEntry
+	searchProviders  []*searchProviderEntry
 	currentPage      string
 	structureVersion uint64
 	nextSeqID        uint64
 	callTimeout      time.Duration
 	onChange         func()
 	debugDispose     func(string)
+	stateRoot        string
 }
 
 // New creates an empty Host.
 func New() *Host {
 	return &Host{
-		pages:       map[string]*pageEntry{},
-		slots:       map[string][]*slotEntry{},
-		signals:     map[string]*signalImpl{},
-		commands:    map[string]*commandEntry{},
-		listeners:   map[string]map[uint64]*listenerEntry{},
-		callTimeout: 5 * time.Second,
+		pages:           map[string]*pageEntry{},
+		slots:           map[string][]*slotEntry{},
+		signals:         map[string]*signalImpl{},
+		commands:        map[string]*commandEntry{},
+		listeners:       map[string]map[uint64]*listenerEntry{},
+		adapters:        map[string]*adapterEntry{},
+		storeProviders:  []*storeProviderEntry{},
+		searchProviders: []*searchProviderEntry{},
+		callTimeout:     5 * time.Second,
 	}
 }
 
@@ -93,6 +103,10 @@ func (h *Host) notifyChange() {
 		fn()
 	}
 }
+
+// NotifyChange asks the UI to schedule a redraw. Host-owned services such as
+// the agent runtime call it after projecting signals.
+func (h *Host) NotifyChange() { h.notifyChange() }
 
 func (h *Host) bumpStructureLocked() {
 	h.structureVersion++
@@ -239,18 +253,58 @@ func (h *Host) SetSignalValue(name string, v any) error {
 }
 
 // ExecCommand invokes a registered command. Command handlers are wrapped with
-// panic recovery and context timeout protection at registration time.
+// panic recovery and context timeout protection at registration time. Command
+// middleware registered through WrapCommand runs in priority order around the
+// handler and is unwound when its plugin unloads.
 func (h *Host) ExecCommand(ctx context.Context, name string, args []any) (any, error) {
-	h.mu.RLock()
-	entry, ok := h.commands[name]
-	h.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("command %q is not registered", name)
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return entry.handler(ctx, args)
+	call := pluginapi.CommandCall{Name: name, Args: args}
+	chain := h.commandMiddlewareFor(name)
+	for _, mw := range chain {
+		if mw.before == nil {
+			continue
+		}
+		next, err := mw.before(ctx, call)
+		if err != nil {
+			return nil, err
+		}
+		call = next
+	}
+	h.mu.RLock()
+	entry, ok := h.commands[call.Name]
+	h.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("command %q is not registered", call.Name)
+	}
+	result, err := entry.handler(ctx, call.Args)
+	for i := len(chain) - 1; i >= 0; i-- {
+		mw := chain[i]
+		if mw.after == nil {
+			continue
+		}
+		result, err = mw.after(ctx, call, result, err)
+	}
+	return result, err
+}
+
+func matchCommandPattern(pattern, name string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	if pattern == "*" || pattern == name {
+		return true
+	}
+	if strings.HasSuffix(pattern, ".*") {
+		prefix := strings.TrimSuffix(pattern, ".*")
+		return name == prefix || strings.HasPrefix(name, prefix+".")
+	}
+	if strings.HasSuffix(pattern, "*") {
+		return strings.HasPrefix(name, strings.TrimSuffix(pattern, "*"))
+	}
+	return false
 }
 
 // Emit delivers an event payload to every listener registered for event.
@@ -492,4 +546,22 @@ func (h *Host) removeCommand(name string, entry *commandEntry) bool {
 type listenerEntry struct {
 	seq    uint64
 	invoke func(any)
+}
+
+func (h *Host) commandMiddlewareFor(name string) []*commandMiddlewareEntry {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var out []*commandMiddlewareEntry
+	for _, mw := range h.commandMW {
+		if matchCommandPattern(mw.pattern, name) {
+			out = append(out, mw)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].priority != out[j].priority {
+			return out[i].priority < out[j].priority
+		}
+		return out[i].seq < out[j].seq
+	})
+	return out
 }

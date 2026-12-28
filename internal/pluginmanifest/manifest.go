@@ -11,10 +11,13 @@ import (
 
 // Manifest is the plugin.json format.
 type Manifest struct {
-	Name        string `json:"name"`
-	Version     string `json:"version,omitempty"`
-	Description string `json:"description,omitempty"`
-	Entry       string `json:"entry,omitempty"`
+	Name         string         `json:"name"`
+	Version      string         `json:"version,omitempty"`
+	Description  string         `json:"description,omitempty"`
+	DisplayName  string         `json:"displayName,omitempty"`
+	Capabilities []string       `json:"capabilities,omitempty"`
+	Contributes  map[string]any `json:"contributes,omitempty"`
+	Entry        string         `json:"entry,omitempty"`
 }
 
 // Parse parses manifest bytes and applies defaults.

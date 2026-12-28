@@ -1,0 +1,6 @@
+{
+  "name": "adapter-acp",
+  "version": "0.1.0",
+  "description": "Generic Agent Client Protocol (ACP) adapter profiles for Antigravity, Claude Code, Codex and Pi ACP bridges.",
+  "entry": "main.go"
+}

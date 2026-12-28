@@ -1,10 +1,13 @@
 package yaegi
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,8 +54,8 @@ func TestLoadBuiltinPluginsAndUnloadAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCorePlugins() = %v", err)
 	}
-	if len(loaded) != 3 {
-		t.Fatalf("loaded %d plugins, want 3", len(loaded))
+	if len(loaded) != 4 {
+		t.Fatalf("loaded %d plugins, want 4", len(loaded))
 	}
 	if !h.HasPage("shell") || !h.HasPage("agent") {
 		t.Fatalf("expected shell and agent pages, got shell=%v agent=%v",
@@ -272,4 +275,170 @@ func TestLoadUserPluginsRejectsReservedCoreNamespace(t *testing.T) {
 	if _, err := l.LoadUserPluginsDir(userRoot); err == nil || !strings.Contains(err.Error(), "reserved") {
 		t.Fatalf("LoadUserPluginsDir() = %v, want reserved namespace error", err)
 	}
+}
+
+func TestYaegiPluginExtensionsAndManagedProcessUnload(t *testing.T) {
+	t.Helper()
+	l, h := newTestLoader(t)
+
+	// 1. Adapter, middleware, provider, command wrap and KV registered from Yaegi.
+	dir := writePlugin(t, "extensions", `package main
+
+import (
+	"context"
+	"fmt"
+	"sync"
+
+	"loomos/internal/pluginapi"
+)
+
+type mockAdapter struct {
+	mu sync.Mutex
+}
+
+func (m *mockAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
+	return pluginapi.AgentProbeResult{Available: true, Version: "1"}, nil
+}
+func (m *mockAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	return pluginapi.AgentOpenResult{BackendRef: req.BackendRef, Title: "mock"}, nil
+}
+func (m *mockAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error { return nil }
+func (m *mockAdapter) Cancel(ctx context.Context, sessionID string, turnID string) error { return nil }
+func (m *mockAdapter) ReplyInteraction(ctx context.Context, reply pluginapi.AgentInteractionReply) error { return nil }
+func (m *mockAdapter) SetOption(ctx context.Context, sessionID string, optionID string, value string) error { return nil }
+func (m *mockAdapter) CloseSession(ctx context.Context, sessionID string) error { return nil }
+
+type memStore struct{}
+func (m *memStore) SaveIndex(ctx context.Context, records []pluginapi.SessionRecord) error { return nil }
+func (m *memStore) AppendEvents(ctx context.Context, sessionID string, events []pluginapi.AgentEvent) error { return nil }
+func (m *memStore) LoadEvents(ctx context.Context, sessionID string, offset int, limit int) ([]pluginapi.AgentEvent, error) { return nil, nil }
+func (m *memStore) PutBlob(ctx context.Context, sessionID string, blobID string, data []byte) error { return nil }
+func (m *memStore) ReadBlob(ctx context.Context, sessionID string, blobID string, offset int64, limit int64) ([]byte, error) { return nil, nil }
+func (m *memStore) DeleteSession(ctx context.Context, sessionID string) error { return nil }
+
+func Init(api pluginapi.HostAPI) error {
+	api.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "yaegi.mock", DisplayName: "Yaegi Mock"}, &mockAdapter{})
+	api.SessionStoreProvider(5, &memStore{})
+	api.AgentMiddleware(5, pluginapi.AgentMiddleware{
+		BeforePrompt: func(ctx context.Context, req pluginapi.PromptRequest) (pluginapi.PromptRequest, string, error) {
+			req.Text = "mw:" + req.Text
+			return req, "", nil
+		},
+	})
+	api.Command("ext.echo", func(ctx context.Context, args []any) (any, error) {
+		return fmt.Sprint(args[0]), nil
+	})
+	api.WrapCommand("ext.echo", 5, pluginapi.CommandMiddleware{
+		Before: func(ctx context.Context, call pluginapi.CommandCall) (pluginapi.CommandCall, error) {
+			call.Args = []any{"wrapped:" + fmt.Sprint(call.Args[0])}
+			return call, nil
+		},
+	})
+	kv, err := api.KV()
+	if err != nil { return err }
+	if err := kv.Set("k", "v"); err != nil { return err }
+	return nil
+}
+`)
+	if _, err := l.LoadDir(dir); err != nil {
+		t.Fatalf("LoadDir(extensions) = %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("yaegi.mock"); !ok {
+		t.Fatal("Yaegi adapter not registered")
+	}
+	if h.SessionStoreProvider() == nil {
+		t.Fatal("Yaegi session store provider not registered")
+	}
+	if len(h.AgentMiddlewares()) != 1 {
+		t.Fatal("Yaegi middleware not registered")
+	}
+	got, err := h.ExecCommand(context.Background(), "ext.echo", []any{"x"})
+	if err != nil || got != "wrapped:x" {
+		t.Fatalf("ext.echo = %v, %v", got, err)
+	}
+	if err := l.Unload("extensions"); err != nil {
+		t.Fatalf("Unload(extensions) = %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("yaegi.mock"); ok {
+		t.Fatal("adapter leaked after unload")
+	}
+	if h.SessionStoreProvider() != nil {
+		t.Fatal("store provider leaked after unload")
+	}
+	if len(h.AgentMiddlewares()) != 0 {
+		t.Fatal("middleware leaked after unload")
+	}
+	if _, err := h.ExecCommand(context.Background(), "ext.echo", nil); err == nil {
+		t.Fatal("command leaked after unload")
+	}
+
+	// 2. Managed subprocess from Yaegi is terminated on unload.
+	procDir := writePlugin(t, "proctest", `package main
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"sync"
+
+	"loomos/internal/pluginapi"
+)
+
+var (
+	mu sync.Mutex
+	childPID string
+)
+
+func Init(api pluginapi.HostAPI) error {
+	api.Command("proc.child", func(ctx context.Context, args []any) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return childPID, nil
+	})
+	_, err := api.SpawnProcess(pluginapi.ProcessSpec{
+		Command: "sh",
+		Args: []string{"-c", "sleep 30 & echo $!; wait"},
+		OnLines: func(lines []string) {
+			for _, line := range lines {
+				if _, err := strconv.Atoi(strings.TrimSpace(line)); err == nil {
+					mu.Lock()
+					childPID = strings.TrimSpace(line)
+					mu.Unlock()
+				}
+			}
+		},
+	})
+	return err
+}
+`)
+	if _, err := l.LoadDir(procDir); err != nil {
+		t.Fatalf("LoadDir(proctest) = %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var pidStr string
+	for time.Now().Before(deadline) {
+		v, err := h.ExecCommand(context.Background(), "proc.child", nil)
+		if err == nil {
+			pidStr, _ = v.(string)
+			if pidStr != "" {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if pidStr == "" {
+		t.Fatal("did not observe managed process child pid")
+	}
+	pid, _ := strconv.Atoi(pidStr)
+	if err := l.Unload("proctest"); err != nil {
+		t.Fatalf("Unload(proctest) = %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("managed process child %d still alive after plugin unload", pid)
 }
