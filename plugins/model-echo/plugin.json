@@ -1,0 +1,6 @@
+{
+  "name": "model-echo",
+  "version": "0.1.0",
+  "description": "Hello-world model provider plugin for the loomos AI agent.",
+  "entry": "main.go"
+}

@@ -1,0 +1,734 @@
+// Package renderer translates uidesc.DescNode trees into MyGo native UI.
+//
+// Rendering is host-side: interpreted plugins are called only when the
+// structure cache is stale (page/slot registration or navigation changes).
+// Signal bindings, Show/For evaluation and TextInput edits are handled every
+// frame directly on the host without calling Yaegi, which keeps typing focus
+// and avoids rebuilding the page through the interpreter on every keystroke.
+package renderer
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"reflect"
+	"sort"
+	"strings"
+
+	gom "github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"loomos/internal/host"
+	"loomos/internal/pluginapi"
+	"loomos/internal/uidesc"
+)
+
+// Renderer renders the host's current page into a MyGo view.
+type Renderer struct {
+	host       *host.Host
+	staticTree *uidesc.DescNode
+
+	cachedVersion uint64
+	cachedTree    uidesc.DescNode
+	hasCache      bool
+
+	inputs map[string]*string
+}
+
+// New creates a renderer backed by the host registry.
+func New(h *host.Host) *Renderer {
+	return &Renderer{host: h, inputs: map[string]*string{}}
+}
+
+// NewStatic creates a renderer that always renders one hardcoded tree. It is
+// useful for the M0 bootstrap window and for isolated renderer tests.
+func NewStatic(tree uidesc.DescNode) *Renderer {
+	return &Renderer{staticTree: &tree, inputs: map[string]*string{}}
+}
+
+// Content returns the MyGo window content for this renderer.
+func (r *Renderer) Content() gom.Content {
+	return ui.View(r.View)
+}
+
+// View is the MyGo view function. MyGo calls it on the main thread.
+func (r *Renderer) View(c *ui.Context) {
+	tree := r.resolveTree()
+	if err := uidesc.Validate(tree); err != nil {
+		tree = uidesc.ErrorNode(err.Error())
+	}
+	r.renderNode(c, tree, bindContext{}, "root")
+}
+
+func (r *Renderer) resolveTree() uidesc.DescNode {
+	if r.host == nil {
+		if r.staticTree != nil {
+			return *r.staticTree
+		}
+		return uidesc.ErrorNode("no UI host")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		version := r.host.StructureVersion()
+		if r.hasCache && version == r.cachedVersion {
+			return r.cachedTree
+		}
+		tree := r.buildTree()
+		if r.host.StructureVersion() == version {
+			r.cachedTree = tree
+			r.cachedVersion = version
+			r.hasCache = true
+			return tree
+		}
+	}
+	tree := r.buildTree()
+	r.cachedTree = tree
+	r.cachedVersion = r.host.StructureVersion()
+	r.hasCache = true
+	return tree
+}
+
+func (r *Renderer) buildTree() uidesc.DescNode {
+	h := r.host
+	current := h.CurrentPage()
+	if current == "" {
+		return uidesc.ErrorNode("no pages registered")
+	}
+
+	var tree uidesc.DescNode
+	if current != "shell" && h.HasPage("shell") {
+		shellNode, err := h.PageNode("shell")
+		if err != nil {
+			return uidesc.ErrorNode(err.Error())
+		}
+		activeNode, err := h.PageNode(current)
+		if err != nil {
+			return uidesc.ErrorNode(err.Error())
+		}
+		activeNode = r.resolveSlots(activeNode, nil)
+		tree = r.resolveSlots(shellNode, &activeNode)
+	} else {
+		node, err := h.PageNode(current)
+		if err != nil {
+			return uidesc.ErrorNode(err.Error())
+		}
+		tree = r.resolveSlots(node, nil)
+	}
+	if err := uidesc.Validate(tree); err != nil {
+		return uidesc.ErrorNode(err.Error())
+	}
+	return tree
+}
+
+// resolveSlots expands Slot nodes and merges contributions. content, when
+// non-nil, replaces the default content of the shell's "content" slot.
+func (r *Renderer) resolveSlots(node uidesc.DescNode, content *uidesc.DescNode) uidesc.DescNode {
+	if node.Type == uidesc.TypeSlot {
+		return r.resolveSlotNode(node, content)
+	}
+	if len(node.Children) > 0 {
+		children := make([]uidesc.DescNode, len(node.Children))
+		for i, child := range node.Children {
+			children[i] = r.resolveSlots(child, content)
+		}
+		node.Children = children
+	}
+	return node
+}
+
+func (r *Renderer) resolveSlotNode(node uidesc.DescNode, content *uidesc.DescNode) uidesc.DescNode {
+	name := propString(node.Props, "name")
+	base := make([]uidesc.DescNode, len(node.Children))
+	copy(base, node.Children)
+	for i := range base {
+		base[i] = r.resolveSlots(base[i], nil)
+	}
+	if name == "content" && content != nil {
+		base = []uidesc.DescNode{*content}
+	}
+	if r.host == nil {
+		return nodeWithChildren(node, base)
+	}
+	contributions := r.host.SlotContributions(name)
+	if len(contributions) == 0 {
+		return nodeWithChildren(node, base)
+	}
+
+	sort.SliceStable(contributions, func(i, j int) bool {
+		if contributions[i].Priority != contributions[j].Priority {
+			return contributions[i].Priority < contributions[j].Priority
+		}
+		return contributions[i].Seq < contributions[j].Seq
+	})
+
+	var replaces, appends, wraps []host.SlotContribution
+	for _, c := range contributions {
+		switch c.Mode {
+		case pluginapi.SlotReplace:
+			replaces = append(replaces, c)
+		case pluginapi.SlotAppend:
+			appends = append(appends, c)
+		case pluginapi.SlotWrap:
+			wraps = append(wraps, c)
+		}
+	}
+
+	// 1. Highest-priority replace (the last entry at the highest priority).
+	if len(replaces) > 0 {
+		choice := replaces[len(replaces)-1]
+		nodes, err := choice.Provider(pluginapi.SlotContext{SlotName: name, Children: base})
+		if err != nil {
+			base = []uidesc.DescNode{uidesc.ErrorNode("slot " + name + ": " + err.Error())}
+		} else {
+			base = resolveAll(r, nodes)
+		}
+	}
+
+	// 2. Append in ascending priority order.
+	for _, c := range appends {
+		nodes, err := c.Provider(pluginapi.SlotContext{SlotName: name, Children: base})
+		if err != nil {
+			base = append(base, uidesc.ErrorNode("slot "+name+": "+err.Error()))
+			continue
+		}
+		base = append(base, resolveAll(r, nodes)...)
+	}
+
+	// 3. Wrap in ascending priority order.
+	for _, c := range wraps {
+		nodes, err := c.Provider(pluginapi.SlotContext{SlotName: name, Children: base})
+		if err != nil {
+			base = []uidesc.DescNode{uidesc.ErrorNode("slot " + name + ": " + err.Error())}
+			continue
+		}
+		base = resolveAll(r, nodes)
+	}
+
+	return nodeWithChildren(node, base)
+}
+
+func resolveAll(r *Renderer, nodes []uidesc.DescNode) []uidesc.DescNode {
+	out := make([]uidesc.DescNode, len(nodes))
+	for i, n := range nodes {
+		out[i] = r.resolveSlots(n, nil)
+	}
+	return out
+}
+
+func nodeWithChildren(node uidesc.DescNode, children []uidesc.DescNode) uidesc.DescNode {
+	// Turn the Slot node into a transparent Column holding merged children.
+	return uidesc.DescNode{
+		Type:     uidesc.TypeColumn,
+		ID:       node.ID,
+		Props:    node.Props,
+		Bind:     map[string]string{},
+		On:       map[string]uidesc.CommandRef{},
+		Children: children,
+	}
+}
+
+type bindContext struct {
+	item    any
+	hasItem bool
+	index   int
+}
+
+func (r *Renderer) renderChildren(c *ui.Context, nodes []uidesc.DescNode, bc bindContext, path string) {
+	for i := range nodes {
+		r.renderNode(c, nodes[i], bc, fmt.Sprintf("%s.%d", path, i))
+	}
+}
+
+func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	key := nodeKey(node, path)
+	cc := c
+	if key != "" {
+		cc = c.Key(key)
+	}
+	switch node.Type {
+	case uidesc.TypeColumn:
+		el := applyStyle(ui.Column(cc), node)
+		el.Children(func() {
+			r.renderChildren(c, node.Children, bc, path)
+		})
+	case uidesc.TypeRow:
+		el := applyStyle(ui.Row(cc), node)
+		el.Children(func() {
+			r.renderChildren(c, node.Children, bc, path)
+		})
+	case uidesc.TypeBox:
+		el := applyStyle(ui.Box(cc), node)
+		el.Children(func() {
+			r.renderChildren(c, node.Children, bc, path)
+		})
+	case uidesc.TypeScroll:
+		el := applyStyle(ui.Scroll(cc), node)
+		el.Children(func() {
+			r.renderChildren(c, node.Children, bc, path)
+		})
+	case uidesc.TypeSpacer:
+		applyStyle(ui.Spacer(cc), node)
+	case uidesc.TypeDivider:
+		applyStyle(ui.Divider(cc), node)
+	case uidesc.TypeText:
+		text := r.textValue(node, bc)
+		applyStyle(ui.Text(cc, text), node)
+	case uidesc.TypeButton:
+		label := propString(node.Props, "text")
+		el := applyStyle(ui.Button(cc, label), node)
+		if el.Clicked() {
+			r.runCommand(c, node.On["click"])
+		}
+	case uidesc.TypeTextInput:
+		r.renderTextInput(cc, node, bc, path)
+	case uidesc.TypeShow:
+		if r.truthyBinding(node, "when", "when", bc) {
+			r.renderChildren(c, node.Children, bc, path)
+		}
+	case uidesc.TypeFor:
+		items := r.itemsValue(node, bc)
+		for i, item := range items {
+			childBC := bindContext{item: item, hasItem: true, index: i}
+			childPath := fmt.Sprintf("%s[%d]", path, i)
+			r.renderChildren(c, node.Children, childBC, childPath)
+		}
+	case uidesc.TypeSlot:
+		// Static/unresolved slot fallback.
+		r.renderChildren(c, node.Children, bc, path)
+	default:
+		// Validated trees never reach this branch.
+		applyStyle(ui.Text(cc, "Unsupported node: "+node.Type), node)
+	}
+}
+
+func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	bindExpr := node.Bind["value"]
+	signalName := ""
+	if strings.HasPrefix(bindExpr, "signal:") {
+		signalName = strings.TrimPrefix(bindExpr, "signal:")
+	}
+	buf := r.inputBuffer(signalName, node.ID, path)
+	if r.host != nil && signalName != "" {
+		if current, ok := r.host.SignalValue(signalName); ok {
+			if s, isString := current.(string); isString {
+				if *buf != s {
+					*buf = s
+				}
+			} else if current != nil {
+				s := fmt.Sprint(current)
+				if *buf != s {
+					*buf = s
+				}
+			}
+		}
+	}
+	el := applyStyle(ui.TextInput(c, buf), node)
+	if placeholder := propString(node.Props, "placeholder"); placeholder != "" {
+		el.Placeholder(placeholder)
+	}
+	if el.Submitted() {
+		if ref, ok := node.On["submit"]; ok {
+			r.runCommand(c, ref)
+		}
+	}
+	if r.host != nil && signalName != "" {
+		current, ok := r.host.SignalValue(signalName)
+		curString := ""
+		if ok && current != nil {
+			curString = fmt.Sprint(current)
+		}
+		if *buf != curString {
+			_ = r.host.SetSignalValue(signalName, *buf)
+		}
+	}
+}
+
+func (r *Renderer) inputBuffer(signalName, nodeID, path string) *string {
+	key := path + "|" + nodeID + "|" + signalName
+	if strings.Trim(key, "|") == "" {
+		key = "default"
+	}
+	if ptr, ok := r.inputs[key]; ok {
+		return ptr
+	}
+	s := ""
+	ptr := new(string)
+	*ptr = s
+	r.inputs[key] = ptr
+	return ptr
+}
+
+func (r *Renderer) runCommand(c *ui.Context, ref uidesc.CommandRef) {
+	if r.host == nil || strings.TrimSpace(ref.Command) == "" {
+		return
+	}
+	_, err := r.host.ExecCommand(context.Background(), ref.Command, ref.Args)
+	if err != nil {
+		// A failed command must not crash the UI. The next frame shows the
+		// current host state.
+		log.Printf("loomos: command %s failed: %v", ref.Command, err)
+	}
+	c.Invalidate()
+}
+
+func (r *Renderer) textValue(node uidesc.DescNode, bc bindContext) string {
+	if expr, ok := node.Bind["text"]; ok {
+		if v, found := r.resolveBinding(expr, bc); found {
+			return stringify(v)
+		}
+	}
+	return propString(node.Props, "text")
+}
+
+func (r *Renderer) truthyBinding(node uidesc.DescNode, bindProp, propName string, bc bindContext) bool {
+	if expr, ok := node.Bind[bindProp]; ok {
+		if v, found := r.resolveBinding(expr, bc); found {
+			return truthy(v)
+		}
+	}
+	if v, ok := node.Props[propName]; ok {
+		return truthy(v)
+	}
+	return false
+}
+
+func (r *Renderer) itemsValue(node uidesc.DescNode, bc bindContext) []any {
+	var value any
+	if expr, ok := node.Bind["items"]; ok {
+		value, _ = r.resolveBinding(expr, bc)
+	} else if v, ok := node.Props["items"]; ok {
+		value = v
+	}
+	if value == nil {
+		return nil
+	}
+	switch list := value.(type) {
+	case []any:
+		return list
+	case []string:
+		out := make([]any, len(list))
+		for i := range list {
+			out[i] = list[i]
+		}
+		return out
+	}
+	rv := reflect.ValueOf(value)
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return nil
+	}
+	out := make([]any, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out
+}
+
+func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
+	expr = strings.TrimSpace(expr)
+	if expr == "" {
+		return nil, false
+	}
+	if expr == "item" {
+		if bc.hasItem {
+			return bc.item, true
+		}
+		return nil, false
+	}
+	if strings.HasPrefix(expr, "item:") {
+		if !bc.hasItem {
+			return nil, false
+		}
+		return lookupField(bc.item, strings.TrimPrefix(expr, "item:"))
+	}
+	if strings.HasPrefix(expr, "item.") {
+		if !bc.hasItem {
+			return nil, false
+		}
+		return lookupField(bc.item, strings.TrimPrefix(expr, "item."))
+	}
+	if expr == "index" {
+		return bc.index, true
+	}
+	if strings.HasPrefix(expr, "signal:") {
+		if r.host == nil {
+			return nil, false
+		}
+		return r.host.SignalValue(strings.TrimPrefix(expr, "signal:"))
+	}
+	return nil, false
+}
+
+func lookupField(item any, key string) (any, bool) {
+	if item == nil {
+		return nil, false
+	}
+	switch m := item.(type) {
+	case map[string]any:
+		v, ok := m[key]
+		return v, ok
+	case map[string]string:
+		v, ok := m[key]
+		return v, ok
+	}
+	rv := reflect.ValueOf(item)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, false
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+		v := rv.MapIndex(reflect.ValueOf(key).Convert(rv.Type().Key()))
+		if v.IsValid() {
+			return v.Interface(), true
+		}
+		return nil, false
+	}
+	if rv.Kind() == reflect.Struct {
+		f := rv.FieldByName(key)
+		if f.IsValid() && f.CanInterface() {
+			return f.Interface(), true
+		}
+	}
+	return nil, false
+}
+
+func truthy(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return x != ""
+	case int:
+		return x != 0
+	case int64:
+		return x != 0
+	case float64:
+		return x != 0
+	case []any:
+		return len(x) > 0
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map, reflect.String:
+		return rv.Len() > 0
+	case reflect.Bool:
+		return rv.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int() != 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return rv.Uint() != 0
+	case reflect.Float32, reflect.Float64:
+		return rv.Float() != 0
+	}
+	return true
+}
+
+func stringify(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func nodeKey(node uidesc.DescNode, path string) string {
+	if node.ID != "" {
+		return "loomos:" + path + ":" + node.ID
+	}
+	return "loomos:" + path
+}
+
+func applyStyle(el ui.Element, node uidesc.DescNode) ui.Element {
+	if !el.Valid() {
+		return el
+	}
+	props := node.Props
+	if props == nil {
+		return el
+	}
+	if v, ok := propNumber(props, "padding"); ok {
+		el = el.Padding(v)
+	} else if nums, ok := propNumbers(props, "padding"); ok {
+		el = el.Padding(nums...)
+	}
+	if v, ok := propNumber(props, "gap"); ok {
+		el = el.Gap(v)
+	}
+	if v, ok := propNumber(props, "flex"); ok {
+		el = el.Grow(v)
+	}
+	if v, ok := propNumber(props, "width"); ok {
+		el = el.Width(v)
+	}
+	if v, ok := propNumber(props, "height"); ok {
+		el = el.Height(v)
+	}
+	if v, ok := propNumber(props, "fontSize"); ok {
+		el = el.FontSize(v)
+	}
+	if v, ok := props["bold"].(bool); ok && v {
+		el = el.Bold()
+	}
+	if s, ok := props["label"].(string); ok && s != "" {
+		el = el.Label(s)
+	}
+	if v, ok := props["fill"].(bool); ok && v {
+		el = el.Fill()
+	}
+	if s, ok := props["align"].(string); ok {
+		if align, ok := parseAlign(s); ok {
+			el = el.AlignItems(align)
+		}
+	}
+	if s, ok := props["justify"].(string); ok {
+		if align, ok := parseAlign(s); ok {
+			el = el.Justify(align)
+		}
+	}
+	if s, ok := props["bg"].(string); ok {
+		if color, ok := safeHex(s); ok {
+			el = el.Background(color)
+		}
+	}
+	if s, ok := props["color"].(string); ok {
+		if color, ok := safeHex(s); ok {
+			el = el.TextColor(color)
+		}
+	}
+	return el
+}
+
+func parseAlign(s string) (ui.Align, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "start", "flex-start", "left", "top":
+		return ui.Start, true
+	case "center", "centre":
+		return ui.Center, true
+	case "end", "flex-end", "right", "bottom":
+		return ui.End, true
+	case "stretch":
+		return ui.Stretch, true
+	case "baseline":
+		return ui.Baseline, true
+	case "space-between":
+		return ui.SpaceBetween, true
+	case "space-around":
+		return ui.SpaceAround, true
+	case "space-evenly":
+		return ui.SpaceEvenly, true
+	default:
+		return ui.Start, false
+	}
+}
+
+func safeHex(s string) (color ui.Color, ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	if strings.TrimSpace(s) == "" {
+		return ui.Color{}, false
+	}
+	if !strings.HasPrefix(strings.TrimSpace(s), "#") {
+		s = "#" + s
+	}
+	return ui.Hex(s), true
+}
+
+func propString(props map[string]any, key string) string {
+	if props == nil {
+		return ""
+	}
+	v, ok := props[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
+}
+
+func propNumber(props map[string]any, key string) (float32, bool) {
+	if props == nil {
+		return 0, false
+	}
+	v, ok := props[key]
+	if !ok {
+		return 0, false
+	}
+	return toFloat32(v)
+}
+
+func propNumbers(props map[string]any, key string) ([]float32, bool) {
+	if props == nil {
+		return nil, false
+	}
+	v, ok := props[key]
+	if !ok || v == nil {
+		return nil, false
+	}
+	switch list := v.(type) {
+	case []any:
+		out := make([]float32, 0, len(list))
+		for _, item := range list {
+			f, ok := toFloat32(item)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, f)
+		}
+		return out, true
+	case []float64:
+		out := make([]float32, len(list))
+		for i := range list {
+			out[i] = float32(list[i])
+		}
+		return out, true
+	case []float32:
+		return list, true
+	case []int:
+		out := make([]float32, len(list))
+		for i := range list {
+			out[i] = float32(list[i])
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func toFloat32(v any) (float32, bool) {
+	switch n := v.(type) {
+	case float32:
+		return n, true
+	case float64:
+		return float32(n), true
+	case int:
+		return float32(n), true
+	case int8:
+		return float32(n), true
+	case int16:
+		return float32(n), true
+	case int32:
+		return float32(n), true
+	case int64:
+		return float32(n), true
+	case uint:
+		return float32(n), true
+	case uint8:
+		return float32(n), true
+	case uint16:
+		return float32(n), true
+	case uint32:
+		return float32(n), true
+	case uint64:
+		return float32(n), true
+	}
+	return 0, false
+}

@@ -1,0 +1,10 @@
+// Package plugins embeds the core plugins shipped with loomos.
+package plugins
+
+import "embed"
+
+// Core contains the built-in core plugin source directories. Each immediate
+// subdirectory has a plugin.json and an entry source file (usually main.go).
+//
+//go:embed shell agent model-echo hello
+var Core embed.FS

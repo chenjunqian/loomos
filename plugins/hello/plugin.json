@@ -1,0 +1,6 @@
+{
+  "name": "hello",
+  "version": "0.1.0",
+  "description": "Example loomos plugin with a page, interactive signals, commands and slot overrides.",
+  "entry": "main.go"
+}

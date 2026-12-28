@@ -1,0 +1,6 @@
+{
+  "name": "agent",
+  "version": "0.1.0",
+  "description": "Hello-world AI agent UI plugin: chat page, transcript and model command bridge.",
+  "entry": "main.go"
+}
