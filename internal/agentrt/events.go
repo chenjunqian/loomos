@@ -21,7 +21,8 @@ func normalizeEventType(t string) string {
 func isImmediateEvent(t string) bool {
 	switch normalizeEventType(t) {
 	case "interaction", "interaction_request", "interaction_update", "interaction_resolved",
-		"plan", "metrics", "status", "error", "ext", "turn_done", "tool_call", "tool_call_update", "tool_output":
+		"plan", "metrics", "status", "error", "ext", "turn_done", "tool_call", "tool_call_update", "tool_output",
+		"queue", "session_info":
 		return true
 	}
 	return false
@@ -92,7 +93,7 @@ func (st *sessionState) nextBlockSeqLocked(prefix string) string {
 	return prefix
 }
 
-func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *interactionPolicyCall {
+func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent, live bool) *interactionPolicyCall {
 	typ := normalizeEventType(ev.Type)
 	p := ev.Payload
 	if p == nil {
@@ -158,6 +159,9 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		} else if b.toolStatus == "" {
 			b.toolStatus = "running"
 		}
+		if payloadBool(p, "is_error", "isError") {
+			b.toolStatus = "error"
+		}
 		if args, ok := p["args"]; ok {
 			b.args = args
 		} else if args, ok := p["arguments"]; ok {
@@ -195,6 +199,11 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		b.interactionKind = firstNonEmpty(payloadString(p, "kind", "interaction_kind"), b.interactionKind, "permission")
 		b.title = firstNonEmpty(payloadString(p, "title", "message"), b.title)
 		b.detail = firstNonEmpty(payloadString(p, "detail", "description", "body"), b.detail)
+		if b.interactionKind == "input" || b.interactionKind == "editor" {
+			if b.title == "" {
+				b.title = "Input requested"
+			}
+		}
 		if rawOpts, ok := p["options"]; ok {
 			b.options = normalizeInteractionOptions(rawOpts)
 		}
@@ -231,7 +240,7 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		key := "plan:" + st.turnID
 		b := st.blockByID[key]
 		if b == nil {
-			b = &block{kind: "plan", blockID: "plan-" + st.turnID}
+			b = &block{kind: "plan", blockID: "plan-" + st.turnID, collapsed: true}
 			st.blocks = append(st.blocks, b)
 			st.blockByID[key] = b
 		}
@@ -239,12 +248,15 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 	case "metrics":
 		model := payloadString(p, "model")
 		mode := payloadString(p, "mode")
-		in, _ := payloadInt64(p, "input_tokens", "inputTokens")
-		out, _ := payloadInt64(p, "output_tokens", "outputTokens")
-		cached, _ := payloadInt64(p, "cached_tokens", "cachedTokens")
+		in, _ := payloadInt64(p, "input_tokens", "inputTokens", "input")
+		out, _ := payloadInt64(p, "output_tokens", "outputTokens", "output")
+		cached, _ := payloadInt64(p, "cached_tokens", "cachedTokens", "cacheRead")
+		cacheWrite, _ := payloadInt64(p, "cache_write", "cacheWrite")
+		totalTokens, _ := payloadInt64(p, "total_tokens", "totalTokens")
 		latency, _ := payloadInt64(p, "latency_ms", "latencyMs")
 		ctxUsed, _ := payloadInt64(p, "context_used", "contextUsed")
 		ctxMax, _ := payloadInt64(p, "context_max", "contextMax")
+		cost, hasCost := payloadFloat(p, "cost_total", "costTotal", "cost")
 		key := "metrics:" + st.turnID
 		b := st.blockByID[key]
 		if b == nil {
@@ -276,6 +288,20 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		if ctxMax > 0 {
 			b.metrics["context_max"] = ctxMax
 		}
+		if cacheWrite > 0 {
+			b.metrics["cache_write"] = cacheWrite
+		}
+		if totalTokens > 0 {
+			b.metrics["total_tokens"] = totalTokens
+		}
+		if hasCost {
+			b.metrics["cost"] = cost
+		}
+		for _, key := range []string{"user_messages", "assistant_messages", "tool_calls", "total_messages", "context_percent", "cache_percent"} {
+			if v, ok := payloadInt64(p, key); ok {
+				b.metrics[key] = v
+			}
+		}
 		if in > prevIn {
 			st.rec.MetricsTotal.InputTokens += in - prevIn
 		}
@@ -285,20 +311,45 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		if cached > prevCached {
 			st.rec.MetricsTotal.CachedTokens += cached - prevCached
 		}
-		st.metrics = map[string]any{
-			"model":               firstNonEmpty(model, payloadString(st.metrics, "model")),
-			"mode":                firstNonEmpty(mode, payloadString(st.metrics, "mode")),
-			"input_tokens":        in,
-			"output_tokens":       out,
-			"cached_tokens":       cached,
-			"latency_ms":          latency,
-			"context_used":        ctxUsed,
-			"context_max":         ctxMax,
-			"total_input_tokens":  st.rec.MetricsTotal.InputTokens,
-			"total_output_tokens": st.rec.MetricsTotal.OutputTokens,
-			"total_cached_tokens": st.rec.MetricsTotal.CachedTokens,
-			"turns":               st.rec.MetricsTotal.Turns,
+		next := map[string]any{}
+		for k, v := range st.metrics {
+			next[k] = v
 		}
+		next["model"] = firstNonEmpty(model, payloadString(st.metrics, "model"))
+		next["mode"] = firstNonEmpty(mode, payloadString(st.metrics, "mode"))
+		next["input_tokens"] = in
+		next["output_tokens"] = out
+		next["cached_tokens"] = cached
+		if latency > 0 || next["latency_ms"] == nil {
+			next["latency_ms"] = latency
+		}
+		if ctxUsed > 0 {
+			next["context_used"] = ctxUsed
+		}
+		if ctxMax > 0 {
+			next["context_max"] = ctxMax
+		}
+		if cacheWrite > 0 {
+			next["cache_write"] = cacheWrite
+		}
+		if totalTokens > 0 {
+			next["total_tokens"] = totalTokens
+		} else if in+out+cached > 0 {
+			next["total_tokens"] = in + out + cached
+		}
+		if hasCost {
+			next["cost"] = cost
+		}
+		for _, key := range []string{"user_messages", "assistant_messages", "tool_calls", "total_messages", "context_percent", "cache_percent"} {
+			if v, ok := payloadInt64(p, key); ok {
+				next[key] = v
+			}
+		}
+		next["total_input_tokens"] = st.rec.MetricsTotal.InputTokens
+		next["total_output_tokens"] = st.rec.MetricsTotal.OutputTokens
+		next["total_cached_tokens"] = st.rec.MetricsTotal.CachedTokens
+		next["turns"] = st.rec.MetricsTotal.Turns
+		st.metrics = next
 	case "status":
 		state := payloadString(p, "state", "status")
 		if state != "" {
@@ -337,6 +388,39 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		if extType == "" {
 			extType = "ext.unknown"
 		}
+		var payload any
+		if raw, ok := p["payload"]; ok {
+			payload = raw
+		} else if raw, ok := p["payload_json"]; ok {
+			payload = raw
+		} else {
+			payload = p
+		}
+		switch extType {
+		case "ext.pi.commands":
+			if pm, ok := payload.(map[string]any); ok {
+				st.slashCommands = mergeSlashCommands(pm["commands"])
+			}
+			return nil
+		case "ext.pi.editor_text":
+			if live && r.host != nil {
+				if pm, ok := payload.(map[string]any); ok {
+					if text, ok := pm["text"].(string); ok && text != "" {
+						r.host.SetSignalValueIfExists("agent.draft", text)
+					}
+				}
+			}
+			return nil
+		case "ext.pi.tree":
+			if pm, ok := payload.(map[string]any); ok {
+				st.tree = pm["tree"]
+			}
+			return nil
+		case "ext.pi.entry", "ext.pi.status", "ext.pi.widget", "ext.pi.title",
+			"ext.pi.clear_queue", "ext.pi.get_entries", "ext.pi.get_tree",
+			"ext.pi.get_fork_messages", "ext.pi.get_last_assistant_text":
+			return nil
+		}
 		blockID := ev.BlockID
 		if blockID == "" {
 			blockID = extType
@@ -344,14 +428,7 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		key := "ext:" + blockID
 		b := st.ensureBlockLocked(key, "ext", blockID)
 		b.extType = extType
-		if payload, ok := p["payload"]; ok {
-			b.payload = payload
-		} else if payload, ok := p["payload_json"]; ok {
-			b.payload = payload
-		} else {
-			b.payload = p
-		}
-		b.collapsed = true
+		b.payload = payload
 	case "turn_done":
 		st.status = "idle"
 		st.rec.Status = "idle"
@@ -375,6 +452,16 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent) *i
 		st.metrics["total_input_tokens"] = st.rec.MetricsTotal.InputTokens
 		st.metrics["total_output_tokens"] = st.rec.MetricsTotal.OutputTokens
 		st.metrics["total_cached_tokens"] = st.rec.MetricsTotal.CachedTokens
+	case "queue":
+		st.queue = map[string]any{
+			"steering": normalizeStringList(p["steering"]),
+			"followUp": normalizeStringList(p["followUp"]),
+		}
+	case "session_info":
+		title := firstNonEmpty(payloadString(p, "title", "name", "session_name"))
+		if title != "" {
+			st.rec.Title = title
+		}
 	case "cancel_done":
 		st.status = "idle"
 		st.rec.Status = "idle"
@@ -502,13 +589,13 @@ func (r *Runtime) applyIncomingEvent(st *sessionState, ev pluginapi.AgentEvent) 
 		ev.TurnID = st.turnID
 	}
 	st.pending = append(st.pending, ev)
-	policy := r.applyEventLocked(st, ev)
+	policy := r.applyEventLocked(st, ev, true)
 	st.mu.Unlock()
 	return isImmediateEvent(ev.Type), policy
 }
 
 func (r *Runtime) replayEventLocked(st *sessionState, ev pluginapi.AgentEvent) {
-	_ = r.applyEventLocked(st, ev)
+	_ = r.applyEventLocked(st, ev, false)
 }
 
 func (r *Runtime) scheduleInteractionPolicy(call *interactionPolicyCall) {
@@ -574,4 +661,87 @@ func (r *Runtime) notifyDiscrete(event pluginapi.AgentEvent) {
 			}
 		}
 	}()
+}
+
+func payloadFloat(p map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		v, ok := p[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch n := v.(type) {
+		case float64:
+			return n, true
+		case float32:
+			return float64(n), true
+		case int:
+			return float64(n), true
+		case int64:
+			return float64(n), true
+		}
+	}
+	return 0, false
+}
+
+func normalizeStringList(raw any) []any {
+	out := []any{}
+	switch list := raw.(type) {
+	case []any:
+		for _, item := range list {
+			out = append(out, item)
+		}
+	case []string:
+		for _, item := range list {
+			out = append(out, item)
+		}
+	case string:
+		if strings.TrimSpace(list) != "" {
+			out = append(out, list)
+		}
+	}
+	return out
+}
+
+// mergeSlashCommands keeps loomos built-in commands and appends adapter-provided
+// commands (skills, prompt templates, extension commands) without duplicates.
+func mergeSlashCommands(raw any) []any {
+	out := append([]any{}, defaultSlashCommands()...)
+	seen := map[string]bool{}
+	for _, item := range out {
+		if m, ok := item.(map[string]any); ok {
+			trigger, _ := m["trigger"].(string)
+			seen[trigger] = true
+		}
+	}
+	list, _ := raw.([]any)
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		trigger, _ := m["trigger"].(string)
+		if trigger == "" {
+			if name, _ := m["name"].(string); name != "" {
+				if strings.HasPrefix(name, "/") {
+					trigger = name
+				} else {
+					trigger = "/" + name
+				}
+			}
+		}
+		if trigger == "" || seen[trigger] {
+			continue
+		}
+		seen[trigger] = true
+		copyMap := map[string]any{}
+		for k, v := range m {
+			copyMap[k] = v
+		}
+		copyMap["trigger"] = trigger
+		if _, ok := copyMap["label"]; !ok {
+			copyMap["label"] = trigger
+		}
+		out = append(out, copyMap)
+	}
+	return out
 }

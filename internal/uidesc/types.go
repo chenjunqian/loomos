@@ -18,6 +18,7 @@ const (
 	TypeText      = "Text"
 	TypeButton    = "Button"
 	TypeTextInput = "TextInput"
+	TypeTextArea  = "TextArea"
 	TypeIcon      = "Icon"
 	TypeShow      = "Show"
 	TypeFor       = "For"
@@ -35,6 +36,7 @@ var allowedTypes = map[string]struct{}{
 	TypeText:      {},
 	TypeButton:    {},
 	TypeTextInput: {},
+	TypeTextArea:  {},
 	TypeIcon:      {},
 	TypeShow:      {},
 	TypeFor:       {},

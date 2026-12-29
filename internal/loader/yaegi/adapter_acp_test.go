@@ -142,3 +142,16 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string)
 	}
 	t.Fatalf("timed out waiting for %s", what)
 }
+
+func TestACPProfilesHideUninstalledBridges(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("LOOMOS_ACP_PROFILES", "")
+	l, h := newTestLoader(t)
+	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-acp")); err != nil {
+		t.Fatalf("LoadDir(adapter-acp) = %v", err)
+	}
+	if adapters := h.AgentAdapters(); len(adapters) != 0 {
+		t.Fatalf("uninstalled ACP adapters registered: %+v", adapters)
+	}
+}

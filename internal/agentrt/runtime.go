@@ -45,8 +45,12 @@ type Runtime struct {
 	mu                sync.Mutex
 	sessions          map[string]*sessionState
 	activeID          string
+	preferredAdapter  string
 	workspace         string
 	workspaces        []string
+	workspaceCreated  map[string]time.Time
+	workspaceSeq      map[string]uint64
+	workspaceSeqNext  uint64
 	workspaceMu       sync.Mutex
 	dirty             map[string]bool
 	flushTimer        *time.Timer
@@ -63,24 +67,28 @@ type Runtime struct {
 }
 
 type sessionState struct {
-	mu        sync.Mutex
-	openMu    sync.Mutex
-	rec       pluginapi.SessionRecord
-	status    string
-	turnID    string
-	adapterID string
-	adapter   pluginapi.AgentAdapter
-	open      bool
-	options   []pluginapi.AgentOption
-	blocks    []*block
-	blockByID map[string]*block
-	pending   []pluginapi.AgentEvent
-	loaded    bool
-	lastUsed  time.Time
-	window    int
-	planSteps []any
-	metrics   map[string]any
-	turnSeen  map[string]bool
+	mu            sync.Mutex
+	openMu        sync.Mutex
+	rec           pluginapi.SessionRecord
+	status        string
+	turnID        string
+	adapterID     string
+	adapter       pluginapi.AgentAdapter
+	open          bool
+	options       []pluginapi.AgentOption
+	blocks        []*block
+	blockByID     map[string]*block
+	pending       []pluginapi.AgentEvent
+	loaded        bool
+	lastUsed      time.Time
+	window        int
+	planSteps     []any
+	metrics       map[string]any
+	turnSeen      map[string]bool
+	turnExpanded  map[string]bool
+	queue         map[string]any
+	slashCommands []any
+	tree          any
 }
 
 // New creates a runtime backed by h and store, registers host-projected
@@ -106,6 +114,8 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 		host:              h,
 		store:             store,
 		sessions:          map[string]*sessionState{},
+		workspaceCreated:  map[string]time.Time{},
+		workspaceSeq:      map[string]uint64{},
 		dirty:             map[string]bool{},
 		maxWarm:           clampInt(cfg.MaxWarmSessions, 1, 64),
 		windowBlocks:      clampInt(cfg.WindowBlocks, 10, 2000),
@@ -121,6 +131,13 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 	}
 	r.loadIndex()
 	if h != nil {
+		if activeID := r.ActiveSessionID(); activeID != "" {
+			if st, err := r.getSession(activeID); err == nil {
+				if err := r.ensureLoaded(st); err == nil {
+					r.flushSession(activeID)
+				}
+			}
+		}
 		r.projectSessionSignals()
 		r.projectWorkspace()
 		r.flushActiveMeta()
@@ -157,6 +174,22 @@ func (r *Runtime) registerSignals() {
 	r.host.EnsureSignal("agent.running", false)
 	r.host.EnsureSignal("workspace.active", "")
 	r.host.EnsureSignal("workspace.active_name", "")
+	r.host.EnsureSignal("agent.queue", []any{})
+	r.host.EnsureSignal("agent.has_queue", false)
+	r.host.EnsureSignal("agent.slash_commands", defaultSlashCommands())
+	r.host.EnsureSignal("agent.session_tree", []any{})
+	r.host.EnsureSignal("agent.model_summary", "Model ^")
+	r.host.EnsureSignal("agent.model_selected_summary", "Model ›")
+	r.host.EnsureSignal("agent.model_choices", []any{})
+	r.host.EnsureSignal("agent.model_groups", []any{})
+	r.host.EnsureSignal("agent.model_menu_width", 150)
+	r.host.EnsureSignal("agent.thinking_summary", "Medium ›")
+	r.host.EnsureSignal("agent.thinking_choices", []any{})
+	r.host.EnsureSignal("agent.extra_options", []any{})
+	r.host.EnsureSignal("agent.stats.activity", "0 turns")
+	r.host.EnsureSignal("agent.stats.tokens", "0 tok · cache 0%")
+	r.host.EnsureSignal("agent.stats.session", "Session $0.0000")
+	r.host.EnsureSignal("agent.stats.context", "◐ 0%")
 }
 
 func (r *Runtime) registerCommands() {
@@ -182,6 +215,13 @@ func (r *Runtime) registerCommands() {
 		{"workspace.select", r.cmdSelectWorkspace},
 		{"interaction.reply", r.cmdInteractionReply},
 		{"tool.expand", r.cmdToolExpand},
+		{"tool.toggle", r.cmdToolToggle},
+		{"block.toggle", r.cmdBlockToggle},
+		{"options.refresh", r.cmdOptionsRefresh},
+		{"session.compact", r.cmdCompact},
+		{"session.fork", r.cmdFork},
+		{"session.clone", r.cmdClone},
+		{"session.control", r.cmdControl},
 	}
 	for _, reg := range regs {
 		r.disposers = append(r.disposers, r.host.RegisterCommand(reg.name, reg.handler))
@@ -228,18 +268,29 @@ func (r *Runtime) loadIndex() {
 			rec.Status = status
 		}
 		if rec.CWD != "" {
+			created := rec.CreatedAt
+			if created.IsZero() {
+				created = rec.UpdatedAt
+			}
+			r.noteWorkspaceCreatedLocked(rec.CWD, created)
 			r.addWorkspaceLocked(rec.CWD)
 		}
+		recCopy := cloneRecord(rec)
 		st := &sessionState{
-			rec:       cloneRecord(rec),
-			status:    status,
-			adapterID: rec.AdapterID,
-			blockByID: map[string]*block{},
-			window:    r.windowBlocks,
-			turnSeen:  map[string]bool{},
-			lastUsed:  rec.UpdatedAt,
+			rec:          recCopy,
+			status:       status,
+			adapterID:    rec.AdapterID,
+			options:      r.hydrateOptions(recCopy),
+			blockByID:    map[string]*block{},
+			window:       r.windowBlocks,
+			turnSeen:     map[string]bool{},
+			turnExpanded: map[string]bool{},
+			lastUsed:     rec.UpdatedAt,
 		}
 		r.sessions[rec.ID] = st
+		if active, _ := rec.Meta["active"].(bool); active {
+			r.activeID = rec.ID
+		}
 	}
 	r.mu.Unlock()
 }
@@ -367,9 +418,22 @@ func (r *Runtime) defaultAdapterID() string {
 	if r.host == nil {
 		return ""
 	}
+	r.mu.Lock()
+	preferred := r.preferredAdapter
+	r.mu.Unlock()
 	adapters := r.host.AgentAdapters()
 	if len(adapters) == 0 {
 		return ""
+	}
+	if preferred != "" {
+		if _, ok := r.host.AgentAdapterByID(preferred); ok {
+			return preferred
+		}
+	}
+	for _, reg := range adapters {
+		if reg.Desc.ID == "pi" {
+			return reg.Desc.ID
+		}
 	}
 	for _, reg := range adapters {
 		if reg.Desc.ID == "loomos/model-echo" {
@@ -412,11 +476,38 @@ func normalizeWorkspacePath(path string) string {
 	return filepath.Clean(path)
 }
 
+func (r *Runtime) noteWorkspaceCreatedLocked(path string, createdAt time.Time) {
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return
+	}
+	if r.workspaceCreated == nil {
+		r.workspaceCreated = map[string]time.Time{}
+	}
+	if r.workspaceSeq == nil {
+		r.workspaceSeq = map[string]uint64{}
+	}
+	existing, ok := r.workspaceCreated[path]
+	if !ok {
+		if createdAt.IsZero() {
+			createdAt = time.Now().UTC()
+		}
+		r.workspaceCreated[path] = createdAt
+		r.workspaceSeqNext++
+		r.workspaceSeq[path] = r.workspaceSeqNext
+		return
+	}
+	if !createdAt.IsZero() && createdAt.Before(existing) {
+		r.workspaceCreated[path] = createdAt
+	}
+}
+
 func (r *Runtime) addWorkspaceLocked(path string) bool {
 	path = normalizeWorkspacePath(path)
 	if path == "" {
 		return false
 	}
+	r.noteWorkspaceCreatedLocked(path, time.Now().UTC())
 	for _, ws := range r.workspaces {
 		if ws == path {
 			return false
@@ -542,24 +633,28 @@ func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRec
 		Meta:      map[string]any{},
 	}
 	st := &sessionState{
-		rec:       rec,
-		status:    "idle",
-		adapterID: adapterID,
-		blockByID: map[string]*block{},
-		loaded:    true,
-		lastUsed:  now,
-		window:    r.windowBlocks,
-		turnSeen:  map[string]bool{},
-		metrics:   map[string]any{},
+		rec:          rec,
+		status:       "idle",
+		adapterID:    adapterID,
+		blockByID:    map[string]*block{},
+		loaded:       true,
+		lastUsed:     now,
+		window:       r.windowBlocks,
+		turnSeen:     map[string]bool{},
+		turnExpanded: map[string]bool{},
+		metrics:      map[string]any{},
 	}
 	r.mu.Lock()
 	r.sessions[rec.ID] = st
-	r.activeID = rec.ID
+	r.noteWorkspaceCreatedLocked(cwd, now)
 	r.mu.Unlock()
-	r.persistIndex()
+	r.activateSession(rec.ID)
 	r.flushSession(rec.ID)
 	r.flushActiveMeta()
-	return cloneRecord(rec), nil
+	st.mu.Lock()
+	out := cloneRecord(st.rec)
+	st.mu.Unlock()
+	return out, nil
 }
 
 // SwitchSession makes sessionID active, loading its event history lazily
@@ -572,9 +667,7 @@ func (r *Runtime) SwitchSession(sessionID string) (pluginapi.SessionRecord, erro
 	if err := r.ensureLoaded(st); err != nil {
 		return pluginapi.SessionRecord{}, err
 	}
-	r.mu.Lock()
-	r.activeID = sessionID
-	r.mu.Unlock()
+	r.activateSession(sessionID)
 	st.mu.Lock()
 	st.lastUsed = time.Now()
 	rec := cloneRecord(st.rec)
@@ -634,7 +727,13 @@ func (r *Runtime) RenameSession(sessionID, title string) error {
 	}
 	st.mu.Lock()
 	st.rec.Title = title
+	adapter := st.adapter
 	st.mu.Unlock()
+	// Persist first; syncing the display name back to the backend is best-effort
+	// because not every adapter stores a session title.
+	if adapter != nil {
+		_ = adapter.SetOption(context.Background(), sessionID, "session_name", title)
+	}
 	r.persistIndex()
 	r.flushActiveMeta()
 	if r.host != nil {
@@ -655,6 +754,7 @@ func (r *Runtime) ArchiveSession(sessionID string) error {
 		st.rec.Meta = map[string]any{}
 	}
 	st.rec.Meta["archived"] = true
+	delete(st.rec.Meta, "active")
 	st.mu.Unlock()
 	r.mu.Lock()
 	if r.activeID == sessionID {
@@ -689,14 +789,29 @@ func (r *Runtime) DeleteSession(sessionID string) error {
 		return fmt.Errorf("session %q not found", sessionID)
 	}
 	delete(r.sessions, sessionID)
-	if r.activeID == sessionID {
+	wasActive := r.activeID == sessionID
+	nextActive := ""
+	var candidates []*sessionState
+	if wasActive {
 		r.activeID = ""
-		for id := range r.sessions {
-			r.activeID = id
-			break
+		for _, candidate := range r.sessions {
+			candidates = append(candidates, candidate)
 		}
 	}
 	r.mu.Unlock()
+	if wasActive {
+		var bestTime time.Time
+		for _, candidate := range candidates {
+			candidate.mu.Lock()
+			id := candidate.rec.ID
+			updated := candidate.rec.UpdatedAt
+			candidate.mu.Unlock()
+			if nextActive == "" || updated.After(bestTime) {
+				nextActive = id
+				bestTime = updated
+			}
+		}
+	}
 	st.openMu.Lock()
 	st.mu.Lock()
 	adapter := st.adapter
@@ -712,12 +827,49 @@ func (r *Runtime) DeleteSession(sessionID string) error {
 	if r.store != nil {
 		_ = r.store.DeleteSession(context.Background(), sessionID)
 	}
-	r.persistIndex()
+	if wasActive {
+		if nextActive != "" {
+			r.activateSession(nextActive)
+			if nextSt, err := r.getSession(nextActive); err == nil {
+				_ = r.ensureLoaded(nextSt)
+			}
+		} else {
+			r.persistIndex()
+		}
+	} else {
+		r.persistIndex()
+	}
 	r.flushAll()
 	if r.host != nil {
 		r.host.Emit("session.deleted", map[string]any{"session_id": sessionID})
 	}
 	return nil
+}
+
+// activateSession focuses sessionID and persists an "active" marker so the
+// next startup restores focus to the session that was open on exit.
+func (r *Runtime) activateSession(sessionID string) {
+	r.mu.Lock()
+	states := make([]*sessionState, 0, len(r.sessions))
+	for _, st := range r.sessions {
+		states = append(states, st)
+	}
+	r.activeID = sessionID
+	r.mu.Unlock()
+	for _, st := range states {
+		st.mu.Lock()
+		id := st.rec.ID
+		if id == sessionID {
+			if st.rec.Meta == nil {
+				st.rec.Meta = map[string]any{}
+			}
+			st.rec.Meta["active"] = true
+		} else if st.rec.Meta != nil {
+			delete(st.rec.Meta, "active")
+		}
+		st.mu.Unlock()
+	}
+	r.persistIndex()
 }
 
 func (r *Runtime) persistIndex() {
@@ -770,8 +922,17 @@ func (r *Runtime) Search(ctx context.Context, query string, limit int) ([]plugin
 }
 
 // SendPrompt runs the BeforePrompt middleware chain, opens/resumes the backend
-// session if needed and dispatches one turn.
+// session if needed and dispatches one prompt turn.
 func (r *Runtime) SendPrompt(ctx context.Context, sessionID string, text string, meta map[string]any) (string, error) {
+	return r.SendPromptMode(ctx, sessionID, text, meta, "prompt")
+}
+
+// SendPromptMode dispatches a turn with an explicit mode ("prompt" or "steer").
+// Middleware can still rewrite the mode on the PromptRequest.
+func (r *Runtime) SendPromptMode(ctx context.Context, sessionID string, text string, meta map[string]any, mode string) (string, error) {
+	if mode == "" {
+		mode = "prompt"
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -806,7 +967,7 @@ func (r *Runtime) SendPrompt(ctx context.Context, sessionID string, text string,
 		SessionID: sid,
 		TurnID:    turnID,
 		Text:      text,
-		Mode:      "prompt",
+		Mode:      mode,
 		AdapterID: st.adapterID,
 		CWD:       st.rec.CWD,
 		Options:   optionMap(st.options),
@@ -995,6 +1156,10 @@ func (r *Runtime) ensureAdapterOpen(st *sessionState, adapterID string) (plugina
 	if len(res.Options) > 0 {
 		st.options = append([]pluginapi.AgentOption(nil), res.Options...)
 	}
+	if st.rec.Meta == nil {
+		st.rec.Meta = map[string]any{}
+	}
+	persistOptionsMeta(st.rec.Meta, st.options)
 	if strings.TrimSpace(res.Title) != "" && (st.rec.Title == "" || st.rec.Title == "New session") {
 		st.rec.Title = res.Title
 	}
@@ -1058,6 +1223,15 @@ func (r *Runtime) SetOption(ctx context.Context, sessionID string, optionID stri
 	}
 	st.mu.Lock()
 	sid := st.rec.ID
+	if len(st.options) == 0 && r.host != nil {
+		adapterID := st.adapterID
+		if adapterID == "" {
+			adapterID = r.defaultAdapterID()
+		}
+		if reg, regErr := r.adapterFor(adapterID); regErr == nil {
+			st.options = append([]pluginapi.AgentOption(nil), reg.Desc.Options...)
+		}
+	}
 	found := false
 	for i := range st.options {
 		if st.options[i].ID == optionID {
@@ -1072,10 +1246,30 @@ func (r *Runtime) SetOption(ctx context.Context, sessionID string, optionID stri
 	if st.rec.Meta == nil {
 		st.rec.Meta = map[string]any{}
 	}
+	persistOptionsMeta(st.rec.Meta, st.options)
 	st.rec.Meta["option."+optionID] = value
+	for i := range st.options {
+		if st.options[i].ID == optionID {
+			if label := optionValueLabel(st.options[i]); label != "" {
+				st.rec.Meta["option."+optionID+".label"] = label
+			}
+			break
+		}
+	}
+	st.rec.UpdatedAt = time.Now().UTC()
 	adapter := st.adapter
+	adapterID := st.adapterID
 	st.mu.Unlock()
+	r.persistIndex()
 	r.flushActiveMeta()
+	if adapter == nil {
+		if adapterID == "" {
+			adapterID = r.defaultAdapterID()
+		}
+		if opened, openErr := r.ensureAdapterOpen(st, adapterID); openErr == nil {
+			adapter = opened
+		}
+	}
 	if adapter != nil {
 		return adapter.SetOption(ctx, sid, optionID, value)
 	}
@@ -1405,7 +1599,7 @@ func (r *Runtime) setStatus(sessionID, state, turnID, message, code string) {
 				"message": message,
 				"code":    code,
 			},
-		})
+		}, true)
 	}
 	st.mu.Unlock()
 	r.persistIndex()
@@ -1418,6 +1612,7 @@ func (r *Runtime) setStatus(sessionID, state, turnID, message, code string) {
 func (r *Runtime) cmdSend(ctx context.Context, args []any) (any, error) {
 	sessionID := ""
 	text := ""
+	mode := ""
 	var meta map[string]any
 	for i, arg := range args {
 		switch v := arg.(type) {
@@ -1426,6 +1621,8 @@ func (r *Runtime) cmdSend(ctx context.Context, args []any) (any, error) {
 				text = v
 			} else if i == 1 && sessionID == "" {
 				sessionID = v
+			} else if i == 2 && mode == "" {
+				mode = v
 			}
 		case map[string]any:
 			if s, ok := v["text"].(string); ok {
@@ -1433,6 +1630,9 @@ func (r *Runtime) cmdSend(ctx context.Context, args []any) (any, error) {
 			}
 			if s, ok := v["session_id"].(string); ok {
 				sessionID = s
+			}
+			if s, ok := v["mode"].(string); ok {
+				mode = s
 			}
 			if m, ok := v["meta"].(map[string]any); ok {
 				meta = m
@@ -1455,7 +1655,10 @@ func (r *Runtime) cmdSend(ctx context.Context, args []any) (any, error) {
 		r.host.SetSignalValueIfExists("agent.empty", false)
 		r.host.SetSignalValueIfExists("agent.status", "Thinking...")
 	}
-	turnID, err := r.SendPrompt(ctx, sessionID, strings.TrimSpace(text), meta)
+	if mode == "steer" && r.host != nil {
+		r.host.SetSignalValueIfExists("agent.status", "Steering...")
+	}
+	turnID, err := r.SendPromptMode(ctx, sessionID, strings.TrimSpace(text), meta, mode)
 	if err != nil {
 		if r.host != nil {
 			r.host.SetSignalValueIfExists("agent.status", "Model plugin unavailable")
@@ -1579,12 +1782,30 @@ func (r *Runtime) cmdSetAdapter(ctx context.Context, args []any) (any, error) {
 		st, err = r.getSession(sessionID)
 	}
 	if err != nil {
-		return nil, err
+		// No active session yet: remember the preferred adapter so the
+		// selector reflects the choice and the next session uses it.
+		if r.host != nil {
+			if _, ok := r.host.AgentAdapterByID(adapterID); !ok {
+				return nil, fmt.Errorf("agent adapter %q is not registered", adapterID)
+			}
+		}
+		r.mu.Lock()
+		r.preferredAdapter = adapterID
+		r.mu.Unlock()
+		r.flushActiveMeta()
+		return adapterID, nil
 	}
 	st.mu.Lock()
+	changed := st.adapterID != adapterID
 	st.adapterID = adapterID
 	st.rec.AdapterID = adapterID
+	if changed {
+		st.options = nil
+	}
 	st.mu.Unlock()
+	r.mu.Lock()
+	r.preferredAdapter = adapterID
+	r.mu.Unlock()
 	r.persistIndex()
 	r.flushActiveMeta()
 	return adapterID, nil
@@ -1753,6 +1974,8 @@ func (r *Runtime) cmdInteractionReply(ctx context.Context, args []any) (any, err
 				reply.OptionID = v
 			case 2:
 				reply.SessionID = v
+			case 3:
+				reply.Text = v
 			}
 		case map[string]any:
 			if s, ok := v["request_id"].(string); ok {
@@ -1799,6 +2022,388 @@ func (r *Runtime) cmdToolExpand(ctx context.Context, args []any) (any, error) {
 		sessionID, _ = args[3].(string)
 	}
 	return r.ExpandToolOutput(ctx, sessionID, callID, offset, limit)
+}
+
+func (r *Runtime) controlSession(ctx context.Context, sessionID string, action string, args map[string]any) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	st, err := r.sessionOrActive(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.ensureLoaded(st); err != nil {
+		return nil, err
+	}
+	adapterID := st.currentAdapterID()
+	if adapterID == "" {
+		adapterID = r.defaultAdapterID()
+	}
+	if _, err := r.ensureAdapterOpen(st, adapterID); err != nil {
+		return nil, err
+	}
+	if r.host == nil {
+		return nil, fmt.Errorf("control actions require a host")
+	}
+	ctrl, ok := r.host.AgentControllerByID(adapterID)
+	if !ok {
+		return nil, fmt.Errorf("adapter %s does not support control action %q", adapterID, action)
+	}
+	return ctrl.Control(ctx, st.rec.ID, action, args)
+}
+
+func (r *Runtime) cmdCompact(ctx context.Context, args []any) (any, error) {
+	sessionID := ""
+	controlArgs := map[string]any{}
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if sessionID == "" {
+				sessionID = v
+			}
+		case map[string]any:
+			for k, val := range v {
+				if k == "session_id" {
+					sessionID, _ = val.(string)
+					continue
+				}
+				controlArgs[k] = val
+			}
+		}
+	}
+	return r.controlSession(ctx, sessionID, "compact", controlArgs)
+}
+
+func (r *Runtime) cmdFork(ctx context.Context, args []any) (any, error) {
+	entryID := ""
+	sessionID := ""
+	for i, arg := range args {
+		if s, ok := arg.(string); ok {
+			if i == 0 {
+				entryID = s
+			} else if i == 1 {
+				sessionID = s
+			}
+		} else if m, ok := arg.(map[string]any); ok {
+			if s, ok := m["entry_id"].(string); ok {
+				entryID = s
+			}
+			if s, ok := m["session_id"].(string); ok {
+				sessionID = s
+			}
+		}
+	}
+	return r.controlSession(ctx, sessionID, "fork", map[string]any{"entryId": entryID})
+}
+
+func (r *Runtime) cmdClone(ctx context.Context, args []any) (any, error) {
+	sessionID := ""
+	if len(args) > 0 {
+		sessionID, _ = args[0].(string)
+	}
+	return r.controlSession(ctx, sessionID, "clone", nil)
+}
+
+func (r *Runtime) cmdControl(ctx context.Context, args []any) (any, error) {
+	action := ""
+	sessionID := ""
+	controlArgs := map[string]any{}
+	for i, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if i == 0 {
+				action = v
+			} else if i == 1 && sessionID == "" {
+				sessionID = v
+			}
+		case map[string]any:
+			if s, ok := v["session_id"].(string); ok {
+				sessionID = s
+			}
+			if s, ok := v["action"].(string); ok && action == "" {
+				action = s
+			}
+			if nested, ok := v["args"].(map[string]any); ok {
+				for k, val := range nested {
+					controlArgs[k] = val
+				}
+			}
+			for k, val := range v {
+				switch k {
+				case "session_id", "action", "args":
+					continue
+				}
+				controlArgs[k] = val
+			}
+		}
+	}
+	if strings.TrimSpace(action) == "" {
+		return nil, fmt.Errorf("session.control requires an action")
+	}
+	return r.controlSession(ctx, sessionID, action, controlArgs)
+}
+
+func (r *Runtime) cmdOptionsRefresh(ctx context.Context, args []any) (any, error) {
+	// Opening the option popup should populate adapter-provided choices
+	// (models, thinking levels, commands) even before the first prompt.
+	if st, err := r.sessionOrActive(""); err == nil {
+		adapterID := st.currentAdapterID()
+		if adapterID == "" {
+			adapterID = r.defaultAdapterID()
+		}
+		if adapterID != "" {
+			if _, openErr := r.ensureAdapterOpen(st, adapterID); openErr != nil {
+				r.setStatus(st.rec.ID, "error", "", openErr.Error(), "adapter_error")
+			}
+		}
+	}
+	r.flushActiveMeta()
+	return nil, nil
+}
+
+func (r *Runtime) cmdToolToggle(ctx context.Context, args []any) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionID := ""
+	callID := ""
+	for i, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if i == 0 {
+				sessionID = v
+			} else if i == 1 {
+				callID = v
+			}
+		case map[string]any:
+			if s, ok := v["session_id"].(string); ok {
+				sessionID = s
+			}
+			if s, ok := v["call_id"].(string); ok {
+				callID = s
+			}
+		}
+	}
+	if callID == "" {
+		callID = sessionID
+		sessionID = ""
+	}
+	var st *sessionState
+	var err error
+	if sessionID != "" {
+		st, err = r.getSession(sessionID)
+	} else {
+		st, err = r.sessionOrActive("")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := r.ensureLoaded(st); err != nil {
+		return nil, err
+	}
+	st.mu.Lock()
+	b := st.findBlockLocked(callID)
+	if b == nil || b.kind != "tool_call" {
+		st.mu.Unlock()
+		return nil, fmt.Errorf("tool call %q not found", callID)
+	}
+	sid := st.rec.ID
+	prevExpanded := b.expanded
+	blobID := b.blobID
+	preview := b.outputPreview
+	truncated := b.truncated
+	st.mu.Unlock()
+	if prevExpanded {
+		st.mu.Lock()
+		if b := st.findBlockLocked(callID); b != nil {
+			b.expanded = false
+		}
+		st.mu.Unlock()
+		r.flushSession(sid)
+		return false, nil
+	}
+	content := preview
+	if truncated && blobID != "" && r.store != nil {
+		r.syncProviders()
+		loaded, _, _, err := r.readBlobLineRange(ctx, sid, blobID, 0, 400, 0)
+		if err == nil {
+			content = loaded
+		}
+	}
+	if len(content) > 64*1024 {
+		content = content[:64*1024] + "\n... (truncated for display)"
+	}
+	st.mu.Lock()
+	if b := st.findBlockLocked(callID); b != nil {
+		b.outputFull = content
+		b.expanded = true
+		b.collapsed = false
+	}
+	st.mu.Unlock()
+	r.flushSession(sid)
+	return true, nil
+}
+
+func (r *Runtime) cmdBlockToggle(ctx context.Context, args []any) (any, error) {
+	sessionID := ""
+	blockID := ""
+	for i, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if i == 0 {
+				sessionID = v
+			} else if i == 1 {
+				blockID = v
+			}
+		case map[string]any:
+			if s, ok := v["session_id"].(string); ok {
+				sessionID = s
+			}
+			if s, ok := v["block_id"].(string); ok {
+				blockID = s
+			}
+		}
+	}
+	if blockID == "" {
+		blockID = sessionID
+		sessionID = ""
+	}
+	st, err := r.sessionOrActive(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	st.mu.Lock()
+	if strings.HasPrefix(blockID, "turn:") {
+		if st.turnExpanded == nil {
+			st.turnExpanded = map[string]bool{}
+		}
+		st.turnExpanded[blockID] = !st.turnExpanded[blockID]
+		collapsed := !st.turnExpanded[blockID]
+		sid := st.rec.ID
+		st.mu.Unlock()
+		r.flushSession(sid)
+		return collapsed, nil
+	}
+	var target *block
+	for _, b := range st.blocks {
+		if b.blockID == blockID || b.callID == blockID || b.requestID == blockID {
+			target = b
+			break
+		}
+	}
+	if target == nil {
+		st.mu.Unlock()
+		return nil, fmt.Errorf("block %q not found", blockID)
+	}
+	target.collapsed = !target.collapsed
+	collapsed := target.collapsed
+	sid := st.rec.ID
+	st.mu.Unlock()
+	r.flushSession(sid)
+	return collapsed, nil
+}
+
+// persistOptionsMeta stores the current option values (and selected display
+// labels when adapters provide them) in the session record so a restarted
+// loomos can render the last known model/thinking state without spawning the
+// backend first.
+func persistOptionsMeta(meta map[string]any, options []pluginapi.AgentOption) {
+	if meta == nil {
+		return
+	}
+	for _, o := range options {
+		if o.ID == "" || o.Value == "" {
+			continue
+		}
+		meta["option."+o.ID] = o.Value
+		if label := optionValueLabel(o); label != "" {
+			meta["option."+o.ID+".label"] = label
+		}
+	}
+}
+
+func optionValueLabel(o pluginapi.AgentOption) string {
+	for i, choice := range o.Choices {
+		if choice == o.Value && i < len(o.ChoiceLabels) && o.ChoiceLabels[i] != "" {
+			return o.ChoiceLabels[i]
+		}
+	}
+	return ""
+}
+
+func ensureOptionChoiceLabel(o *pluginapi.AgentOption, value, label string) {
+	if o == nil || value == "" || label == "" {
+		return
+	}
+	for i, choice := range o.Choices {
+		if choice != value {
+			continue
+		}
+		if i >= len(o.ChoiceLabels) {
+			labels := make([]string, len(o.Choices))
+			copy(labels, o.ChoiceLabels)
+			o.ChoiceLabels = labels
+		}
+		if o.ChoiceLabels[i] == "" {
+			o.ChoiceLabels[i] = label
+		}
+		return
+	}
+	o.Choices = append(o.Choices, value)
+	labels := make([]string, len(o.Choices))
+	copy(labels, o.ChoiceLabels)
+	labels[len(o.Choices)-1] = label
+	o.ChoiceLabels = labels
+}
+
+func (r *Runtime) hydrateOptions(rec pluginapi.SessionRecord) []pluginapi.AgentOption {
+	adapterID := rec.AdapterID
+	if adapterID == "" {
+		adapterID = r.defaultAdapterID()
+	}
+	var options []pluginapi.AgentOption
+	if reg, err := r.adapterFor(adapterID); err == nil {
+		options = append(options, reg.Desc.Options...)
+	}
+	if rec.Meta == nil {
+		return options
+	}
+	for key, raw := range rec.Meta {
+		if !strings.HasPrefix(key, "option.") || strings.HasSuffix(key, ".label") {
+			continue
+		}
+		optID := strings.TrimPrefix(key, "option.")
+		value, ok := raw.(string)
+		if optID == "" || !ok || value == "" {
+			continue
+		}
+		label, _ := rec.Meta["option."+optID+".label"].(string)
+		found := false
+		for i := range options {
+			if options[i].ID != optID {
+				continue
+			}
+			options[i].Value = value
+			ensureOptionChoiceLabel(&options[i], value, label)
+			found = true
+			break
+		}
+		if !found {
+			opt := pluginapi.AgentOption{ID: optID, Label: optID, Value: value}
+			ensureOptionChoiceLabel(&opt, value, label)
+			options = append(options, opt)
+		}
+	}
+	return options
+}
+
+func defaultSlashCommands() []any {
+	return []any{
+		map[string]any{"trigger": "/clear", "label": "/clear", "description": "Clear the current transcript", "source": "loomos"},
+		map[string]any{"trigger": "/new", "label": "/new", "description": "Start a new session", "source": "loomos"},
+		map[string]any{"trigger": "/handoff", "label": "/handoff", "description": "Hand off this session to another agent", "source": "loomos"},
+		map[string]any{"trigger": "/compact", "label": "/compact", "description": "Compact the session context", "source": "loomos"},
+	}
 }
 
 func toInt(v any) (int, bool) {

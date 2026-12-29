@@ -69,27 +69,37 @@ func (r *Runtime) projectWindowLocked(st *sessionState) ([]map[string]any, bool)
 	if win <= 0 {
 		win = r.windowBlocks
 	}
-	rev := make([]map[string]any, 0, win)
+	maxTotal := win * 6
+	turns := r.projectTurnsLocked(st)
+	var chosen [][]map[string]any
+	visibleCount := 0
+	totalCount := 0
 	hasEarlier := false
-	for i := len(st.blocks) - 1; i >= 0; i-- {
-		items := projectBlock(st, st.blocks[i])
-		for j := len(items) - 1; j >= 0; j-- {
-			if len(rev) >= win {
-				hasEarlier = true
-				break
+	for i := len(turns) - 1; i >= 0; i-- {
+		turn := turns[i]
+		turnVisible := 0
+		for _, m := range turn {
+			folded, _ := m["turn_folded"].(bool)
+			hidden, _ := m["hide_inline"].(bool)
+			if !folded && !hidden {
+				turnVisible++
 			}
-			rev = append(rev, items[j])
 		}
-		if len(rev) >= win {
-			if i > 0 {
-				hasEarlier = true
-			}
+		if len(chosen) > 0 && (visibleCount+turnVisible > win || totalCount+len(turn) > maxTotal) {
+			hasEarlier = true
+			break
+		}
+		chosen = append(chosen, turn)
+		visibleCount += turnVisible
+		totalCount += len(turn)
+		if visibleCount >= win && i > 0 {
+			hasEarlier = true
 			break
 		}
 	}
-	out := make([]map[string]any, 0, len(rev))
-	for i := len(rev) - 1; i >= 0; i-- {
-		out = append(out, rev[i])
+	out := make([]map[string]any, 0, totalCount)
+	for i := len(chosen) - 1; i >= 0; i-- {
+		out = append(out, chosen[i]...)
 	}
 	return out, hasEarlier
 }
@@ -117,6 +127,8 @@ func (r *Runtime) flushSession(sessionID string) {
 		metrics = map[string]any{}
 	}
 	options := append([]pluginapi.AgentOption(nil), st.options...)
+	queue := cloneMap(st.queue)
+	slashCommands := append([]any(nil), st.slashCommands...)
 	rec := cloneRecord(st.rec)
 	st.mu.Unlock()
 
@@ -141,8 +153,14 @@ func (r *Runtime) flushSession(sessionID string) {
 		r.host.SetSignalValueIfExists("agent.active.turn", turnID)
 		r.host.SetSignalValueIfExists("agent.plan", cloneAnySlice(plan))
 		r.host.SetSignalValueIfExists("agent.metrics", metrics)
-		r.host.SetSignalValueIfExists("agent.options", optionsToAny(options))
+		r.host.SetSignalValueIfExists("agent.options", optionsToAny(options, r.uiOptionMenuID()))
 		r.host.SetSignalValueIfExists("agent.running", status == "running" || status == "waiting_interaction" || status == "cancelling")
+		queueRows := projectQueue(queue)
+		r.host.SetSignalValueIfExists("agent.queue", queueRows)
+		r.host.SetSignalValueIfExists("agent.has_queue", len(queueRows) > 0)
+		if len(slashCommands) > 0 {
+			r.host.SetSignalValueIfExists("agent.slash_commands", slashCommands)
+		}
 		r.host.SetSignalValueIfExists("agent.messages", r.legacyMessages(st))
 		r.host.SetSignalValueIfExists("agent.empty", len(timeline) == 0)
 	}
@@ -164,19 +182,45 @@ func (r *Runtime) flushActiveMeta() {
 	r.projectSessionSignals()
 	r.host.SetSignalValueIfExists("agent.adapters", r.projectAdapters())
 	if st == nil {
-		r.host.SetSignalValueIfExists("agent.options", []any{})
+		adapterID := r.defaultAdapterID()
+		options := []pluginapi.AgentOption(nil)
+		adapterName := adapterID
+		if reg, err := r.adapterFor(adapterID); err == nil {
+			options = append([]pluginapi.AgentOption(nil), reg.Desc.Options...)
+			if reg.Desc.DisplayName != "" {
+				adapterName = reg.Desc.DisplayName
+			} else if reg.Desc.ID != "" {
+				adapterName = reg.Desc.ID
+			}
+		}
+		if adapterName == "" {
+			adapterName = "Select agent"
+		}
+		r.host.SetSignalValueIfExists("agent.active.adapter", adapterID)
+		r.host.SetSignalValueIfExists("agent.active.adapter_label", adapterName+" ▾")
+		r.host.SetSignalValueIfExists("agent.options", optionsToAny(options, r.uiOptionMenuID()))
+		r.projectOptionDerived(options)
+		r.host.SetSignalValueIfExists("agent.active.status", "idle")
 		return
 	}
 	st.mu.Lock()
 	options := append([]pluginapi.AgentOption(nil), st.options...)
 	status := st.status
 	adapterID := st.adapterID
+	metrics := cloneMap(st.metrics)
 	st.mu.Unlock()
+	if adapterID == "" {
+		adapterID = r.defaultAdapterID()
+	}
 	if len(options) == 0 {
 		reg, err := r.adapterFor(adapterID)
 		if err == nil {
 			options = reg.Desc.Options
 		}
+	}
+	r.projectOptionDerived(options)
+	if metrics != nil {
+		r.projectStatsSignals(metrics)
 	}
 	adapterName := adapterID
 	if reg, err := r.adapterFor(adapterID); err == nil {
@@ -191,7 +235,7 @@ func (r *Runtime) flushActiveMeta() {
 	}
 	r.host.SetSignalValueIfExists("agent.active.adapter", adapterID)
 	r.host.SetSignalValueIfExists("agent.active.adapter_label", adapterName+" ▾")
-	r.host.SetSignalValueIfExists("agent.options", optionsToAny(options))
+	r.host.SetSignalValueIfExists("agent.options", optionsToAny(options, r.uiOptionMenuID()))
 	r.host.SetSignalValueIfExists("agent.active.status", status)
 }
 
@@ -325,6 +369,18 @@ func (r *Runtime) uiSearchQuery() string {
 	return ""
 }
 
+func (r *Runtime) uiOptionMenuID() string {
+	if r.host == nil {
+		return ""
+	}
+	if v, ok := r.host.SignalValue("agent.option_menu"); ok {
+		if s, _ := v.(string); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func (r *Runtime) uiSessionOptionsID() string {
 	if r.host == nil {
 		return ""
@@ -363,10 +419,12 @@ func sessionSearchMatch(rec pluginapi.SessionRecord, query string) bool {
 }
 
 type sessionGroup struct {
-	path     string
-	name     string
-	sessions []pluginapi.SessionRecord
-	updated  time.Time
+	path       string
+	name       string
+	sessions   []pluginapi.SessionRecord
+	created    time.Time
+	createdSeq uint64
+	updated    time.Time
 }
 
 func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) []*sessionGroup {
@@ -374,6 +432,14 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) []*sessionGro
 	order := []*sessionGroup{}
 	r.mu.Lock()
 	known := append([]string(nil), r.workspaces...)
+	createdMap := make(map[string]time.Time, len(r.workspaceCreated))
+	for k, v := range r.workspaceCreated {
+		createdMap[k] = v
+	}
+	seqMap := make(map[string]uint64, len(r.workspaceSeq))
+	for k, v := range r.workspaceSeq {
+		seqMap[k] = v
+	}
 	r.mu.Unlock()
 	for _, path := range known {
 		key := normalizeWorkspacePath(path)
@@ -383,7 +449,7 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) []*sessionGro
 		if _, exists := byKey[key]; exists {
 			continue
 		}
-		g := &sessionGroup{path: key, name: workspaceName(key)}
+		g := &sessionGroup{path: key, name: workspaceName(key), created: createdMap[key], createdSeq: seqMap[key]}
 		byKey[key] = g
 		order = append(order, g)
 	}
@@ -404,11 +470,18 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) []*sessionGro
 				name = "Default workspace"
 			}
 			path := normalizeWorkspacePath(rec.CWD)
-			g = &sessionGroup{path: path, name: name}
+			g = &sessionGroup{path: path, name: name, created: createdMap[key], createdSeq: seqMap[key]}
 			byKey[key] = g
 			order = append(order, g)
 		}
 		g.sessions = append(g.sessions, rec)
+		recCreated := rec.CreatedAt
+		if recCreated.IsZero() {
+			recCreated = rec.UpdatedAt
+		}
+		if !recCreated.IsZero() && (g.created.IsZero() || recCreated.Before(g.created)) {
+			g.created = recCreated
+		}
 		if rec.UpdatedAt.After(g.updated) {
 			g.updated = rec.UpdatedAt
 		}
@@ -473,8 +546,11 @@ func (r *Runtime) projectSessionView(records []pluginapi.SessionRecord) []any {
 		return r.projectWorkspaceTree(groups, activeID, activeWorkspace)
 	}
 	sort.SliceStable(groups, func(i, j int) bool {
-		if !groups[i].updated.Equal(groups[j].updated) {
-			return groups[i].updated.After(groups[j].updated)
+		if !groups[i].created.Equal(groups[j].created) {
+			return groups[i].created.After(groups[j].created)
+		}
+		if groups[i].createdSeq != groups[j].createdSeq {
+			return groups[i].createdSeq > groups[j].createdSeq
 		}
 		return strings.ToLower(groups[i].name) < strings.ToLower(groups[j].name)
 	})
@@ -685,6 +761,9 @@ func (r *Runtime) projectAdapters() []any {
 		activeAdapterID = activeState.adapterID
 		activeState.mu.Unlock()
 	}
+	if activeAdapterID == "" {
+		activeAdapterID = r.defaultAdapterID()
+	}
 	regs := r.host.AgentAdapters()
 	out := make([]any, 0, len(regs))
 	for _, reg := range regs {
@@ -717,20 +796,65 @@ func (r *Runtime) projectAdapters() []any {
 	return out
 }
 
-func optionsToAny(options []pluginapi.AgentOption) []any {
+func optionsToAny(options []pluginapi.AgentOption, openOptionID string) []any {
 	out := make([]any, 0, len(options))
 	for _, o := range options {
 		choices := make([]any, len(o.Choices))
+		rows := make([]any, 0, len(o.Choices))
 		for i, c := range o.Choices {
 			choices[i] = c
+			rows = append(rows, map[string]any{
+				"option_id": o.ID,
+				"value":     c,
+				"label":     c,
+				"selected":  c == o.Value,
+				"id":        o.ID + "=" + c,
+			})
 		}
+		label := o.Label
+		if label == "" {
+			label = o.ID
+		}
+		valueLabel := label + ": " + o.Value
 		out = append(out, map[string]any{
-			"id":       o.ID,
-			"label":    o.Label,
-			"value":    o.Value,
-			"choices":  choices,
-			"category": o.Category,
+			"id":          o.ID,
+			"label":       label,
+			"value":       o.Value,
+			"value_label": valueLabel,
+			"choices":     choices,
+			"choice_rows": rows,
+			"menu_open":   openOptionID != "" && openOptionID == o.ID,
+			"category":    o.Category,
 		})
+	}
+	return out
+}
+
+func projectQueue(queue map[string]any) []any {
+	out := []any{}
+	if queue == nil {
+		return out
+	}
+	for _, pair := range []struct {
+		key  string
+		kind string
+	}{
+		{"steering", "steering"},
+		{"followUp", "follow_up"},
+	} {
+		items, _ := queue[pair.key].([]any)
+		for _, raw := range items {
+			text := ""
+			if m, ok := raw.(map[string]any); ok {
+				text = firstNonEmpty(payloadString(m, "text", "message"), fmt.Sprint(m))
+			} else if raw != nil {
+				text = fmt.Sprint(raw)
+			}
+			out = append(out, map[string]any{
+				"kind": pair.kind,
+				"text": "Queued " + pair.kind + ": " + text,
+			})
+		}
 	}
 	return out
 }
@@ -790,4 +914,272 @@ func (r *Runtime) flushAll() {
 		r.flushSession(id)
 	}
 	r.flushActiveMeta()
+}
+
+func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
+	if r.host == nil {
+		return
+	}
+	var modelOpt, thinkOpt *pluginapi.AgentOption
+	extras := make([]any, 0, len(options))
+	for i := range options {
+		o := &options[i]
+		switch o.ID {
+		case "model":
+			modelOpt = o
+		case "thinking":
+			thinkOpt = o
+		default:
+			if o.ID == "" {
+				continue
+			}
+			rows := make([]any, 0, len(o.Choices))
+			for _, choice := range o.Choices {
+				rows = append(rows, map[string]any{
+					"option_id":     o.ID,
+					"value":         choice,
+					"label":         choice,
+					"display_label": markSelected(choice, choice == o.Value),
+					"selected":      choice == o.Value,
+				})
+			}
+			label := o.Label
+			if label == "" {
+				label = o.ID
+			}
+			extras = append(extras, map[string]any{
+				"id":          o.ID,
+				"label":       label,
+				"value":       o.Value,
+				"value_label": o.Value + " ›",
+				"choice_rows": rows,
+			})
+		}
+	}
+
+	modelValue := "default"
+	if modelOpt != nil && modelOpt.Value != "" {
+		modelValue = modelOpt.Value
+	}
+	modelLabel := shortModelName(modelValue)
+	if modelOpt != nil {
+		for i, choice := range modelOpt.Choices {
+			if choice == modelValue && i < len(modelOpt.ChoiceLabels) && modelOpt.ChoiceLabels[i] != "" {
+				modelLabel = modelOpt.ChoiceLabels[i]
+				break
+			}
+		}
+	}
+	thinkingValue := ""
+	if thinkOpt != nil {
+		thinkingValue = thinkOpt.Value
+	}
+	summary := modelLabel
+	if thinkingValue != "" && thinkingValue != "off" {
+		summary += " " + titleCase(thinkingValue)
+	}
+	summary += " ^"
+	r.host.SetSignalValueIfExists("agent.model_summary", summary)
+
+	modelRows := []any{}
+	groupOrder := []string{}
+	groupModels := map[string][]any{}
+	if modelOpt != nil {
+		for i, choice := range modelOpt.Choices {
+			label := shortModelName(choice)
+			if i < len(modelOpt.ChoiceLabels) && modelOpt.ChoiceLabels[i] != "" {
+				label = modelOpt.ChoiceLabels[i]
+			}
+			provider := "other"
+			if idx := strings.Index(choice, "/"); idx > 0 {
+				provider = choice[:idx]
+			}
+			row := map[string]any{
+				"value":         choice,
+				"label":         label,
+				"display_label": markSelected(label, choice == modelValue),
+				"selected":      choice == modelValue,
+				"color":         selectedColor(choice == modelValue),
+				"provider":      provider,
+				"search_text":   strings.ToLower(label + " " + choice + " " + provider),
+			}
+			modelRows = append(modelRows, row)
+			if _, exists := groupModels[provider]; !exists {
+				groupOrder = append(groupOrder, provider)
+			}
+			groupModels[provider] = append(groupModels[provider], row)
+		}
+	}
+	if len(modelRows) == 0 && modelValue != "default" {
+		row := map[string]any{
+			"value":         modelValue,
+			"label":         modelLabel,
+			"display_label": markSelected(modelLabel, true),
+			"selected":      true,
+			"color":         selectedColor(true),
+			"provider":      "other",
+			"search_text":   strings.ToLower(modelLabel + " " + modelValue),
+		}
+		modelRows = append(modelRows, row)
+		groupOrder = append(groupOrder, "other")
+		groupModels["other"] = []any{row}
+	}
+	modelGroups := make([]any, 0, len(groupOrder))
+	showHeader := len(groupOrder) > 1
+	for _, provider := range groupOrder {
+		label := provider
+		if label == "other" {
+			label = "Other"
+		}
+		modelGroups = append(modelGroups, map[string]any{
+			"provider":    provider,
+			"label":       label,
+			"show_header": showHeader,
+			"models":      groupModels[provider],
+		})
+	}
+	// Estimate a compact popup width from the longest model display name so
+	// the search field does not force an oversized fixed width.
+	longest := 14
+	for _, provider := range groupOrder {
+		for _, raw := range groupModels[provider] {
+			row, _ := raw.(map[string]any)
+			label, _ := row["label"].(string)
+			if n := len([]rune(label)); n > longest {
+				longest = n
+			}
+		}
+	}
+	menuWidth := longest*7 + 12
+	if menuWidth < 140 {
+		menuWidth = 140
+	}
+	r.host.SetSignalValueIfExists("agent.model_menu_width", float64(menuWidth))
+	r.host.SetSignalValueIfExists("agent.model_choices", modelRows)
+	r.host.SetSignalValueIfExists("agent.model_groups", modelGroups)
+	r.host.SetSignalValueIfExists("agent.model_selected_summary", modelLabel+" ›")
+
+	thinkingRows := []any{}
+	if thinkOpt != nil {
+		for _, choice := range thinkOpt.Choices {
+			thinkingRows = append(thinkingRows, map[string]any{
+				"option_id":     "thinking",
+				"value":         choice,
+				"label":         titleCase(choice),
+				"display_label": markSelected(titleCase(choice), choice == thinkingValue),
+				"selected":      choice == thinkingValue,
+			})
+		}
+	}
+	r.host.SetSignalValueIfExists("agent.thinking_choices", thinkingRows)
+	thinkSummary := "Default ›"
+	if thinkingValue != "" {
+		thinkSummary = titleCase(thinkingValue) + " ›"
+	}
+	r.host.SetSignalValueIfExists("agent.thinking_summary", thinkSummary)
+	r.host.SetSignalValueIfExists("agent.extra_options", extras)
+}
+
+func (r *Runtime) projectStatsSignals(metrics map[string]any) {
+	if r.host == nil {
+		return
+	}
+	turns := int64Of(metrics, "turns")
+	steps := int64Of(metrics, "tool_calls")
+	totalTokens := int64Of(metrics, "total_tokens")
+	if totalTokens == 0 {
+		totalTokens = int64Of(metrics, "input_tokens") + int64Of(metrics, "output_tokens") + int64Of(metrics, "cached_tokens")
+	}
+	input := int64Of(metrics, "input_tokens")
+	output := int64Of(metrics, "output_tokens")
+	cached := int64Of(metrics, "cached_tokens")
+	cost, _ := payloadFloat(metrics, "cost")
+	ctxUsed := int64Of(metrics, "context_used")
+	ctxMax := int64Of(metrics, "context_max")
+	ctxPct := int64Of(metrics, "context_percent")
+	if ctxPct == 0 && ctxMax > 0 {
+		ctxPct = ctxUsed * 100 / ctxMax
+	}
+	cachePct := int64Of(metrics, "cache_percent")
+	if cachePct == 0 && input+cached > 0 {
+		cachePct = cached * 100 / (input + cached)
+	}
+
+	activity := fmt.Sprintf("◔ %d turns", turns)
+	if steps > 0 {
+		activity += fmt.Sprintf(" · %d steps", steps)
+	}
+	tokens := fmt.Sprintf("◇ %s tok · cache %d%%", formatCompactCount(totalTokens), cachePct)
+	session := fmt.Sprintf("Session $%.4f · hit %d%% · in %s · cached %s · out %s",
+		cost, cachePct, formatCompactCount(input), formatCompactCount(cached), formatCompactCount(output))
+	context := fmt.Sprintf("◐ %d%%", ctxPct)
+	if ctxMax > 0 {
+		context = fmt.Sprintf("◐ %d%% (%s/%s)", ctxPct, formatCompactCount(ctxUsed), formatCompactCount(ctxMax))
+	}
+	r.host.SetSignalValueIfExists("agent.stats.activity", activity)
+	r.host.SetSignalValueIfExists("agent.stats.tokens", tokens)
+	r.host.SetSignalValueIfExists("agent.stats.session", session)
+	r.host.SetSignalValueIfExists("agent.stats.context", context)
+}
+
+func int64Of(m map[string]any, key string) int64 {
+	if m == nil {
+		return 0
+	}
+	if v, ok := payloadInt64(m, key); ok {
+		return v
+	}
+	if f, ok := payloadFloat(m, key); ok {
+		return int64(f)
+	}
+	return 0
+}
+
+func shortModelName(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "default" {
+		return "Model"
+	}
+	if idx := strings.LastIndex(value, "/"); idx >= 0 && idx < len(value)-1 {
+		value = value[idx+1:]
+	}
+	return value
+}
+
+func titleCase(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	return strings.ToUpper(value[:1]) + value[1:]
+}
+
+func markSelected(label string, selected bool) string {
+	if selected {
+		return "✓ " + label
+	}
+	return label
+}
+
+func selectedColor(selected bool) string {
+	if selected {
+		return "#f5f5f5"
+	}
+	return "#c2c2c2"
+}
+
+func formatCompactCount(n int64) string {
+	if n < 0 {
+		n = -n
+	}
+	switch {
+	case n >= 1_000_000_000:
+		return fmt.Sprintf("%.1fB", float64(n)/1_000_000_000)
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fK", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
 }

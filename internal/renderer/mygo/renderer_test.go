@@ -2,6 +2,9 @@ package renderer_test
 
 import (
 	"context"
+	"fmt"
+	"image"
+	"math"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -607,6 +610,13 @@ func TestSidebarWorkspaceControls(t *testing.T) {
 	if !tt.HasText("Workspace") {
 		t.Fatalf("workspace header missing; texts=%q", tt.Texts())
 	}
+	rowBefore, ok := tt.Find("Meet loomos Harness")
+	if !ok {
+		t.Fatalf("sample session row missing; texts=%q", tt.Texts())
+	}
+
+	// Search popup floats without shifting session rows, auto-focuses input,
+	// keeps focus while typing, and closes on outside click.
 	if err := tt.Click("Search sessions"); err != nil {
 		t.Fatalf("click search button: %v", err)
 	}
@@ -614,27 +624,230 @@ func TestSidebarWorkspaceControls(t *testing.T) {
 	if open, _ := h.SignalValue("shell.search_open"); open != true {
 		t.Fatalf("shell.search_open = %#v, want true", open)
 	}
+	if !tt.HasText("Session search input") {
+		t.Fatalf("search input popup missing; texts=%q", tt.Texts())
+	}
+	rowAfterSearch, ok := tt.Find("Meet loomos Harness")
+	if !ok {
+		t.Fatalf("sample session row vanished after search opened; texts=%q", tt.Texts())
+	}
+	if delta := rowAfterSearch.Y - rowBefore.Y; delta > 0.5 || delta < -0.5 {
+		t.Fatalf("session row shifted by %v when search popup opened; before=%+v after=%+v", delta, rowBefore, rowAfterSearch)
+	}
+	if !tt.Focused("Session search input") {
+		t.Fatal("search input did not receive auto-focus")
+	}
+	tt.Type("Q3")
+	tt.Frame()
+	if got, _ := h.SignalValue("shell.search_query"); got != "Q3" {
+		t.Fatalf("shell.search_query = %#v, want Q3", got)
+	}
+	if open, _ := h.SignalValue("shell.search_open"); open != true {
+		t.Fatalf("search popup closed while typing; open=%#v", open)
+	}
+	if !tt.Focused("Session search input") {
+		t.Fatal("search input lost focus while typing")
+	}
+	tt.ClickAt(600, 300)
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("shell.search_open")
+		return open == false && !tt.HasText("Session search input")
+	})
 
-	if err := tt.Click("Order workspaces and sessions"); err != nil {
-		t.Fatalf("click order button: %v", err)
+	// Order popup floats without shifting rows, switches cleanly with search,
+	// toggles closed on its anchor, closes on outside click and Escape, and
+	// still selects a sort mode.
+	if err := tt.Click("Search sessions"); err != nil {
+		t.Fatalf("reopen search button: %v", err)
 	}
 	tt.Frame()
-	if open, _ := h.SignalValue("shell.order_menu_open"); open != true {
-		t.Fatalf("shell.order_menu_open = %#v, want true", open)
+	if err := tt.Click("Order workspaces and sessions"); err != nil {
+		t.Fatalf("click order button while search open: %v", err)
 	}
-	if !tt.HasText("By workspace") || !tt.HasText("Folder tree") || !tt.HasText("Recent sessions") {
-		t.Fatalf("order menu missing choices; texts=%q", tt.Texts())
+	waitFor(t, tt, func() bool {
+		sOpen, _ := h.SignalValue("shell.search_open")
+		oOpen, _ := h.SignalValue("shell.order_menu_open")
+		return sOpen == false && oOpen == true && tt.HasText("By workspace") && tt.HasText("Folder tree") && tt.HasText("Recent sessions")
+	})
+	rowAfterOrder, ok := tt.Find("Meet loomos Harness")
+	if !ok {
+		t.Fatalf("sample session row vanished after order menu opened; texts=%q", tt.Texts())
 	}
+	if delta := rowAfterOrder.Y - rowBefore.Y; delta > 0.5 || delta < -0.5 {
+		t.Fatalf("session row shifted by %v when order popup opened; before=%+v after=%+v", delta, rowBefore, rowAfterOrder)
+	}
+
+	// Clicking outside closes the order popup.
+	tt.ClickAt(600, 300)
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("shell.order_menu_open")
+		return open == false && !tt.HasText("Folder tree")
+	})
+
+	// Clicking the order button toggles open and closed without racing dismiss.
+	if err := tt.Click("Order workspaces and sessions"); err != nil {
+		t.Fatalf("reopen order menu: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("shell.order_menu_open")
+		return open == true && tt.HasText("Folder tree")
+	})
+	if err := tt.Click("Order workspaces and sessions"); err != nil {
+		t.Fatalf("toggle order menu closed: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("shell.order_menu_open")
+		return open == false && !tt.HasText("Folder tree")
+	})
+
+	// Pressing Escape closes the order popup.
+	if err := tt.Click("Order workspaces and sessions"); err != nil {
+		t.Fatalf("open order menu for Escape: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Folder tree") })
+	tt.Key(0, ui.KeyEscape)
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("shell.order_menu_open")
+		return open == false && !tt.HasText("Folder tree")
+	})
+
+	// Selecting an option updates order mode and closes the popup.
+	if err := tt.Click("Order workspaces and sessions"); err != nil {
+		t.Fatalf("open order menu for selection: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Folder tree") })
 	if err := tt.Click("Folder tree"); err != nil {
 		t.Fatalf("click folder tree: %v", err)
 	}
+	waitFor(t, tt, func() bool {
+		mode, _ := h.SignalValue("shell.order_mode")
+		selected, _ := h.SignalValue("shell.order_tree_selected")
+		open, _ := h.SignalValue("shell.order_menu_open")
+		return mode == "tree" && selected == true && open == false
+	})
+}
+
+func TestSidebarSessionTitleSingleLineAndHoverScroll(t *testing.T) {
+	h, _ := setup(t, "shell")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	longTitle := "Very long session title that exceeds the sidebar width and should truncate then scroll"
+	shortTitle := "Short"
+	if _, err := rt.NewSession(shortTitle, dir, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.NewSession(longTitle, dir, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+
+	h.Navigate("shell")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
 	tt.Frame()
-	if mode, _ := h.SignalValue("shell.order_mode"); mode != "tree" {
-		t.Fatalf("shell.order_mode = %#v, want tree", mode)
+
+	shortRect, ok := tt.Find(shortTitle)
+	if !ok {
+		t.Fatalf("short session title missing; texts=%q", tt.Texts())
 	}
-	if selected, _ := h.SignalValue("shell.order_tree_selected"); selected != true {
-		t.Fatalf("shell.order_tree_selected = %#v, want true", selected)
+	longRect, ok := tt.Find(longTitle)
+	if !ok {
+		t.Fatalf("long session title missing; texts=%q", tt.Texts())
 	}
+	if diff := longRect.H - shortRect.H; diff > 1 || diff < -1 {
+		t.Fatalf("long session title wrapped at rest: short=%+v long=%+v", shortRect, longRect)
+	}
+	shortBelow := shortRect.Y > longRect.Y
+	var neighborBefore ui.Rect
+	if shortBelow {
+		neighborBefore = shortRect
+	}
+
+	// Hover long session: options button shows, text stays single-line, and
+	// marquee scrolling changes pixels inside the title box over time.
+	tt.Move(longRect.X+min(longRect.W/2, 40), longRect.Y+longRect.H/2)
+	tt.Frame()
+	if !tt.HasText("Session options") {
+		t.Fatalf("options button not shown on hover; texts=%q", tt.Texts())
+	}
+	longHovered, ok := tt.Find(longTitle)
+	if !ok {
+		t.Fatalf("long session title missing while hovered; texts=%q", tt.Texts())
+	}
+	if diff := longHovered.H - shortRect.H; diff > 1 || diff < -1 {
+		t.Fatalf("long session title wrapped on hover: short=%+v longHovered=%+v", shortRect, longHovered)
+	}
+	if shortBelow {
+		neighborAfter, ok := tt.Find(shortTitle)
+		if !ok {
+			t.Fatalf("neighbor row missing while hovered; texts=%q", tt.Texts())
+		}
+		if delta := neighborAfter.Y - neighborBefore.Y; delta > 0.5 || delta < -0.5 {
+			t.Fatalf("neighbor row shifted by %v when options button appeared", delta)
+		}
+	}
+
+	beforeImg := snapshotRect(tt.Image(), longHovered)
+	tt.Advance(1200 * time.Millisecond)
+	if !tt.FramePending() {
+		t.Fatal("expected FramePending() while hovering overflowing session title")
+	}
+	afterImg := snapshotRect(tt.Image(), longHovered)
+	if !pixelsDiffer(beforeImg, afterImg) {
+		t.Fatalf("expected pixels in hovered overflowing title rect %+v to change after scrolling", longHovered)
+	}
+
+	// Moving away hides options button and stops animation frames.
+	tt.Move(600, 300)
+	tt.Frame()
+	if tt.HasText("Session options") {
+		t.Fatalf("options button still visible after moving away; texts=%q", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatal("expected FramePending() to be false after leaving session row")
+	}
+
+	// Hovering a short session does not keep requesting animation frames.
+	tt.Move(shortRect.X+shortRect.W/2, shortRect.Y+shortRect.H/2)
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+	if tt.FramePending() {
+		t.Fatal("expected FramePending() to be false when hovering short non-overflowing title")
+	}
+}
+
+func snapshotRect(img *image.RGBA, r ui.Rect) []uint8 {
+	b := img.Bounds()
+	x0 := max(b.Min.X, int(r.X))
+	y0 := max(b.Min.Y, int(r.Y))
+	x1 := min(b.Max.X, int(r.X+r.W))
+	y1 := min(b.Max.Y, int(r.Y+r.H))
+	out := make([]uint8, 0, max(0, (x1-x0)*(y1-y0)*4))
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			off := img.PixOffset(x, y)
+			out = append(out, img.Pix[off:off+4]...)
+		}
+	}
+	return out
+}
+
+func pixelsDiffer(a, b []uint8) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return true
+		}
+	}
+	return false
 }
 
 func TestSidebarSessionOptionsHoverAndActions(t *testing.T) {
@@ -807,4 +1020,669 @@ func TestBackendSelectorPopupAboveComposer(t *testing.T) {
 	if open, _ := h.SignalValue("agent.backend_menu_open"); open != false {
 		t.Fatalf("menu still open after select: %v", open)
 	}
+}
+
+func TestDeepSeekStyleComposerModelMenuAndStats(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	if _, err := rt.NewSession("Composer test", dir, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 980, 695)
+	tt.Frame()
+
+	// Workspace permission/git controls are intentionally not part of the
+	// default composer; adapters and plugins add their own via slots.
+	if tt.HasText("Workspace Write ⌄") {
+		t.Fatalf("workspace permission control still rendered; texts=%q", tt.Texts())
+	}
+	if !tt.HasText("echo ^") {
+		t.Fatalf("model selector summary missing; texts=%q", tt.Texts())
+	}
+	if !tt.HasText("◔ 0 turns") {
+		t.Fatalf("stats bar missing; texts=%q", tt.Texts())
+	}
+
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("click model selector: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Select model") || !tt.HasText("Reasoning level") {
+		t.Fatalf("model popup not rendered; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Model value"); err != nil {
+		t.Fatalf("open model list: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("✓ echo") })
+	if err := tt.Click("✓ echo"); err != nil {
+		t.Fatalf("click model choice: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("agent.model_menu_open")
+		return open == false && !tt.HasText("Select model")
+	})
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("reopen model menu: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Reasoning level value") })
+	if err := tt.Click("Reasoning level value"); err != nil {
+		t.Fatalf("click reasoning level: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		submenu, _ := h.SignalValue("agent.model_submenu")
+		return submenu == "thinking"
+	})
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("close model menu: %v", err)
+	}
+
+	if err := tt.Click("Agent input"); err != nil {
+		t.Fatalf("focus input for slash commands: %v", err)
+	}
+	tt.Type("/")
+	tt.Frame()
+	if !tt.HasText("/clear") {
+		t.Fatalf("slash command menu missing after typing '/'; texts=%q", tt.Texts())
+	}
+	tt.Type("cl")
+	tt.Frame()
+	if !tt.HasText("/clear") || tt.HasText("/new") {
+		t.Fatalf("slash command list not filtered by prefix; texts=%q", tt.Texts())
+	}
+}
+
+type composerTestAdapter struct {
+	mu       sync.Mutex
+	options  []pluginapi.AgentOption
+	setCalls []string
+}
+
+func (a *composerTestAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
+	return pluginapi.AgentProbeResult{Available: true}, nil
+}
+func (a *composerTestAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	return pluginapi.AgentOpenResult{BackendRef: map[string]any{}, Options: a.options}, nil
+}
+func (a *composerTestAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error {
+	return nil
+}
+func (a *composerTestAdapter) Cancel(ctx context.Context, sessionID string, turnID string) error {
+	return nil
+}
+func (a *composerTestAdapter) ReplyInteraction(ctx context.Context, reply pluginapi.AgentInteractionReply) error {
+	return nil
+}
+func (a *composerTestAdapter) SetOption(ctx context.Context, sessionID string, optionID string, value string) error {
+	a.mu.Lock()
+	a.setCalls = append(a.setCalls, optionID+"="+value)
+	a.mu.Unlock()
+	return nil
+}
+func (a *composerTestAdapter) CloseSession(ctx context.Context, sessionID string) error { return nil }
+
+func TestComposerModelAndThinkingSelection(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	l := loader.New(root, h)
+	plugins, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"shell", "agent"} {
+		if _, err := l.LoadDir(filepath.Join(plugins, name)); err != nil {
+			t.Fatalf("LoadDir(%s): %v", name, err)
+		}
+	}
+	adapter := &composerTestAdapter{options: []pluginapi.AgentOption{
+		{ID: "model", Label: "Model", Value: "acme/alpha", Choices: []string{"acme/alpha", "acme/beta", "vendor/gamma"}, ChoiceLabels: []string{"Alpha Model", "Beta Model", "Gamma Model"}, Category: "model"},
+		{ID: "thinking", Label: "Thinking", Value: "low", Choices: []string{"off", "low", "high"}, Category: "thinking"},
+	}}
+	scope := h.Scope(root, "composer.test.plugin")
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{
+		ID: "composer.test", DisplayName: "Composer Agent", Options: adapter.options,
+		Capabilities: pluginapi.AgentCapabilities{Streaming: true, Options: true},
+	}, adapter)
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	// Before any session exists, selecting an agent updates the visible label.
+	h.EnsureSignal("agent.active.adapter_label", "Select agent ▾")
+	if _, err := h.ExecCommand(context.Background(), "session.set_adapter", []any{"composer.test"}); err != nil {
+		t.Fatalf("session.set_adapter without session: %v", err)
+	}
+	if label, _ := h.SignalValue("agent.active.adapter_label"); label != "Composer Agent ▾" {
+		t.Fatalf("adapter label before session = %#v", label)
+	}
+	rec, err := rt.NewSession("Composer", dir, "composer.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SendPrompt(context.Background(), rec.ID, "hello", nil); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 980, 695)
+	tt.Frame()
+
+	if !tt.HasText("Composer Agent ▾") {
+		t.Fatalf("selected agent name not shown; texts=%q", tt.Texts())
+	}
+	if !tt.HasText("Alpha Model Low ^") {
+		t.Fatalf("model button summary missing; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("open model menu: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Select model") && tt.HasText("Model value") })
+	if err := tt.Click("Model"); err != nil {
+		t.Fatalf("click model row label: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Beta Model") && tt.HasText("Gamma Model") && tt.HasText("acme") && tt.HasText("vendor")
+	})
+	if rect, ok := tt.Find("Model menu"); ok && rect.W > 240 {
+		t.Fatalf("model submenu too wide for short model names: %+v", rect)
+	}
+	if err := tt.Click("Model search"); err != nil {
+		t.Fatalf("focus model search: %v", err)
+	}
+	tt.Type("gam")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Gamma Model") && !tt.HasText("Beta Model")
+	})
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("beta")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Beta Model") && !tt.HasText("Gamma Model")
+	})
+	if err := tt.Click("Beta Model"); err != nil {
+		t.Fatalf("select model: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		summary, _ := h.SignalValue("agent.model_summary")
+		return summary == "Beta Model Low ^"
+	})
+
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("open model menu again: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Reasoning level value") })
+	if err := tt.Click("Reasoning level"); err != nil {
+		t.Fatalf("click reasoning row label: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("✓ Low") && tt.HasText("High") })
+	if err := tt.Click("High"); err != nil {
+		t.Fatalf("select thinking level: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		summary, _ := h.SignalValue("agent.model_summary")
+		return summary == "Beta Model High ^"
+	})
+	adapter.mu.Lock()
+	calls := append([]string(nil), adapter.setCalls...)
+	adapter.mu.Unlock()
+	if len(calls) != 2 || calls[0] != "model=acme/beta" || calls[1] != "thinking=high" {
+		t.Fatalf("adapter SetOption calls = %v", calls)
+	}
+}
+
+func TestComposerPopupsDismissOnOutsideClick(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	if _, err := rt.NewSession("Popup dismiss test", dir, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 980, 695)
+	tt.Frame()
+
+	// 1. Backend selector popup opens, closes on outside click, and toggles
+	// closed cleanly on its anchor button without racing dismiss.
+	if err := tt.Click("Agent backend selector"); err != nil {
+		t.Fatalf("open backend menu: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("agent.backend_menu_open")
+		return open == true && tt.HasText("Select agent backend")
+	})
+	tt.ClickAt(500, 120)
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("agent.backend_menu_open")
+		return open == false && !tt.HasText("Select agent backend")
+	})
+	if err := tt.Click("Agent backend selector"); err != nil {
+		t.Fatalf("reopen backend menu: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Select agent backend") })
+	if err := tt.Click("Agent backend selector"); err != nil {
+		t.Fatalf("toggle backend menu closed: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("agent.backend_menu_open")
+		return open == false && !tt.HasText("Select agent backend")
+	})
+
+	// 2. Model selector popup (including model submenu) closes on outside click
+	// and is mutually exclusive with backend selector.
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("open model menu: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("agent.model_menu_open")
+		return open == true && tt.HasText("Select model")
+	})
+	if err := tt.Click("Model value"); err != nil {
+		t.Fatalf("open model submenu: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Model search") })
+	tt.ClickAt(500, 120)
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("agent.model_menu_open")
+		sub, _ := h.SignalValue("agent.model_submenu")
+		return open == false && sub == "" && !tt.HasText("Select model") && !tt.HasText("Model search")
+	})
+
+	if err := tt.Click("Agent backend selector"); err != nil {
+		t.Fatalf("open backend menu for mutual exclusion: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Select agent backend") })
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("open model menu while backend open: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		bOpen, _ := h.SignalValue("agent.backend_menu_open")
+		mOpen, _ := h.SignalValue("agent.model_menu_open")
+		return bOpen == false && mOpen == true && tt.HasText("Select model")
+	})
+	tt.Key(0, ui.KeyEscape)
+	waitFor(t, tt, func() bool {
+		mOpen, _ := h.SignalValue("agent.model_menu_open")
+		return mOpen == false && !tt.HasText("Select model")
+	})
+
+	// 3. Slash command popup closes on outside click without clearing draft,
+	// and re-opens automatically when the user edits the draft again.
+	if err := tt.Click("Agent input"); err != nil {
+		t.Fatalf("focus agent input: %v", err)
+	}
+	tt.Type("/cl")
+	waitFor(t, tt, func() bool { return tt.HasText("/clear") })
+	tt.ClickAt(500, 120)
+	waitFor(t, tt, func() bool { return !tt.HasText("/clear") })
+	if got, _ := h.SignalValue("agent.draft"); got != "/cl" {
+		t.Fatalf("agent.draft after slash dismiss = %#v, want /cl", got)
+	}
+	if err := tt.Click("Agent input"); err != nil {
+		t.Fatalf("refocus agent input: %v", err)
+	}
+	tt.Type("e")
+	waitFor(t, tt, func() bool {
+		got, _ := h.SignalValue("agent.draft")
+		return got == "/cle" && tt.HasText("/clear")
+	})
+}
+
+func TestChatHistoryPiStyleFoldingAndExpand(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	l := loader.New(root, h)
+	plugins, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"shell", "agent"} {
+		if _, err := l.LoadDir(filepath.Join(plugins, name)); err != nil {
+			t.Fatalf("LoadDir(%s): %v", name, err)
+		}
+	}
+	var capturedSink pluginapi.AgentStreamSink
+	var capturedTurn string
+	adapter := &testUIAdapter{
+		onSend: func(sink pluginapi.AgentStreamSink, req pluginapi.AgentPromptRequest) {
+			capturedSink = sink
+			capturedTurn = req.TurnID
+			sink.Emit([]pluginapi.AgentEvent{
+				{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.entry:raw", Payload: map[string]any{
+					"ext_type": "ext.pi.entry",
+					"payload":  map[string]any{"entry": map[string]any{"raw_json_leak": "RAW_SESSION_JSON"}},
+				}},
+				{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.commands:raw", Payload: map[string]any{
+					"ext_type": "ext.pi.commands",
+					"payload":  map[string]any{"commands": []any{map[string]any{"name": "demo", "description": "Demo"}}},
+				}},
+				{Type: "thought", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "thought-1", Payload: map[string]any{
+					"text": "Need to inspect main.go carefully.", "done": true, "duration_ms": int64(1500),
+				}},
+				{Type: "text", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "note-1", Payload: map[string]any{
+					"role": "assistant", "text": "Inspecting main.go first.", "done": true,
+				}},
+				{Type: "tool_call", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "call-read", Payload: map[string]any{
+					"call_id": "call-read", "name": "read", "status": "done",
+					"args":   map[string]any{"path": "main.go"},
+					"output": "package main\nfunc main() {}",
+				}},
+				{Type: "tool_call", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "call-bash", Payload: map[string]any{
+					"call_id": "call-bash", "name": "bash", "status": "done",
+					"args":   map[string]any{"command": "go test ./..."},
+					"output": "PASS",
+				}},
+			})
+		},
+	}
+	scope := h.Scope(root, "test.pi.folding")
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "test.pi", DisplayName: "Test Pi"}, adapter)
+
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	rec, err := rt.NewSession("History fold test", dir, "test.pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	if _, err := rt.SendPrompt(context.Background(), rec.ID, "check repo", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 980, 695)
+	waitFor(t, tt, func() bool {
+		return tt.HasText("▸ ✓ read main.go (2 lines)") && tt.HasText("▸ ✓ bash go test ./... (1 lines)")
+	})
+
+	// While in progress: no raw JSON leaks, thinking body and tool outputs are hidden by default.
+	hasExactText := func(want string) bool {
+		for _, txt := range tt.Texts() {
+			if txt == want {
+				return true
+			}
+		}
+		return false
+	}
+	if tt.HasText("RAW_SESSION_JSON") || tt.HasText("ext.pi.entry") || tt.HasText("ext.pi.commands") {
+		t.Fatalf("raw internal ext JSON leaked into chat UI; texts=%q", tt.Texts())
+	}
+	if hasExactText("Need to inspect main.go carefully.") {
+		t.Fatalf("thought body visible before click; texts=%q", tt.Texts())
+	}
+	if tt.HasText("package main") {
+		t.Fatalf("tool output visible before click; texts=%q", tt.Texts())
+	}
+
+	// Clicking the read tool header expands and collapses its details.
+	if err := tt.Click("▸ ✓ read main.go (2 lines)"); err != nil {
+		t.Fatalf("expand read tool: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("▾ ✓ read main.go (2 lines)") && tt.HasText("package main")
+	})
+	if err := tt.Click("▾ ✓ read main.go (2 lines)"); err != nil {
+		t.Fatalf("collapse read tool: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("▸ ✓ read main.go (2 lines)") && !tt.HasText("package main")
+	})
+
+	// Complete the task: only final answer + compact summary bar remain visible.
+	capturedSink.Emit([]pluginapi.AgentEvent{
+		{Type: "text", SessionID: rec.ID, TurnID: capturedTurn, BlockID: "final-1", Payload: map[string]any{
+			"role": "assistant", "text": "All checks passed!", "done": true,
+		}},
+		{Type: "turn_done", SessionID: rec.ID, TurnID: capturedTurn},
+	})
+	rt.Flush()
+
+	const summaryHeader = "▸ 1 thought · 2 tools · 1 note"
+	waitFor(t, tt, func() bool {
+		return tt.HasText("All checks passed!") && tt.HasText(summaryHeader)
+	})
+	if tt.HasText("Inspecting main.go first.") || tt.HasText("▸ ✓ read main.go (2 lines)") || tt.HasText("▸ ✓ bash go test ./... (1 lines)") {
+		t.Fatalf("intermediate steps still visible after turn completed; texts=%q", tt.Texts())
+	}
+
+	// Click the turn summary toggle to expand intermediate steps.
+	if err := tt.Click(summaryHeader); err != nil {
+		t.Fatalf("expand turn summary: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("▾ Hide details · 1 thought · 2 tools · 1 note") &&
+			tt.HasText("Inspecting main.go first.") &&
+			tt.HasText("▸ ✓ read main.go (2 lines)")
+	})
+
+	// Click the thought header to expand full thinking text.
+	const thoughtHeader = "▸ Thought (1.5s) · Need to inspect main.go carefully."
+	if err := tt.Click(thoughtHeader); err != nil {
+		t.Fatalf("expand thought block: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("▾ Thought (1.5s)") && hasExactText("Need to inspect main.go carefully.")
+	})
+
+	// Also expand the read tool call and verify all expanded blocks stack
+	// strictly top-to-bottom without overlapping each other or the final output.
+	if err := tt.Click("▸ ✓ read main.go (2 lines)"); err != nil {
+		t.Fatalf("expand read tool after turn expand: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("▾ ✓ read main.go (2 lines)") && tt.HasText("package main") && tt.HasText("All checks passed!")
+	})
+
+	findRect := func(text string) ui.Rect {
+		t.Helper()
+		r, ok := tt.Find(text)
+		if !ok {
+			t.Fatalf("expected rect for %q; texts=%q", text, tt.Texts())
+		}
+		return r
+	}
+	summaryRect := findRect("▾ Hide details · 1 thought · 2 tools · 1 note")
+	thoughtHeaderRect := findRect("▾ Thought (1.5s)")
+	thoughtBodyRect := findRect("Need to inspect main.go carefully.")
+	noteRect := findRect("Inspecting main.go first.")
+	readHeaderRect := findRect("▾ ✓ read main.go (2 lines)")
+	readOutputRect := findRect("package main\nfunc main() {}")
+	finalRect := findRect("All checks passed!")
+
+	ordered := []struct {
+		name string
+		rect ui.Rect
+	}{
+		{"summary", summaryRect},
+		{"thoughtHeader", thoughtHeaderRect},
+		{"thoughtBody", thoughtBodyRect},
+		{"note", noteRect},
+		{"readHeader", readHeaderRect},
+		{"readOutput", readOutputRect},
+		{"final", finalRect},
+	}
+	for i := 0; i+1 < len(ordered); i++ {
+		cur, next := ordered[i], ordered[i+1]
+		if cur.rect.Y+cur.rect.H > next.rect.Y+0.5 {
+			t.Fatalf("timeline overlap: %s (%+v) overlaps %s (%+v)", cur.name, cur.rect, next.name, next.rect)
+		}
+	}
+	if summaryRect.X > finalRect.X+16 {
+		t.Fatalf("turn summary button not left-aligned: summary=%+v final=%+v", summaryRect, finalRect)
+	}
+	if thoughtHeaderRect.X > finalRect.X+16 {
+		t.Fatalf("thought toggle button not left-aligned: thought=%+v final=%+v", thoughtHeaderRect, finalRect)
+	}
+}
+
+func TestSlashCommandPopupAboveComposerMatchesWidthAndScrolls(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	h.Navigate("agent")
+	longDesc := "Comprehensive Cloudflare platform skill covering Workers, Pages, storage (KV, D1, R2),\nAI (Workers AI, Vectorize, Agents SDK), networking, security, and infrastructure-as-code."
+	cmds := []any{
+		map[string]any{"trigger": "/clear", "label": "/clear", "description": "Clear the current transcript"},
+		map[string]any{"trigger": "/search", "label": "/search", "description": "Browse stored web search results"},
+		map[string]any{"trigger": "/skill:agents-sdk", "label": "/skill:agents-sdk", "description": longDesc},
+		map[string]any{"trigger": "/skill:cloudflare", "label": "/skill:cloudflare", "description": longDesc},
+		map[string]any{"trigger": "/skill:cloudflare-email", "label": "/skill:cloudflare-email", "description": longDesc},
+	}
+	for i := 1; i <= 15; i++ {
+		name := fmt.Sprintf("/skill:extra-%02d", i)
+		cmds = append(cmds, map[string]any{"trigger": name, "label": name, "description": longDesc})
+	}
+	if err := h.SetSignalValue("agent.slash_commands", cmds); err != nil {
+		t.Fatal(err)
+	}
+
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1100, 720)
+	tt.Frame()
+
+	if err := tt.Click("Agent input"); err != nil {
+		t.Fatalf("focus agent input: %v", err)
+	}
+	tt.Type("/")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("/skill:agents-sdk") && tt.HasText("Slash commands")
+	})
+
+	composerRect, ok := tt.Find("Agent composer")
+	if !ok {
+		t.Fatalf("Agent composer not found; texts=%q", tt.Texts())
+	}
+	popupRect, ok := tt.Find("Slash commands")
+	if !ok {
+		t.Fatalf("Slash commands popup not found; texts=%q", tt.Texts())
+	}
+	if diff := math.Abs(float64(popupRect.W - composerRect.W)); diff > 1.0 {
+		t.Fatalf("slash popup width %v != composer width %v (popup=%+v composer=%+v)", popupRect.W, composerRect.W, popupRect, composerRect)
+	}
+	if diff := math.Abs(float64(popupRect.X - composerRect.X)); diff > 1.0 {
+		t.Fatalf("slash popup X %v != composer X %v (popup=%+v composer=%+v)", popupRect.X, composerRect.X, popupRect, composerRect)
+	}
+	if popupRect.Y+popupRect.H > composerRect.Y {
+		t.Fatalf("slash popup overlaps composer: popup=%+v composer=%+v", popupRect, composerRect)
+	}
+	if popupRect.H > 280 {
+		t.Fatalf("slash popup height %v exceeds cap 280 (popup=%+v)", popupRect.H, popupRect)
+	}
+	descRect, ok := tt.Find("/skill:agents-sdk")
+	if !ok {
+		t.Fatalf("skill trigger not found; texts=%q", tt.Texts())
+	}
+	if descRect.H > 24 {
+		t.Fatalf("skill row wrapped vertically: rect=%+v", descRect)
+	}
+
+	// Narrowing filter shrinks popup height while staying strictly above composer.
+	tt.Type("skill:cl")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("/skill:cloudflare") && !tt.HasText("/skill:agents-sdk")
+	})
+	narrowRect, ok := tt.Find("Slash commands")
+	if !ok {
+		t.Fatalf("narrowed Slash commands popup not found")
+	}
+	if narrowRect.H >= popupRect.H {
+		t.Fatalf("expected narrowed popup height %v < full popup height %v", narrowRect.H, popupRect.H)
+	}
+	if narrowRect.Y+narrowRect.H > composerRect.Y {
+		t.Fatalf("narrowed slash popup overlaps composer: popup=%+v composer=%+v", narrowRect, composerRect)
+	}
+
+	// Clicking a command inserts it and closes the popup.
+	if err := tt.Click("/skill:cloudflare"); err != nil {
+		t.Fatalf("click /skill:cloudflare: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		got, _ := h.SignalValue("agent.draft")
+		return got == "/skill:cloudflare " && !tt.HasText("Slash commands")
+	})
+}
+
+func TestSlashCommandFuzzyMatchingLikePi(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	h.Navigate("agent")
+	cmds := []any{
+		map[string]any{"trigger": "/clear", "label": "/clear", "description": "Clear transcript"},
+		map[string]any{"trigger": "/skill:agents-sdk", "label": "/skill:agents-sdk", "description": "Agents SDK"},
+		map[string]any{"trigger": "/skill:cloudflare", "label": "/skill:cloudflare", "description": "Cloudflare platform"},
+		map[string]any{"trigger": "/skill:cloudflare-email", "label": "/skill:cloudflare-email", "description": "Cloudflare email"},
+		map[string]any{"trigger": "/skill:cf-cli", "label": "/skill:cf-cli", "description": "Cloudflare CLI"},
+	}
+	if err := h.SetSignalValue("agent.slash_commands", cmds); err != nil {
+		t.Fatal(err)
+	}
+
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1100, 720)
+	tt.Frame()
+
+	// 1. Typing /cf matches /skill:cf-cli and /skill:cloudflare without typing "skill:",
+	// ranking /skill:cf-cli above /skill:cloudflare.
+	if err := tt.Click("Agent input"); err != nil {
+		t.Fatalf("focus agent input: %v", err)
+	}
+	tt.Type("/cf")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("/skill:cf-cli") && tt.HasText("/skill:cloudflare") && !tt.HasText("/clear")
+	})
+	cfRect, ok := tt.Find("/skill:cf-cli")
+	if !ok {
+		t.Fatalf("/skill:cf-cli missing; texts=%q", tt.Texts())
+	}
+	cloudflareRect, ok := tt.Find("/skill:cloudflare")
+	if !ok {
+		t.Fatalf("/skill:cloudflare missing; texts=%q", tt.Texts())
+	}
+	if cfRect.Y >= cloudflareRect.Y {
+		t.Fatalf("expected /skill:cf-cli (Y=%v) ranked above /skill:cloudflare (Y=%v)", cfRect.Y, cloudflareRect.Y)
+	}
+
+	// 2. Non-consecutive fuzzy query /asdk matches /skill:agents-sdk.
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("/asdk")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("/skill:agents-sdk") && !tt.HasText("/skill:cf-cli")
+	})
+
+	// 3. Explicit skill: prefix still works via full-name fallback pass.
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("/skill:cl")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("/skill:cloudflare") && tt.HasText("/skill:cloudflare-email") && !tt.HasText("/skill:agents-sdk")
+	})
+
+	// 4. Query with zero matches hides the popup completely.
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("/zzzznomatch")
+	waitFor(t, tt, func() bool {
+		return !tt.HasText("Slash commands")
+	})
 }

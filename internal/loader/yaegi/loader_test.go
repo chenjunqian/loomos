@@ -54,8 +54,8 @@ func TestLoadBuiltinPluginsAndUnloadAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCorePlugins() = %v", err)
 	}
-	if len(loaded) != 4 {
-		t.Fatalf("loaded %d plugins, want 4", len(loaded))
+	if len(loaded) != 5 {
+		t.Fatalf("loaded %d plugins, want 5", len(loaded))
 	}
 	if !h.HasPage("shell") || !h.HasPage("agent") {
 		t.Fatalf("expected shell and agent pages, got shell=%v agent=%v",

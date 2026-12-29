@@ -89,6 +89,11 @@ type acpAdapter struct {
 func Init(api pluginapi.HostAPI) error {
 	profiles := loadProfiles()
 	for _, p := range profiles {
+		// Skip profiles whose agent bridge is not installed so the agent
+		// selector only offers usable backends.
+		if lookPath(p.Command) == "" {
+			continue
+		}
 		adapter := &acpAdapter{
 			api:          api,
 			profile:      p,

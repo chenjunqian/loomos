@@ -82,6 +82,7 @@ type HostAPI interface {
 	Emit(event string, payload any)
 
 	AgentAdapter(desc AgentAdapterDescriptor, adapter AgentAdapter) Disposer
+	AgentControl(adapterID string, controller AgentController) Disposer
 	SpawnProcess(spec ProcessSpec) (ManagedProcess, error)
 	SessionStoreProvider(priority int, provider SessionStoreProvider) Disposer
 	SessionSearchProvider(priority int, provider SessionSearchProvider) Disposer
@@ -103,11 +104,15 @@ type AgentCapabilities struct {
 
 // AgentOption describes a user-selectable runtime knob (model, mode, etc.).
 type AgentOption struct {
-	ID       string
-	Label    string
-	Value    string
-	Choices  []string
-	Category string // "model", "mode", "thinking", "custom"
+	ID    string
+	Label string
+	Value string
+	// Choices holds selectable option values. ChoiceLabels optionally holds
+	// parallel human-readable labels; when shorter than Choices the raw value
+	// is used as the display label.
+	Choices      []string
+	ChoiceLabels []string
+	Category     string // "model", "mode", "thinking", "custom"
 }
 
 // AgentAdapterDescriptor identifies an adapter registered by a plugin.
@@ -177,6 +182,16 @@ type AgentProbeResult struct {
 	Available bool
 	Version   string
 	Detail    string
+}
+
+// AgentController is an optional extension interface implemented by adapters
+// that accept host-defined control actions beyond the core lifecycle (for
+// example compaction, forking, command discovery or bash execution). Actions
+// are dispatched asynchronously: adapters publish results through their
+// stream sink (for example as generic ext events). Unknown actions must return
+// an error so third-party plugins can feature-detect support.
+type AgentController interface {
+	Control(ctx context.Context, sessionID string, action string, args map[string]any) (any, error)
 }
 
 // AgentAdapter is implemented by plugins providing an agent backend.

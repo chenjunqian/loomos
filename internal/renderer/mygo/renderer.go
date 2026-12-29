@@ -61,7 +61,7 @@ func (r *Renderer) Content() gom.Content {
 // tree, never on frames served from the structural cache.
 func (r *Renderer) View(c *ui.Context) {
 	tree := r.resolveTree()
-	r.renderNode(c, tree, bindContext{}, "root")
+	r.renderNode(c, tree, bindContext{anchors: map[string]ui.Element{}}, "root")
 }
 
 func (r *Renderer) resolveTree() uidesc.DescNode {
@@ -264,16 +264,25 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 			return
 		}
 		el := r.applyStyle(ui.Column(cc), node, bc)
+		if anchorKey := propString(node.Props, "anchorKey"); anchorKey != "" && bc.anchors != nil {
+			bc.anchors[anchorKey] = el
+		}
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
 	case uidesc.TypeRow:
 		el := r.applyStyle(ui.Row(cc), node, bc)
+		if anchorKey := propString(node.Props, "anchorKey"); anchorKey != "" && bc.anchors != nil {
+			bc.anchors[anchorKey] = el
+		}
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
 	case uidesc.TypeBox:
 		el := r.applyStyle(ui.Box(cc), node, bc)
+		if anchorKey := propString(node.Props, "anchorKey"); anchorKey != "" && bc.anchors != nil {
+			bc.anchors[anchorKey] = el
+		}
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
@@ -287,14 +296,15 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 	case uidesc.TypeDivider:
 		r.applyStyle(ui.Divider(cc), node, bc)
 	case uidesc.TypeText:
-		text := r.textValue(node, bc)
-		r.applyStyle(ui.Text(cc, text), node, bc)
+		r.renderText(c, cc, node, bc, path)
 	case uidesc.TypeButton:
 		r.renderButton(c, cc, node, bc, path)
 	case uidesc.TypeIcon:
 		r.renderIcon(cc, node, bc)
 	case uidesc.TypeTextInput:
 		r.renderTextInput(cc, node, bc, path)
+	case uidesc.TypeTextArea:
+		r.renderTextArea(cc, node, bc, path)
 	case uidesc.TypeShow:
 		if r.truthyBinding(node, "when", "when", bc) {
 			r.renderChildren(c, node.Children, bc, path)
@@ -346,8 +356,29 @@ func (r *Renderer) renderButton(c *ui.Context, cc *ui.Context, node uidesc.DescN
 			r.renderChildren(c, node.Children, childBC, path)
 		})
 	} else if plain && label != "" {
+		props := r.resolvedProps(node, bc)
 		el.Children(func() {
-			r.applyStyle(ui.Text(cc, label), node, bc)
+			txt := ui.Text(c.Key(nodeKey(node, path)+":label"), label)
+			if v, ok := propNumber(props, "fontSize"); ok {
+				txt = txt.FontSize(v)
+			}
+			if v, ok := props["bold"].(bool); ok && v {
+				txt = txt.Bold()
+			}
+			if s, ok := props["color"].(string); ok {
+				if color, ok := safeHex(s); ok {
+					txt = txt.TextColor(color)
+				}
+			}
+			if v, ok := props["singleLine"].(bool); ok && v {
+				txt = txt.SingleLine().MinWidth(0).Shrink(1)
+			}
+			if s, ok := props["ellipsis"].(string); ok && s != "" {
+				txt = txt.Ellipsis(s)
+			}
+			if v, ok := props["noWrap"].(bool); ok && v {
+				txt = txt.NoWrap()
+			}
 		})
 	}
 	if anchorKey := propString(node.Props, "anchorKey"); anchorKey != "" && bc.anchors != nil {
@@ -371,6 +402,11 @@ func (r *Renderer) renderOverlayColumn(c *ui.Context, node uidesc.DescNode, bc b
 		}
 		el := r.applyStyle(ui.Column(cc), node, bc)
 		if anchor.Valid() {
+			if matchW, _ := node.Props["matchAnchorWidth"].(bool); matchW {
+				if w := anchor.LayoutBounds().W; w > 0 {
+					el = el.Width(w)
+				}
+			}
 			at := parseAnchor(propString(node.Props, "attachAt"), ui.AnchorBottomEnd)
 			self := parseAnchor(propString(node.Props, "attachSelf"), ui.AnchorTopEnd)
 			el = el.AttachTo(anchor, at, self)
@@ -378,6 +414,11 @@ func (r *Renderer) renderOverlayColumn(c *ui.Context, node uidesc.DescNode, bc b
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
+		if ref, ok := node.On["dismiss"]; ok {
+			if el.PressedOutside() || el.OverlayShortcut(0, ui.KeyEscape) {
+				r.runCommand(c, ref, bc)
+			}
+		}
 	})
 }
 
@@ -460,6 +501,9 @@ func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindC
 		}
 	}
 	el := r.applyStyle(ui.TextInput(c, buf), node, bc)
+	if autoFocus, _ := node.Props["autoFocus"].(bool); autoFocus {
+		el = el.AutoFocus()
+	}
 	if placeholder := propString(node.Props, "placeholder"); placeholder != "" {
 		el.Placeholder(placeholder)
 	}
@@ -477,6 +521,66 @@ func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindC
 		if ref, ok := node.On["submit"]; ok {
 			r.runCommand(c, ref, bc)
 		}
+	}
+}
+
+func (r *Renderer) renderTextArea(c *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	bindExpr := node.Bind["value"]
+	signalName := ""
+	if strings.HasPrefix(bindExpr, "signal:") {
+		signalName = strings.TrimPrefix(bindExpr, "signal:")
+	}
+	buf := r.inputBuffer(signalName, node.ID, path)
+	if r.host != nil && signalName != "" {
+		if current, ok := r.host.SignalValue(signalName); ok {
+			if s, isString := current.(string); isString {
+				if *buf != s {
+					*buf = s
+				}
+			} else if current != nil {
+				s := fmt.Sprint(current)
+				if *buf != s {
+					*buf = s
+				}
+			}
+		}
+	}
+	el := r.applyStyle(ui.TextArea(c, buf), node, bc)
+	if placeholder := propString(node.Props, "placeholder"); placeholder != "" {
+		el.Placeholder(placeholder)
+	}
+	minLines, maxLines := 1, 8
+	if nums, ok := propNumbers(node.Props, "lines"); ok && len(nums) == 2 {
+		minLines, maxLines = int(nums[0]), int(nums[1])
+		if minLines < 1 {
+			minLines = 1
+		}
+		if maxLines < minLines {
+			maxLines = minLines
+		}
+	}
+	el = el.Lines(minLines, maxLines)
+	if anchorKey := propString(node.Props, "anchorKey"); anchorKey != "" && bc.anchors != nil {
+		bc.anchors[anchorKey] = el
+	}
+	if r.host != nil && signalName != "" {
+		current, ok := r.host.SignalValue(signalName)
+		curString := ""
+		if ok && current != nil {
+			curString = fmt.Sprint(current)
+		}
+		if *buf != curString {
+			_ = r.host.SetSignalValue(signalName, *buf)
+		}
+	}
+	if ref, ok := node.On["submit"]; ok {
+		el = el.OnTextKey(func(k ui.TextKey) bool {
+			if k.Key == ui.KeyEnter && k.Mods == 0 {
+				r.runCommandDetached(ref, bc)
+				return true
+			}
+			return false
+		})
 	}
 }
 
@@ -519,6 +623,22 @@ func (r *Renderer) runCommand(c *ui.Context, ref uidesc.CommandRef, bc bindConte
 	c.Invalidate()
 }
 
+// runCommandDetached executes a command from a between-frame callback (such
+// as TextArea Enter handling) without touching the frame's UI context.
+func (r *Renderer) runCommandDetached(ref uidesc.CommandRef, bc bindContext) {
+	if r.host == nil || strings.TrimSpace(ref.Command) == "" {
+		return
+	}
+	args := r.resolveArgs(ref.Args, bc)
+	go func() {
+		_, err := r.host.ExecCommand(context.Background(), ref.Command, args)
+		if err != nil {
+			log.Printf("loomos: command %s failed: %v", ref.Command, err)
+		}
+		r.host.NotifyChange()
+	}()
+}
+
 func (r *Renderer) resolveArgs(args []any, bc bindContext) []any {
 	if len(args) == 0 {
 		return args
@@ -531,16 +651,26 @@ func (r *Renderer) resolveArgs(args []any, bc bindContext) []any {
 }
 
 func (r *Renderer) resolveArgValue(v any, bc bindContext) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = r.resolveArgValue(item, bc)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = r.resolveArgValue(item, bc)
+		}
+		return out
+	}
 	s, ok := v.(string)
 	if !ok {
 		return v
 	}
 	trimmed := strings.TrimSpace(s)
-	isExpr := trimmed == "item" || trimmed == "index" ||
-		strings.HasPrefix(trimmed, "item:") ||
-		strings.HasPrefix(trimmed, "item.") ||
-		strings.HasPrefix(trimmed, "signal:")
-	if !isExpr {
+	if !isBindingExpr(trimmed) {
 		return v
 	}
 	if resolved, found := r.resolveBinding(trimmed, bc); found {
@@ -577,6 +707,10 @@ func (r *Renderer) itemsValue(node uidesc.DescNode, bc bindContext) []any {
 	} else if v, ok := node.Props["items"]; ok {
 		value = v
 	}
+	return toAnySlice(value)
+}
+
+func toAnySlice(value any) []any {
 	if value == nil {
 		return nil
 	}
@@ -599,6 +733,22 @@ func (r *Renderer) itemsValue(node uidesc.DescNode, bc bindContext) []any {
 		out[i] = rv.Index(i).Interface()
 	}
 	return out
+}
+
+func isBindingExpr(expr string) bool {
+	trimmed := strings.TrimSpace(expr)
+	return trimmed == "item" || trimmed == "index" || trimmed == "hover" ||
+		strings.HasPrefix(trimmed, "item:") ||
+		strings.HasPrefix(trimmed, "item.") ||
+		strings.HasPrefix(trimmed, "signal:") ||
+		strings.HasPrefix(trimmed, "or:") ||
+		strings.HasPrefix(trimmed, "and:") ||
+		strings.HasPrefix(trimmed, "not:") ||
+		strings.HasPrefix(trimmed, "eq:") ||
+		strings.HasPrefix(trimmed, "prefix:") ||
+		strings.HasPrefix(trimmed, "icontains:") ||
+		strings.HasPrefix(trimmed, "nospace:") ||
+		strings.HasPrefix(trimmed, "fuzzyfilter:")
 }
 
 func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
@@ -633,6 +783,101 @@ func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
 		}
 		return false, false
 	}
+	if strings.HasPrefix(expr, "eq:") {
+		spec := strings.TrimPrefix(expr, "eq:")
+		idx := strings.Index(spec, "=")
+		if idx < 0 {
+			return nil, false
+		}
+		lhs := strings.TrimSpace(spec[:idx])
+		rhs := strings.TrimSpace(spec[idx+1:])
+		lv, ok := r.resolveBinding(lhs, bc)
+		if !ok {
+			return false, false
+		}
+		var rv any = rhs
+		if isBindingExpr(rhs) {
+			if resolved, found := r.resolveBinding(rhs, bc); found {
+				rv = resolved
+			} else {
+				return false, true
+			}
+		}
+		return stringify(lv) == stringify(rv), true
+	}
+	if strings.HasPrefix(expr, "icontains:") {
+		spec := strings.TrimPrefix(expr, "icontains:")
+		idx := strings.Index(spec, "=")
+		if idx < 0 {
+			return nil, false
+		}
+		lhs := strings.TrimSpace(spec[:idx])
+		rhs := strings.TrimSpace(spec[idx+1:])
+		lv, ok := r.resolveBinding(lhs, bc)
+		if !ok {
+			return false, false
+		}
+		rv := rhs
+		if isBindingExpr(rhs) {
+			if resolved, found := r.resolveBinding(rhs, bc); found {
+				rv = stringify(resolved)
+			} else {
+				return false, true
+			}
+		}
+		return strings.Contains(strings.ToLower(stringify(lv)), strings.ToLower(rv)), true
+	}
+	if strings.HasPrefix(expr, "prefix:") {
+		spec := strings.TrimPrefix(expr, "prefix:")
+		idx := strings.Index(spec, "=")
+		if idx < 0 {
+			return nil, false
+		}
+		lhs := strings.TrimSpace(spec[:idx])
+		rhs := strings.TrimSpace(spec[idx+1:])
+		lv, ok := r.resolveBinding(lhs, bc)
+		if !ok {
+			return false, false
+		}
+		rv := rhs
+		if isBindingExpr(rhs) {
+			if resolved, found := r.resolveBinding(rhs, bc); found {
+				rv = stringify(resolved)
+			} else {
+				return false, true
+			}
+		}
+		return strings.HasPrefix(stringify(lv), rv), true
+	}
+	if strings.HasPrefix(expr, "not:") {
+		v, ok := r.resolveBinding(strings.TrimPrefix(expr, "not:"), bc)
+		if !ok {
+			return true, true
+		}
+		return !truthy(v), true
+	}
+	if strings.HasPrefix(expr, "and:") {
+		hasPart := false
+		for _, part := range strings.Split(strings.TrimPrefix(expr, "and:"), "|") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			hasPart = true
+			v, ok := r.resolveBinding(part, bc)
+			if !ok || !truthy(v) {
+				return false, true
+			}
+		}
+		return hasPart, hasPart
+	}
+	if strings.HasPrefix(expr, "nospace:") {
+		v, ok := r.resolveBinding(strings.TrimPrefix(expr, "nospace:"), bc)
+		if !ok {
+			return false, false
+		}
+		return !strings.ContainsAny(stringify(v), " \t\r\n"), true
+	}
 	if strings.HasPrefix(expr, "or:") {
 		resolved := false
 		for _, part := range strings.Split(strings.TrimPrefix(expr, "or:"), "|") {
@@ -646,6 +891,29 @@ func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
 			}
 		}
 		return false, resolved
+	}
+	if strings.HasPrefix(expr, "fuzzyfilter:") {
+		parts := strings.SplitN(strings.TrimPrefix(expr, "fuzzyfilter:"), ",", 3)
+		if len(parts) != 3 {
+			return nil, false
+		}
+		itemsExpr := strings.TrimSpace(parts[0])
+		field := strings.TrimSpace(parts[1])
+		queryExpr := strings.TrimSpace(parts[2])
+		itemsVal, ok := r.resolveBinding(itemsExpr, bc)
+		if !ok {
+			return []any{}, true
+		}
+		items := toAnySlice(itemsVal)
+		queryStr := queryExpr
+		if isBindingExpr(queryExpr) {
+			if qv, qok := r.resolveBinding(queryExpr, bc); qok {
+				queryStr = stringify(qv)
+			} else {
+				queryStr = ""
+			}
+		}
+		return fuzzyFilterItems(items, field, queryStr), true
 	}
 	if strings.HasPrefix(expr, "signal:") {
 		if r.host == nil {
@@ -742,10 +1010,159 @@ func nodeKey(node uidesc.DescNode, path string) string {
 	return "loomos:" + path
 }
 
-func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContext) ui.Element {
-	if !el.Valid() {
-		return el
+const (
+	marqueeStartDelay   = 350 * time.Millisecond
+	marqueeEndPause     = 800 * time.Millisecond
+	marqueeReturnPause  = 600 * time.Millisecond
+	marqueeForwardSpeed = 36.0 // DIPs per second
+	marqueeReturnSpeed  = 54.0 // DIPs per second
+)
+
+type marqueeStateKey struct{}
+
+type marqueeState struct {
+	hovering     bool
+	startTime    time.Time
+	text         string
+	lastViewport float32
+}
+
+func sanitizeSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return s
+}
+
+func marqueeOffset(elapsed time.Duration, overflow float32) float32 {
+	if elapsed <= 0 || overflow <= 0 {
+		return 0
 	}
+	fwdDur := time.Duration(float64(overflow) / marqueeForwardSpeed * float64(time.Second))
+	if fwdDur < time.Millisecond {
+		fwdDur = time.Millisecond
+	}
+	retDur := time.Duration(float64(overflow) / marqueeReturnSpeed * float64(time.Second))
+	if retDur < time.Millisecond {
+		retDur = time.Millisecond
+	}
+	cycle := marqueeStartDelay + fwdDur + marqueeEndPause + retDur + marqueeReturnPause
+	pos := elapsed % cycle
+	if pos < marqueeStartDelay {
+		return 0
+	}
+	pos -= marqueeStartDelay
+	if pos < fwdDur {
+		return overflow * float32(pos) / float32(fwdDur)
+	}
+	pos -= fwdDur
+	if pos < marqueeEndPause {
+		return overflow
+	}
+	pos -= marqueeEndPause
+	if pos < retDur {
+		return overflow * (1 - float32(pos)/float32(retDur))
+	}
+	return 0
+}
+
+func horizontalPadding(props map[string]any) float32 {
+	if props == nil {
+		return 0
+	}
+	if v, ok := propNumber(props, "padding"); ok {
+		return 2 * v
+	}
+	if nums, ok := propNumbers(props, "padding"); ok {
+		switch len(nums) {
+		case 1:
+			return 2 * nums[0]
+		case 2, 3:
+			return 2 * nums[1]
+		case 4:
+			return nums[1] + nums[3]
+		}
+	}
+	return 0
+}
+
+func (r *Renderer) renderText(c *ui.Context, cc *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	if scrollOnHover, _ := node.Props["scrollOnHover"].(bool); scrollOnHover {
+		r.renderHoverScrollText(c, cc, node, bc, path)
+		return
+	}
+	text := r.textValue(node, bc)
+	if singleLine, _ := node.Props["singleLine"].(bool); singleLine {
+		text = sanitizeSingleLine(text)
+	}
+	r.applyStyle(ui.Text(cc, text), node, bc)
+}
+
+func (r *Renderer) renderHoverScrollText(c *ui.Context, cc *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	text := sanitizeSingleLine(r.textValue(node, bc))
+	props := r.resolvedProps(node, bc)
+
+	viewport := ui.Row(cc).ClipX().AlignItems(ui.Center)
+	viewport = applyBoxLayoutProps(viewport, props)
+
+	st := ui.Local(viewport, marqueeStateKey{}, func() marqueeState { return marqueeState{} })
+	hovered := (bc.hasHover && bc.hovered) || viewport.Hovered()
+
+	fontSize, _ := propNumber(props, "fontSize")
+	weight := 0
+	if bold, _ := props["bold"].(bool); bold {
+		weight = 700
+	}
+	fullW, _ := c.MeasureText(0, ui.Span{Text: text, Size: fontSize, Weight: weight})
+	viewportW := viewport.LayoutBounds().W
+	innerW := viewportW - horizontalPadding(props)
+	overflow := float32(0)
+	if innerW > 0 && fullW > innerW+1 {
+		overflow = fullW - innerW
+	}
+
+	now := c.Now()
+	offset := float32(0)
+	if hovered {
+		entered := !st.hovering || st.text != text
+		if entered {
+			st.hovering = true
+			st.startTime = now
+			st.text = text
+		}
+		if entered || st.lastViewport != viewportW {
+			st.lastViewport = viewportW
+			if entered || overflow > 0 {
+				c.AnimationFrame()
+			}
+		}
+		if overflow > 0 {
+			offset = marqueeOffset(now.Sub(st.startTime), overflow)
+			c.AnimationFrame()
+		}
+	} else {
+		st.hovering = false
+		st.startTime = time.Time{}
+		st.text = text
+		st.lastViewport = viewportW
+	}
+
+	viewport.Children(func() {
+		textCtx := c.Key(nodeKey(node, path) + ":text")
+		el := ui.Text(textCtx, text)
+		el = applyTextVisualProps(el, props)
+		if hovered && overflow > 0 && offset > 0 {
+			el = el.NoWrap().Shrink(0).Translate(-offset, 0)
+		} else {
+			el = el.SingleLine().MinWidth(0).Grow(1)
+			if ell := propString(props, "ellipsis"); ell != "" {
+				el = el.Ellipsis(ell)
+			}
+		}
+	})
+}
+
+func (r *Renderer) resolvedProps(node uidesc.DescNode, bc bindContext) map[string]any {
 	props := node.Props
 	if len(node.Bind) > 0 {
 		resolved := make(map[string]any, len(props)+len(node.Bind))
@@ -763,6 +1180,90 @@ func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContex
 		}
 		props = resolved
 	}
+	return props
+}
+
+func applyBoxLayoutProps(el ui.Element, props map[string]any) ui.Element {
+	if props == nil {
+		return el
+	}
+	if v, ok := propNumber(props, "padding"); ok {
+		el = el.Padding(v)
+	} else if nums, ok := propNumbers(props, "padding"); ok {
+		el = el.Padding(nums...)
+	}
+	if v, ok := propNumber(props, "margin"); ok {
+		el = el.Margin(v)
+	} else if nums, ok := propNumbers(props, "margin"); ok {
+		el = el.Margin(nums...)
+	}
+	hasFlex := false
+	if v, ok := propNumber(props, "flex"); ok {
+		el = el.Grow(v)
+		hasFlex = true
+	}
+	if v, ok := propNumber(props, "shrink"); ok {
+		el = el.Shrink(v)
+	}
+	if v, ok := propNumber(props, "width"); ok {
+		el = el.Width(v)
+	}
+	if v, ok := propNumber(props, "height"); ok {
+		el = el.Height(v)
+	}
+	if v, ok := propNumber(props, "minHeight"); ok {
+		el = el.MinHeight(v)
+	}
+	if v, ok := propNumber(props, "maxHeight"); ok {
+		el = el.MaxHeight(v)
+	}
+	if v, ok := propNumber(props, "minWidth"); ok {
+		el = el.MinWidth(v)
+	} else if hasFlex {
+		el = el.MinWidth(0)
+	}
+	if v, ok := propNumber(props, "maxWidth"); ok {
+		el = el.MaxWidth(v)
+	}
+	return el
+}
+
+func applyTextVisualProps(el ui.Element, props map[string]any) ui.Element {
+	if props == nil {
+		return el
+	}
+	if v, ok := propNumber(props, "radius"); ok {
+		el = el.Radius(v)
+	} else if nums, ok := propNumbers(props, "radius"); ok && len(nums) == 4 {
+		el = el.Radius(nums...)
+	}
+	if v, ok := propNumber(props, "fontSize"); ok {
+		el = el.FontSize(v)
+	}
+	if v, ok := props["bold"].(bool); ok && v {
+		el = el.Bold()
+	}
+	if s, ok := props["label"].(string); ok && s != "" {
+		el = el.Label(s)
+	}
+	if s, ok := props["bg"].(string); ok {
+		if color, ok := safeHex(s); ok {
+			el = el.Background(color)
+		}
+	}
+	if s, ok := props["color"].(string); ok {
+		if color, ok := safeHex(s); ok {
+			el = el.TextColor(color)
+		}
+	}
+	return el
+}
+
+func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContext) ui.Element {
+	if !el.Valid() {
+		return el
+	}
+	props := r.resolvedProps(node, bc)
 	if props == nil {
 		return el
 	}
@@ -782,11 +1283,20 @@ func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContex
 	if v, ok := propNumber(props, "flex"); ok {
 		el = el.Grow(v)
 	}
+	if v, ok := propNumber(props, "shrink"); ok {
+		el = el.Shrink(v)
+	}
 	if v, ok := propNumber(props, "width"); ok {
 		el = el.Width(v)
 	}
 	if v, ok := propNumber(props, "height"); ok {
 		el = el.Height(v)
+	}
+	if v, ok := propNumber(props, "minHeight"); ok {
+		el = el.MinHeight(v)
+	}
+	if v, ok := propNumber(props, "maxHeight"); ok {
+		el = el.MaxHeight(v)
 	}
 	if v, ok := propNumber(props, "minWidth"); ok {
 		el = el.MinWidth(v)
@@ -812,6 +1322,21 @@ func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContex
 	}
 	if v, ok := props["bold"].(bool); ok && v {
 		el = el.Bold()
+	}
+	if v, ok := props["singleLine"].(bool); ok && v {
+		el = el.SingleLine()
+	}
+	if s, ok := props["ellipsis"].(string); ok && s != "" {
+		el = el.Ellipsis(s)
+	}
+	if v, ok := props["noWrap"].(bool); ok && v {
+		el = el.NoWrap()
+	}
+	if v, ok := props["clip"].(bool); ok && v {
+		el = el.Clip()
+	}
+	if v, ok := props["clipX"].(bool); ok && v {
+		el = el.ClipX()
 	}
 	if s, ok := props["label"].(string); ok && s != "" {
 		el = el.Label(s)

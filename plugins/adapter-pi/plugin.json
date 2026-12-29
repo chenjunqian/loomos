@@ -1,0 +1,6 @@
+{
+  "name": "adapter-pi",
+  "version": "0.1.0",
+  "description": "Native Pi Coding Agent adapter speaking pi --mode rpc with streaming, steering, options, interactions and session control.",
+  "entry": "main.go"
+}

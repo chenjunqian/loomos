@@ -53,25 +53,70 @@ func Init(api pluginapi.HostAPI) error {
 	if menuErr != nil {
 		return menuErr
 	}
+	modelMenuOpen, _, _ := api.Signal("agent.model_menu_open", false)
+	modelSubmenu, _, _ := api.Signal("agent.model_submenu", "")
+	modelSearch, _, _ := api.Signal("agent.model_search", "")
+	slashDismissedDraft, _, _ := api.Signal("agent.slash_dismissed_draft", "")
+	interactionText, _, _ := api.Signal("agent.interaction_text", "")
 
 	api.Command("agent.send", func(ctx context.Context, args []any) (any, error) {
 		raw, _ := draft.Get().(string)
 		text := strings.TrimSpace(raw)
+		mode := ""
 		if len(args) > 0 {
 			if s, ok := args[0].(string); ok && strings.TrimSpace(s) != "" {
 				text = strings.TrimSpace(s)
+			}
+			if m, ok := args[0].(map[string]any); ok {
+				if s, ok := m["text"].(string); ok && strings.TrimSpace(s) != "" {
+					text = strings.TrimSpace(s)
+				}
+				if s, ok := m["mode"].(string); ok {
+					mode = s
+				}
+			}
+		}
+		if len(args) > 1 {
+			if s, ok := args[1].(string); ok && s != "" {
+				mode = s
 			}
 		}
 		if text == "" {
 			status.Set("Type a message first")
 			return nil, nil
 		}
+		switch text {
+		case "/clear":
+			draft.Set("")
+			slashDismissedDraft.Set("")
+			_, err := api.ExecCommand(ctx, "agent.clear", nil)
+			return nil, err
+		case "/new":
+			draft.Set("")
+			slashDismissedDraft.Set("")
+			_, err := api.ExecCommand(ctx, "session.new", nil)
+			return nil, err
+		case "/compact":
+			draft.Set("")
+			slashDismissedDraft.Set("")
+			_, err := api.ExecCommand(ctx, "session.compact", nil)
+			return nil, err
+		}
 		draft.Set("")
+		slashDismissedDraft.Set("")
 		empty.Set(false)
-		status.Set("Thinking...")
+		if mode == "steer" {
+			status.Set("Steering...")
+		} else {
+			status.Set("Thinking...")
+		}
 
 		// Prefer the compiled Go agent runtime when present.
-		_, rtErr := api.ExecCommand(ctx, "agentrt.send", []any{text})
+		payload := map[string]any{"text": text}
+		if mode != "" {
+			payload["mode"] = mode
+		}
+		_, rtErr := api.ExecCommand(ctx, "agentrt.send", []any{payload})
 		if rtErr == nil {
 			return nil, nil
 		}
@@ -107,6 +152,7 @@ func Init(api pluginapi.HostAPI) error {
 			timeline.Set([]any{})
 		}
 		draft.Set("")
+		slashDismissedDraft.Set("")
 		empty.Set(true)
 		status.Set("Plugin agent ready")
 		return nil, nil
@@ -124,7 +170,20 @@ func Init(api pluginapi.HostAPI) error {
 
 	api.Command("agent.toggle_backend_menu", func(ctx context.Context, args []any) (any, error) {
 		open, _ := menuOpen.Get().(bool)
+		if !open {
+			modelMenuOpen.Set(false)
+			modelSubmenu.Set("")
+			modelSearch.Set("")
+			if raw, _ := draft.Get().(string); strings.HasPrefix(raw, "/") {
+				slashDismissedDraft.Set(raw)
+			}
+		}
 		menuOpen.Set(!open)
+		return nil, nil
+	})
+
+	api.Command("agent.close_backend_menu", func(ctx context.Context, args []any) (any, error) {
+		menuOpen.Set(false)
 		return nil, nil
 	})
 
@@ -139,6 +198,164 @@ func Init(api pluginapi.HostAPI) error {
 
 	api.Command("agent.set_option", func(ctx context.Context, args []any) (any, error) {
 		_, err := api.ExecCommand(ctx, "session.set_option", args)
+		return nil, err
+	})
+
+	api.Command("agent.steer", func(ctx context.Context, args []any) (any, error) {
+		raw, _ := draft.Get().(string)
+		text := strings.TrimSpace(raw)
+		if text == "" {
+			status.Set("Type a steer message first")
+			return nil, nil
+		}
+		draft.Set("")
+		status.Set("Steering...")
+		_, err := api.ExecCommand(ctx, "agentrt.send", []any{map[string]any{"text": text, "mode": "steer"}})
+		return nil, err
+	})
+
+	api.Command("agent.model_menu_toggle", func(ctx context.Context, args []any) (any, error) {
+		open, _ := modelMenuOpen.Get().(bool)
+		if !open {
+			menuOpen.Set(false)
+			if raw, _ := draft.Get().(string); strings.HasPrefix(raw, "/") {
+				slashDismissedDraft.Set(raw)
+			}
+		}
+		modelMenuOpen.Set(!open)
+		modelSubmenu.Set("")
+		modelSearch.Set("")
+		if !open {
+			// Lazily open the backend session so its model/thinking choices
+			// are available before the first message is sent.
+			_, _ = api.ExecCommand(ctx, "options.refresh", nil)
+		}
+		return nil, nil
+	})
+
+	api.Command("agent.model_menu_close", func(ctx context.Context, args []any) (any, error) {
+		modelMenuOpen.Set(false)
+		modelSubmenu.Set("")
+		modelSearch.Set("")
+		return nil, nil
+	})
+
+	api.Command("agent.model_submenu_toggle", func(ctx context.Context, args []any) (any, error) {
+		id := ""
+		if len(args) > 0 {
+			id, _ = args[0].(string)
+		}
+		current, _ := modelSubmenu.Get().(string)
+		if current == id {
+			modelSubmenu.Set("")
+		} else {
+			modelSubmenu.Set(id)
+			if id == "model" {
+				modelSearch.Set("")
+			}
+		}
+		return id, nil
+	})
+
+	api.Command("agent.option_select", func(ctx context.Context, args []any) (any, error) {
+		if len(args) < 2 {
+			return nil, nil
+		}
+		optID, _ := args[0].(string)
+		value, _ := args[1].(string)
+		modelMenuOpen.Set(false)
+		modelSubmenu.Set("")
+		modelSearch.Set("")
+		if _, err := api.ExecCommand(ctx, "session.set_option", []any{optID, value}); err != nil {
+			return nil, err
+		}
+		_, _ = api.ExecCommand(ctx, "options.refresh", nil)
+		return value, nil
+	})
+
+	api.Command("agent.slash_dismiss", func(ctx context.Context, args []any) (any, error) {
+		raw, _ := draft.Get().(string)
+		slashDismissedDraft.Set(raw)
+		return nil, nil
+	})
+
+	api.Command("agent.slash_insert", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		trigger, _ := args[0].(string)
+		if trigger == "" {
+			return nil, nil
+		}
+		slashDismissedDraft.Set("")
+		switch trigger {
+		case "/clear":
+			draft.Set("")
+			_, err := api.ExecCommand(ctx, "agent.clear", nil)
+			return nil, err
+		case "/new":
+			draft.Set("")
+			_, err := api.ExecCommand(ctx, "session.new", nil)
+			return nil, err
+		case "/compact":
+			draft.Set("")
+			_, err := api.ExecCommand(ctx, "session.compact", nil)
+			return nil, err
+		case "/handoff":
+			draft.Set("/handoff ")
+			return nil, nil
+		}
+		// Adapter-provided commands (skills, prompt templates, extension
+		// commands) are expanded by the backend itself when sent as a prompt.
+		draft.Set(trigger + " ")
+		return nil, nil
+	})
+
+	api.Command("agent.interaction.reply_text", func(ctx context.Context, args []any) (any, error) {
+		requestID := ""
+		sessionID := ""
+		if len(args) > 0 {
+			requestID, _ = args[0].(string)
+		}
+		if len(args) > 1 {
+			sessionID, _ = args[1].(string)
+		}
+		raw, _ := interactionText.Get().(string)
+		text := strings.TrimSpace(raw)
+		if requestID == "" {
+			return nil, nil
+		}
+		interactionText.Set("")
+		_, err := api.ExecCommand(ctx, "interaction.reply", []any{map[string]any{
+			"request_id": requestID,
+			"session_id": sessionID,
+			"text":       text,
+		}})
+		return nil, err
+	})
+
+	api.Command("agent.interaction.cancel", func(ctx context.Context, args []any) (any, error) {
+		requestID := ""
+		sessionID := ""
+		if len(args) > 0 {
+			requestID, _ = args[0].(string)
+		}
+		if len(args) > 1 {
+			sessionID, _ = args[1].(string)
+		}
+		if requestID == "" {
+			return nil, nil
+		}
+		_, err := api.ExecCommand(ctx, "interaction.reply", []any{map[string]any{
+			"request_id": requestID,
+			"session_id": sessionID,
+			"cancelled":  true,
+		}})
+		return nil, err
+	})
+
+	api.Command("agent.clear_queue", func(ctx context.Context, args []any) (any, error) {
+		_, err := api.ExecCommand(ctx, "session.control", []any{"clear_queue", map[string]any{"action": "clear_queue"}})
 		return nil, err
 	})
 
@@ -181,7 +398,7 @@ func agentPage() uidesc.DescNode {
 							{
 								Type:  uidesc.TypeColumn,
 								ID:    "agent-thread",
-								Props: map[string]any{"gap": 16, "flex": 1},
+								Props: map[string]any{"gap": 10},
 								Children: []uidesc.DescNode{
 									{
 										Type:  uidesc.TypeSlot,
@@ -206,7 +423,7 @@ func agentPage() uidesc.DescNode {
 											{
 												Type:  uidesc.TypeColumn,
 												ID:    "agent-message-list",
-												Props: map[string]any{"gap": 16},
+												Props: map[string]any{"gap": 8},
 												Children: []uidesc.DescNode{
 													{
 														Type: uidesc.TypeFor,
@@ -244,20 +461,20 @@ func agentPage() uidesc.DescNode {
 			{
 				Type:  uidesc.TypeSlot,
 				ID:    "agent-composer-slot",
-				Props: map[string]any{"name": "chat.composer", "gap": 6, "padding": []int{0, 24, 8, 24}},
+				Props: map[string]any{"name": "chat.composer", "gap": 4, "padding": []int{0, 24, 6, 24}},
 				Children: []uidesc.DescNode{
 					{
 						Type:  uidesc.TypeSlot,
-						ID:    "agent-composer-backend-slot",
-						Props: map[string]any{"name": "chat.composer.backend", "gap": 6},
+						ID:    "agent-queue-slot",
+						Props: map[string]any{"name": "chat.queue", "gap": 4},
 						Children: []uidesc.DescNode{
-							backendSelector(),
+							queueSection(),
 						},
 					},
 					{
 						Type:  uidesc.TypeColumn,
 						ID:    "agent-composer-box",
-						Props: map[string]any{"bg": agentPanelBg, "padding": []int{10, 14}, "gap": 8, "radius": 16, "border": 1, "borderColor": agentBorder},
+						Props: map[string]any{"anchorKey": "agent-composer", "label": "Agent composer", "bg": agentPanelBg, "padding": []int{12, 14}, "gap": 8, "radius": 18, "border": 1, "borderColor": agentBorder},
 						Bind:  map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
 						Children: []uidesc.DescNode{
 							{
@@ -266,11 +483,13 @@ func agentPage() uidesc.DescNode {
 								Props: map[string]any{"name": "chat.composer.input"},
 								Children: []uidesc.DescNode{
 									{
-										Type: uidesc.TypeTextInput,
+										Type: uidesc.TypeTextArea,
 										ID:   "agent-draft",
 										Props: map[string]any{
-											"placeholder": "Describe what you want to build, / commands, @ files or sessions",
+											"placeholder": "Message or create a task, / commands, @ files or conversations",
 											"label":       "Agent input",
+											"lines":       []int{1, 8},
+											"anchorKey":   "agent-input",
 											"bg":          agentPanelBg,
 											"color":       agentText,
 											"fontSize":    14,
@@ -284,12 +503,28 @@ func agentPage() uidesc.DescNode {
 							},
 							{
 								Type:  uidesc.TypeSlot,
+								ID:    "agent-composer-commands-slot",
+								Props: map[string]any{"name": "chat.composer.commands", "gap": 0},
+								Children: []uidesc.DescNode{
+									slashMenu(),
+								},
+							},
+							{
+								Type:  uidesc.TypeSlot,
 								ID:    "agent-composer-actions-slot",
 								Props: map[string]any{"name": "chat.composer.actions"},
 								Children: []uidesc.DescNode{
 									composerActions(),
 								},
 							},
+						},
+					},
+					{
+						Type:  uidesc.TypeSlot,
+						ID:    "agent-composer-stats-slot",
+						Props: map[string]any{"name": "chat.composer.stats", "gap": 0},
+						Children: []uidesc.DescNode{
+							statsBar(),
 						},
 					},
 				},
@@ -415,183 +650,365 @@ func emptyHelpLine(id, text string) uidesc.DescNode {
 
 func timelineItem() uidesc.DescNode {
 	return uidesc.DescNode{
-		Type:  uidesc.TypeColumn,
-		ID:    "agent-timeline-item",
-		Props: map[string]any{"gap": 6, "flex": 1},
+		Type: uidesc.TypeShow,
+		ID:   "agent-timeline-item-show",
+		Bind: map[string]string{"when": "and:not:item:turn_folded|not:item:hide_inline"},
 		Children: []uidesc.DescNode{
-			// User text bubble.
 			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-user-show",
-				Bind: map[string]string{"when": "item:is_user"},
+				Type:  uidesc.TypeColumn,
+				ID:    "agent-timeline-item",
+				Props: map[string]any{"gap": 4},
 				Children: []uidesc.DescNode{
+					// User text bubble.
 					{
-						Type:  uidesc.TypeRow,
-						ID:    "agent-user-row",
-						Props: map[string]any{"justify": "end", "gap": 0},
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-user-show",
+						Bind: map[string]string{"when": "item:is_user"},
 						Children: []uidesc.DescNode{
 							{
-								Type:  uidesc.TypeColumn,
-								ID:    "agent-user-bubble",
-								Props: map[string]any{"bg": agentBubbleBg, "padding": []int{10, 14}, "radius": 14, "maxWidth": 480, "gap": 0},
-								Bind:  map[string]string{"bg": "signal:theme.selected_bg"},
+								Type:  uidesc.TypeRow,
+								ID:    "agent-user-row",
+								Props: map[string]any{"justify": "end", "gap": 0},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-user-bubble",
+										Props: map[string]any{"bg": agentBubbleBg, "padding": []int{10, 14}, "radius": 14, "maxWidth": 480, "gap": 0},
+										Bind:  map[string]string{"bg": "signal:theme.selected_bg"},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeText,
+												ID:    "agent-user-text",
+												Props: map[string]any{"text": "", "color": "#f0f0f0", "fontSize": 14},
+												Bind:  map[string]string{"text": "item:text"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					// Completed-turn collapsible summary bar.
+					{
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-turn-summary-show",
+						Bind: map[string]string{"when": "item:is_turn_summary"},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeSlot,
+								ID:    "agent-block-turn-summary-slot",
+								Props: map[string]any{"name": "chat.block.turn_summary", "gap": 2},
+								Children: []uidesc.DescNode{
+									{
+										Type: uidesc.TypeButton,
+										ID:   "agent-turn-summary-toggle",
+										Props: map[string]any{
+											"text": "", "label": "Toggle turn details", "plain": true,
+											"hoverBg": agentPanelBg, "color": agentTextMuted,
+											"fontSize": 12, "padding": []int{4, 8}, "radius": 6,
+											"singleLine": true, "minWidth": 0, "align": "center", "justify": "start",
+										},
+										Bind: map[string]string{"text": "item:header_text", "color": "signal:theme.muted"},
+										On: map[string]uidesc.CommandRef{
+											"click": {Command: "block.toggle", Args: []any{"item:session_id", "item:turn_key"}},
+										},
+									},
+								},
+							},
+						},
+					},
+					// Assistant text.
+					{
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-assistant-show",
+						Bind: map[string]string{"when": "and:item:is_agent|not:item:turn_folded"},
+						Children: []uidesc.DescNode{
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-item-assistant-final-show",
+								Bind: map[string]string{"when": "not:item:is_intermediate"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-agent-message",
+										Props: map[string]any{"gap": 8},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeText,
+												ID:    "agent-agent-text",
+												Props: map[string]any{"text": "", "color": agentText, "fontSize": 14},
+												Bind:  map[string]string{"text": "item:text", "color": "signal:theme.text"},
+											},
+										},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-item-assistant-intermediate-show",
+								Bind: map[string]string{"when": "item:is_intermediate"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-agent-note",
+										Props: map[string]any{"gap": 4, "padding": []int{2, 0, 2, 12}},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeText,
+												ID:    "agent-agent-note-text",
+												Props: map[string]any{"text": "", "color": "#b8b8b8", "fontSize": 13},
+												Bind:  map[string]string{"text": "item:text"},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					// Thought block.
+					{
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-thought-show",
+						Bind: map[string]string{"when": "and:item:is_thought|not:item:turn_folded"},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeSlot,
+								ID:    "agent-block-thought-slot",
+								Props: map[string]any{"name": "chat.block.thought", "gap": 4},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-thought-block",
+										Props: map[string]any{"gap": 4},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeShow,
+												ID:   "agent-thought-header-show",
+												Bind: map[string]string{"when": "item:is_first_segment"},
+												Children: []uidesc.DescNode{
+													{
+														Type: uidesc.TypeButton,
+														ID:   "agent-thought-toggle",
+														Props: map[string]any{
+															"text": "▸ Thought", "label": "Thought block", "plain": true,
+															"hoverBg": agentPanelBg, "color": agentTextMuted,
+															"fontSize": 12, "padding": []int{4, 8}, "radius": 6,
+															"singleLine": true, "minWidth": 0, "align": "center", "justify": "start",
+														},
+														Bind: map[string]string{"text": "item:header_text", "color": "signal:theme.muted"},
+														On: map[string]uidesc.CommandRef{
+															"click": {Command: "block.toggle", Args: []any{"item:session_id", "item:logical_id"}},
+														},
+													},
+												},
+											},
+											{
+												Type: uidesc.TypeShow,
+												ID:   "agent-thought-body-show",
+												Bind: map[string]string{"when": "not:item:is_collapsed"},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "agent-thought-body",
+														Props: map[string]any{"padding": []int{6, 10}, "bg": "#232323", "radius": 8, "border": 1, "borderColor": "#303030"},
+														Children: []uidesc.DescNode{
+															{
+																Type:  uidesc.TypeText,
+																ID:    "agent-thought-text",
+																Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 12},
+																Bind:  map[string]string{"text": "item:text"},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					// Tool call block.
+					{
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-tool-show",
+						Bind: map[string]string{"when": "and:item:is_tool|not:item:turn_folded"},
+						Children: []uidesc.DescNode{
+							{
+								Type:     uidesc.TypeSlot,
+								ID:       "agent-block-tool-slot",
+								Props:    map[string]any{"name": "chat.block.tool", "gap": 4},
+								Children: []uidesc.DescNode{toolCard()},
+							},
+						},
+					},
+					// Interaction / approval block.
+					{
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-interaction-show",
+						Bind: map[string]string{"when": "and:item:is_interaction|not:item:turn_folded"},
+						Children: []uidesc.DescNode{
+							{
+								Type:     uidesc.TypeSlot,
+								ID:       "agent-block-interaction-slot",
+								Props:    map[string]any{"name": "chat.block.interaction", "gap": 6},
+								Children: []uidesc.DescNode{interactionCard()},
+							},
+						},
+					},
+					// Plan block.
+					{
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-plan-show",
+						Bind: map[string]string{"when": "and:item:is_plan|not:item:turn_folded"},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeSlot,
+								ID:    "agent-block-plan-slot",
+								Props: map[string]any{"name": "chat.block.plan", "gap": 4},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-plan-block",
+										Props: map[string]any{"gap": 4},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeButton,
+												ID:   "agent-plan-toggle",
+												Props: map[string]any{
+													"text": "▸ Plan", "label": "Plan block", "plain": true,
+													"hoverBg": agentPanelBg, "color": agentTextMuted,
+													"fontSize": 12, "padding": []int{4, 8}, "radius": 6,
+													"singleLine": true, "minWidth": 0, "align": "center", "justify": "start",
+												},
+												Bind: map[string]string{"text": "item:header_text", "color": "signal:theme.muted"},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "block.toggle", Args: []any{"item:session_id", "item:block_id"}},
+												},
+											},
+											{
+												Type: uidesc.TypeShow,
+												ID:   "agent-plan-body-show",
+												Bind: map[string]string{"when": "not:item:is_collapsed"},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "agent-plan-body",
+														Props: map[string]any{"padding": []int{6, 10}, "bg": "#232323", "radius": 8, "border": 1, "borderColor": "#303030"},
+														Children: []uidesc.DescNode{
+															{
+																Type:  uidesc.TypeText,
+																ID:    "agent-plan-text",
+																Props: map[string]any{"text": "", "color": agentText, "fontSize": 12},
+																Bind:  map[string]string{"text": "item:steps_text"},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					// Metrics block (hidden inline; totals live in the bottom stats bar).
+					{
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-metrics-show",
+						Bind: map[string]string{"when": "and:item:is_metrics|not:item:hide_inline"},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeSlot,
+								ID:    "agent-block-metrics-slot",
+								Props: map[string]any{"name": "chat.block.metrics", "gap": 4},
 								Children: []uidesc.DescNode{
 									{
 										Type:  uidesc.TypeText,
-										ID:    "agent-user-text",
-										Props: map[string]any{"text": "", "color": "#f0f0f0", "fontSize": 14},
+										ID:    "agent-metrics-text",
+										Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11},
 										Bind:  map[string]string{"text": "item:text"},
 									},
 								},
 							},
 						},
 					},
-				},
-			},
-			// Assistant text.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-assistant-show",
-				Bind: map[string]string{"when": "item:is_agent"},
-				Children: []uidesc.DescNode{
+					// Backend-specific ext block.
 					{
-						Type:  uidesc.TypeColumn,
-						ID:    "agent-agent-message",
-						Props: map[string]any{"gap": 8},
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-ext-show",
+						Bind: map[string]string{"when": "and:item:is_ext|not:item:turn_folded"},
 						Children: []uidesc.DescNode{
 							{
-								Type:  uidesc.TypeText,
-								ID:    "agent-agent-text",
-								Props: map[string]any{"text": "", "color": agentText, "fontSize": 14},
-								Bind:  map[string]string{"text": "item:text", "color": "signal:theme.text"},
+								Type:  uidesc.TypeSlot,
+								ID:    "agent-block-ext-slot",
+								Props: map[string]any{"name": "chat.block.ext", "gap": 4},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-ext-block",
+										Props: map[string]any{"gap": 4},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeButton,
+												ID:   "agent-ext-toggle",
+												Props: map[string]any{
+													"text": "", "label": "Event details", "plain": true,
+													"hoverBg": agentPanelBg, "color": agentTextMuted,
+													"fontSize": 12, "padding": []int{4, 8}, "radius": 6,
+													"singleLine": true, "minWidth": 0, "align": "center", "justify": "start",
+												},
+												Bind: map[string]string{"text": "item:header_text", "color": "signal:theme.muted"},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "block.toggle", Args: []any{"item:session_id", "item:block_id"}},
+												},
+											},
+											{
+												Type: uidesc.TypeShow,
+												ID:   "agent-ext-detail-show",
+												Bind: map[string]string{"when": "and:not:item:is_collapsed|item:has_ext_detail"},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "agent-ext-detail-box",
+														Props: map[string]any{"padding": []int{6, 10}, "bg": "#232323", "radius": 8, "border": 1, "borderColor": "#303030"},
+														Children: []uidesc.DescNode{
+															{
+																Type:  uidesc.TypeText,
+																ID:    "agent-ext-detail",
+																Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11},
+																Bind:  map[string]string{"text": "item:ext_detail"},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
 							},
 						},
 					},
-				},
-			},
-			// Thought block.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-thought-show",
-				Bind: map[string]string{"when": "item:is_thought"},
-				Children: []uidesc.DescNode{
+					// Error block.
 					{
-						Type:  uidesc.TypeSlot,
-						ID:    "agent-block-thought-slot",
-						Props: map[string]any{"name": "chat.block.thought", "gap": 4},
+						Type: uidesc.TypeShow,
+						ID:   "agent-item-error-show",
+						Bind: map[string]string{"when": "item:is_error"},
 						Children: []uidesc.DescNode{
 							{
-								Type:  uidesc.TypeText,
-								ID:    "agent-thought-text",
-								Props: map[string]any{"text": "Thought", "color": agentTextMuted, "fontSize": 12},
-								Bind:  map[string]string{"text": "item:text"},
+								Type:  uidesc.TypeSlot,
+								ID:    "agent-block-error-slot",
+								Props: map[string]any{"name": "chat.block.error", "gap": 4},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeText,
+										ID:    "agent-error-text",
+										Props: map[string]any{"text": "", "color": "#f87171", "fontSize": 13},
+										Bind:  map[string]string{"text": "item:message"},
+									},
+								},
 							},
 						},
-					},
-				},
-			},
-			// Tool call block.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-tool-show",
-				Bind: map[string]string{"when": "item:is_tool"},
-				Children: []uidesc.DescNode{
-					{
-						Type:     uidesc.TypeSlot,
-						ID:       "agent-block-tool-slot",
-						Props:    map[string]any{"name": "chat.block.tool", "gap": 4},
-						Children: []uidesc.DescNode{toolCard()},
-					},
-				},
-			},
-			// Interaction / approval block.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-interaction-show",
-				Bind: map[string]string{"when": "item:is_interaction"},
-				Children: []uidesc.DescNode{
-					{
-						Type:     uidesc.TypeSlot,
-						ID:       "agent-block-interaction-slot",
-						Props:    map[string]any{"name": "chat.block.interaction", "gap": 6},
-						Children: []uidesc.DescNode{interactionCard()},
-					},
-				},
-			},
-			// Plan block.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-plan-show",
-				Bind: map[string]string{"when": "item:is_plan"},
-				Children: []uidesc.DescNode{
-					{
-						Type:  uidesc.TypeSlot,
-						ID:    "agent-block-plan-slot",
-						Props: map[string]any{"name": "chat.block.plan", "gap": 4},
-						Children: []uidesc.DescNode{
-							{
-								Type:  uidesc.TypeText,
-								ID:    "agent-plan-text",
-								Props: map[string]any{"text": "", "color": agentText, "fontSize": 13},
-								Bind:  map[string]string{"text": "item:steps_text"},
-							},
-						},
-					},
-				},
-			},
-			// Metrics block.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-metrics-show",
-				Bind: map[string]string{"when": "item:is_metrics"},
-				Children: []uidesc.DescNode{
-					{
-						Type:  uidesc.TypeSlot,
-						ID:    "agent-block-metrics-slot",
-						Props: map[string]any{"name": "chat.block.metrics", "gap": 4},
-						Children: []uidesc.DescNode{
-							{
-								Type:  uidesc.TypeText,
-								ID:    "agent-metrics-text",
-								Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11},
-								Bind:  map[string]string{"text": "item:text"},
-							},
-						},
-					},
-				},
-			},
-			// Backend-specific ext block.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-ext-show",
-				Bind: map[string]string{"when": "item:is_ext"},
-				Children: []uidesc.DescNode{
-					{
-						Type:  uidesc.TypeSlot,
-						ID:    "agent-block-ext-slot",
-						Props: map[string]any{"name": "chat.block.ext", "gap": 4},
-						Children: []uidesc.DescNode{
-							{
-								Type:  uidesc.TypeText,
-								ID:    "agent-ext-text",
-								Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11},
-								Bind:  map[string]string{"text": "item:payload_json"},
-							},
-						},
-					},
-				},
-			},
-			// Error block.
-			{
-				Type: uidesc.TypeShow,
-				ID:   "agent-item-error-show",
-				Bind: map[string]string{"when": "item:is_error"},
-				Children: []uidesc.DescNode{
-					{
-						Type:  uidesc.TypeText,
-						ID:    "agent-error-text",
-						Props: map[string]any{"text": "", "color": "#f87171", "fontSize": 13},
-						Bind:  map[string]string{"text": "item:message"},
 					},
 				},
 			},
@@ -603,38 +1020,88 @@ func toolCard() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type:  uidesc.TypeColumn,
 		ID:    "agent-tool-card",
-		Props: map[string]any{"bg": agentPanelBg, "padding": []int{8, 10}, "gap": 4, "radius": 10, "border": 1, "borderColor": agentBorder},
-		Bind:  map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+		Props: map[string]any{"gap": 4},
 		Children: []uidesc.DescNode{
 			{
-				Type:  uidesc.TypeText,
-				ID:    "agent-tool-name",
-				Props: map[string]any{"text": "", "color": agentText, "fontSize": 12, "bold": true},
-				Bind:  map[string]string{"text": "item:name"},
-			},
-			{
-				Type:  uidesc.TypeText,
-				ID:    "agent-tool-status",
-				Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11},
-				Bind:  map[string]string{"text": "item:status"},
-			},
-			{
-				Type:  uidesc.TypeText,
-				ID:    "agent-tool-output",
-				Props: map[string]any{"text": "", "color": agentText, "fontSize": 12},
-				Bind:  map[string]string{"text": "item:output_preview"},
+				Type: uidesc.TypeButton,
+				ID:   "agent-tool-toggle",
+				Props: map[string]any{
+					"text": "", "label": "Tool call", "plain": true,
+					"hoverBg": agentPanelBg, "color": agentTextMuted,
+					"fontSize": 12, "padding": []int{4, 8}, "radius": 6,
+					"singleLine": true, "minWidth": 0, "align": "center", "justify": "start",
+				},
+				Bind: map[string]string{"text": "item:header_text", "color": "signal:theme.muted"},
+				On: map[string]uidesc.CommandRef{
+					"click": {Command: "block.toggle", Args: []any{"item:session_id", "item:call_id"}},
+				},
 			},
 			{
 				Type: uidesc.TypeShow,
-				ID:   "agent-tool-expand-show",
-				Bind: map[string]string{"when": "item:truncated"},
+				ID:   "agent-tool-body-show",
+				Bind: map[string]string{"when": "not:item:is_collapsed"},
 				Children: []uidesc.DescNode{
 					{
-						Type:  uidesc.TypeButton,
-						ID:    "agent-tool-expand",
-						Props: map[string]any{"text": "Expand output", "bg": agentMainBg, "color": agentAccent, "padding": []int{4, 8}, "radius": 6, "fontSize": 11},
-						On: map[string]uidesc.CommandRef{
-							"click": {Command: "tool.expand", Args: []any{"item:call_id", 0, 200, "item:session_id"}},
+						Type:  uidesc.TypeColumn,
+						ID:    "agent-tool-body",
+						Props: map[string]any{"bg": agentPanelBg, "padding": []int{8, 10}, "gap": 6, "radius": 8, "border": 1, "borderColor": agentBorder},
+						Bind:  map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+						Children: []uidesc.DescNode{
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-tool-args-show",
+								Bind: map[string]string{"when": "item:has_args"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeText,
+										ID:    "agent-tool-args",
+										Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11},
+										Bind:  map[string]string{"text": "item:args_text"},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-tool-diff-show",
+								Bind: map[string]string{"when": "item:has_diff"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeText,
+										ID:    "agent-tool-diff",
+										Props: map[string]any{"text": "", "color": agentText, "fontSize": 11},
+										Bind:  map[string]string{"text": "item:diff_text"},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-tool-output-show",
+								Bind: map[string]string{"when": "item:has_output"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeText,
+										ID:    "agent-tool-output",
+										Props: map[string]any{"text": "", "color": agentText, "fontSize": 12},
+										Bind:  map[string]string{"text": "item:output_text"},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-tool-expand-show",
+								Bind: map[string]string{"when": "item:truncated"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeButton,
+										ID:    "agent-tool-expand",
+										Props: map[string]any{"text": "Expand output", "bg": agentMainBg, "color": agentAccent, "padding": []int{4, 8}, "radius": 6, "fontSize": 11},
+										Bind:  map[string]string{"text": "item:expand_label"},
+										On: map[string]uidesc.CommandRef{
+											"click": {Command: "tool.toggle", Args: []any{"item:session_id", "item:call_id"}},
+										},
+									},
+								},
+							},
 						},
 					},
 				},
@@ -646,39 +1113,123 @@ func toolCard() uidesc.DescNode {
 func interactionCard() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type:  uidesc.TypeColumn,
-		ID:    "agent-interaction-card",
-		Props: map[string]any{"bg": agentPanelBg, "padding": []int{10, 12}, "gap": 6, "radius": 10, "border": 1, "borderColor": agentAccent},
-		Bind:  map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.accent"},
+		ID:    "agent-interaction-wrapper",
+		Props: map[string]any{"gap": 4},
 		Children: []uidesc.DescNode{
 			{
-				Type:  uidesc.TypeText,
-				ID:    "agent-interaction-title",
-				Props: map[string]any{"text": "", "color": agentText, "fontSize": 13, "bold": true},
-				Bind:  map[string]string{"text": "item:title"},
-			},
-			{
-				Type:  uidesc.TypeText,
-				ID:    "agent-interaction-detail",
-				Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 12},
-				Bind:  map[string]string{"text": "item:detail"},
-			},
-			{
-				Type: uidesc.TypeFor,
-				ID:   "agent-interaction-options",
-				Bind: map[string]string{"items": "item:options"},
+				Type: uidesc.TypeShow,
+				ID:   "agent-interaction-resolved-show",
+				Bind: map[string]string{"when": "not:item:is_pending"},
 				Children: []uidesc.DescNode{
 					{
-						Type:  uidesc.TypeRow,
-						ID:    "agent-interaction-option-row",
-						Props: map[string]any{"gap": 6},
+						Type:  uidesc.TypeText,
+						ID:    "agent-interaction-resolved",
+						Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 12, "padding": []int{2, 8}},
+						Bind:  map[string]string{"text": "item:summary_text", "color": "signal:theme.muted"},
+					},
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "agent-interaction-pending-show",
+				Bind: map[string]string{"when": "item:is_pending"},
+				Children: []uidesc.DescNode{
+					{
+						Type:  uidesc.TypeColumn,
+						ID:    "agent-interaction-card",
+						Props: map[string]any{"bg": agentPanelBg, "padding": []int{10, 12}, "gap": 6, "radius": 10, "border": 1, "borderColor": agentAccent},
+						Bind:  map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.accent"},
 						Children: []uidesc.DescNode{
 							{
-								Type:  uidesc.TypeButton,
-								ID:    "agent-interaction-option",
-								Props: map[string]any{"text": "", "bg": agentAccent, "color": "#ffffff", "padding": []int{5, 10}, "radius": 8, "fontSize": 12},
-								Bind:  map[string]string{"text": "item:label"},
-								On: map[string]uidesc.CommandRef{
-									"click": {Command: "interaction.reply", Args: []any{"item:request_id", "item:option_id", "item:session_id"}},
+								Type:  uidesc.TypeText,
+								ID:    "agent-interaction-title",
+								Props: map[string]any{"text": "", "color": agentText, "fontSize": 13, "bold": true},
+								Bind:  map[string]string{"text": "item:title"},
+							},
+							{
+								Type:  uidesc.TypeText,
+								ID:    "agent-interaction-detail",
+								Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 12},
+								Bind:  map[string]string{"text": "item:detail"},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-interaction-options-show",
+								Bind: map[string]string{"when": "item:has_options"},
+								Children: []uidesc.DescNode{
+									{
+										Type: uidesc.TypeFor,
+										ID:   "agent-interaction-options",
+										Bind: map[string]string{"items": "item:options"},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeRow,
+												ID:    "agent-interaction-option-row",
+												Props: map[string]any{"gap": 6},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeButton,
+														ID:    "agent-interaction-option",
+														Props: map[string]any{"text": "", "bg": agentAccent, "color": "#ffffff", "padding": []int{5, 10}, "radius": 8, "fontSize": 12},
+														Bind:  map[string]string{"text": "item:label"},
+														On: map[string]uidesc.CommandRef{
+															"click": {Command: "interaction.reply", Args: []any{"item:request_id", "item:option_id", "item:session_id"}},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-interaction-free-text-show",
+								Bind: map[string]string{"when": "item:free_text"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeSlot,
+										ID:    "agent-interaction-reply-slot",
+										Props: map[string]any{"name": "chat.block.interaction.reply", "gap": 6},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeRow,
+												ID:    "agent-interaction-reply-row",
+												Props: map[string]any{"gap": 6, "align": "center"},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeTextInput,
+														ID:    "agent-interaction-input",
+														Props: map[string]any{"placeholder": "Reply to backend...", "label": "Interaction reply", "bg": agentMainBg, "color": agentText, "fontSize": 12, "flex": 1},
+														Bind:  map[string]string{"value": "signal:agent.interaction_text"},
+													},
+													{
+														Type:  uidesc.TypeButton,
+														ID:    "agent-interaction-reply-send",
+														Props: map[string]any{"text": "Reply", "bg": agentAccent, "color": "#ffffff", "padding": []int{5, 10}, "radius": 8, "fontSize": 12},
+														On: map[string]uidesc.CommandRef{
+															"click": {Command: "agent.interaction.reply_text", Args: []any{"item:request_id", "item:session_id"}},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-interaction-cancel-show",
+								Bind: map[string]string{"when": "item:allow_cancel"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeButton,
+										ID:    "agent-interaction-cancel",
+										Props: map[string]any{"text": "Cancel", "bg": agentMainBg, "color": "#f87171", "padding": []int{4, 8}, "radius": 6, "fontSize": 11},
+										On: map[string]uidesc.CommandRef{
+											"click": {Command: "agent.interaction.cancel", Args: []any{"item:request_id", "item:session_id"}},
+										},
+									},
 								},
 							},
 						},
@@ -693,35 +1244,22 @@ func backendSelector() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type:  uidesc.TypeColumn,
 		ID:    "agent-backend-selector",
-		Props: map[string]any{"gap": 6},
+		Props: map[string]any{"gap": 0},
 		Children: []uidesc.DescNode{
 			{
-				Type:  uidesc.TypeRow,
-				ID:    "agent-backend-trigger-row",
-				Props: map[string]any{"gap": 8, "align": "center", "justify": "end"},
-				Children: []uidesc.DescNode{
-					{
-						Type:  uidesc.TypeText,
-						ID:    "agent-backend-trigger-label",
-						Props: map[string]any{"text": "Agent", "color": agentTextMuted, "fontSize": 11},
-						Bind:  map[string]string{"color": "signal:theme.muted"},
-					},
-					{
-						Type: uidesc.TypeButton,
-						ID:   "agent-backend-trigger",
-						Props: map[string]any{
-							"text": "Select agent ▾", "label": "Agent backend selector", "bg": agentPanelBg, "color": agentText,
-							"padding": []int{4, 10}, "radius": 8, "fontSize": 12,
-						},
-						Bind: map[string]string{
-							"text":  "signal:agent.active.adapter_label",
-							"bg":    "signal:theme.panel_bg",
-							"color": "signal:theme.text",
-						},
-						On: map[string]uidesc.CommandRef{
-							"click": {Command: "agent.toggle_backend_menu"},
-						},
-					},
+				Type: uidesc.TypeButton,
+				ID:   "agent-backend-trigger",
+				Props: map[string]any{
+					"text": "Select agent ▾", "label": "Agent backend selector", "bg": agentPanelBg, "color": agentText,
+					"padding": []int{4, 10}, "radius": 8, "fontSize": 12, "anchorKey": "backend-selector",
+				},
+				Bind: map[string]string{
+					"text":  "signal:agent.active.adapter_label",
+					"bg":    "signal:theme.panel_bg",
+					"color": "signal:theme.text",
+				},
+				On: map[string]uidesc.CommandRef{
+					"click": {Command: "agent.toggle_backend_menu"},
 				},
 			},
 			{
@@ -730,48 +1268,48 @@ func backendSelector() uidesc.DescNode {
 				Bind: map[string]string{"when": "signal:agent.backend_menu_open"},
 				Children: []uidesc.DescNode{
 					{
-						Type:  uidesc.TypeRow,
-						ID:    "agent-backend-menu-row",
-						Props: map[string]any{"justify": "end"},
+						Type: uidesc.TypeColumn,
+						ID:   "agent-backend-menu",
+						Props: map[string]any{
+							"overlay": true, "anchorKey": "backend-selector",
+							"attachAt": "top-start", "attachSelf": "bottom-start", "margin": []int{0, 0, 4, 0},
+							"width": 260, "bg": agentPanelBg, "padding": 8, "gap": 4, "radius": 12, "border": 1, "borderColor": agentBorder,
+						},
+						Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+						On: map[string]uidesc.CommandRef{
+							"dismiss": {Command: "agent.close_backend_menu"},
+						},
 						Children: []uidesc.DescNode{
 							{
-								Type:  uidesc.TypeColumn,
-								ID:    "agent-backend-menu",
-								Props: map[string]any{"width": 260, "bg": agentPanelBg, "padding": 8, "gap": 4, "radius": 12, "border": 1, "borderColor": agentBorder},
-								Bind:  map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+								Type:  uidesc.TypeText,
+								ID:    "agent-backend-menu-title",
+								Props: map[string]any{"text": "Select agent backend", "color": agentTextMuted, "fontSize": 11},
+								Bind:  map[string]string{"color": "signal:theme.muted"},
+							},
+							{
+								Type: uidesc.TypeFor,
+								ID:   "agent-backend-options",
+								Bind: map[string]string{"items": "signal:agent.adapters"},
 								Children: []uidesc.DescNode{
 									{
-										Type:  uidesc.TypeText,
-										ID:    "agent-backend-menu-title",
-										Props: map[string]any{"text": "Select agent backend", "color": agentTextMuted, "fontSize": 11},
-										Bind:  map[string]string{"color": "signal:theme.muted"},
-									},
-									{
-										Type: uidesc.TypeFor,
-										ID:   "agent-backend-options",
-										Bind: map[string]string{"items": "signal:agent.adapters"},
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-backend-option-item",
+										Props: map[string]any{"gap": 2},
 										Children: []uidesc.DescNode{
 											{
-												Type:  uidesc.TypeColumn,
-												ID:    "agent-backend-option-item",
-												Props: map[string]any{"gap": 2},
-												Children: []uidesc.DescNode{
-													{
-														Type:  uidesc.TypeButton,
-														ID:    "agent-backend-option-button",
-														Props: map[string]any{"text": "", "bg": agentPanelBg, "color": agentText, "padding": []int{7, 10}, "radius": 8, "fontSize": 12, "width": 244, "align": "start"},
-														Bind:  map[string]string{"text": "item:display_name", "bg": "item:bg", "color": "item:color"},
-														On: map[string]uidesc.CommandRef{
-															"click": {Command: "agent.select_backend", Args: []any{"item:id"}},
-														},
-													},
-													{
-														Type:  uidesc.TypeText,
-														ID:    "agent-backend-option-description",
-														Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 10},
-														Bind:  map[string]string{"text": "item:description", "color": "signal:theme.muted"},
-													},
+												Type:  uidesc.TypeButton,
+												ID:    "agent-backend-option-button",
+												Props: map[string]any{"text": "", "bg": agentPanelBg, "color": agentText, "padding": []int{7, 10}, "radius": 8, "fontSize": 12, "width": 244, "align": "start"},
+												Bind:  map[string]string{"text": "item:display_name", "bg": "item:bg", "color": "item:color"},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "agent.select_backend", Args: []any{"item:id"}},
 												},
+											},
+											{
+												Type:  uidesc.TypeText,
+												ID:    "agent-backend-option-description",
+												Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 10},
+												Bind:  map[string]string{"text": "item:description", "color": "signal:theme.muted"},
 											},
 										},
 									},
@@ -789,68 +1327,479 @@ func composerActions() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type:  uidesc.TypeRow,
 		ID:    "agent-composer-actions",
-		Props: map[string]any{"gap": 8, "align": "center"},
+		Props: map[string]any{"gap": 6, "align": "center"},
 		Children: []uidesc.DescNode{
 			{
-				Type:  uidesc.TypeButton,
-				ID:    "agent-attach-button",
-				Props: map[string]any{"text": "+", "bg": "#333333", "color": agentText, "radius": 14, "padding": []int{3, 9}, "fontSize": 14},
-			},
-			{
-				Type:  uidesc.TypeSlot,
-				ID:    "agent-composer-options-slot",
-				Props: map[string]any{"name": "chat.composer.options", "gap": 4},
+				Type:  uidesc.TypeRow,
+				ID:    "agent-composer-left",
+				Props: map[string]any{"gap": 6, "align": "center", "flex": 1},
 				Children: []uidesc.DescNode{
 					{
-						Type: uidesc.TypeFor,
-						ID:   "agent-model-options",
-						Bind: map[string]string{"items": "signal:agent.options"},
+						Type:  uidesc.TypeSlot,
+						ID:    "agent-composer-backend-slot",
+						Props: map[string]any{"name": "chat.composer.backend", "gap": 0},
+						Children: []uidesc.DescNode{
+							backendSelector(),
+						},
+					},
+					{
+						Type:  uidesc.TypeSlot,
+						ID:    "agent-composer-attach-slot",
+						Props: map[string]any{"name": "chat.composer.attach", "gap": 0},
 						Children: []uidesc.DescNode{
 							{
-								Type:  uidesc.TypeText,
-								ID:    "agent-option-text",
-								Props: map[string]any{"text": "DeepSeek-V4.1-Flash High ⌄", "color": "#bdbdbd", "fontSize": 12},
-								Bind:  map[string]string{"text": "item:value"},
+								Type:  uidesc.TypeButton,
+								ID:    "agent-attach-button",
+								Props: map[string]any{"text": "+", "label": "Attach", "bg": "#2f2f2f", "color": agentText, "radius": 14, "padding": []int{3, 9}, "fontSize": 14, "hoverBg": agentPanelBg},
 							},
 						},
 					},
 				},
 			},
 			{
-				Type:  uidesc.TypeText,
-				ID:    "agent-workspace-mode",
-				Props: map[string]any{"text": "Workspace Write ⌄", "color": "#bdbdbd", "fontSize": 12, "flex": 1},
-			},
-			{
-				Type:  uidesc.TypeSlot,
-				ID:    "agent-composer-cancel-slot",
-				Props: map[string]any{"name": "chat.composer.cancel", "gap": 0},
+				Type:  uidesc.TypeRow,
+				ID:    "agent-composer-right",
+				Props: map[string]any{"gap": 6, "align": "center"},
 				Children: []uidesc.DescNode{
 					{
-						Type: uidesc.TypeShow,
-						ID:   "agent-cancel-show",
-						Bind: map[string]string{"when": "signal:agent.running"},
+						Type:  uidesc.TypeSlot,
+						ID:    "agent-composer-options-slot",
+						Props: map[string]any{"name": "chat.composer.options", "gap": 0},
+						Children: []uidesc.DescNode{
+							modelSelector(),
+						},
+					},
+					{
+						Type:  uidesc.TypeSlot,
+						ID:    "agent-composer-steer-slot",
+						Props: map[string]any{"name": "chat.composer.steer", "gap": 0},
 						Children: []uidesc.DescNode{
 							{
-								Type:  uidesc.TypeButton,
-								ID:    "agent-cancel-button",
-								Props: map[string]any{"text": "Cancel", "bg": agentPanelBg, "color": "#f87171", "radius": 14, "padding": []int{6, 12}, "fontSize": 12},
-								On: map[string]uidesc.CommandRef{
-									"click": {Command: "agent.cancel"},
+								Type: uidesc.TypeShow,
+								ID:   "agent-steer-show",
+								Bind: map[string]string{"when": "signal:agent.running"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeButton,
+										ID:    "agent-steer-button",
+										Props: map[string]any{"text": "Steer", "bg": agentPanelBg, "color": agentAccent, "radius": 14, "padding": []int{6, 12}, "fontSize": 12},
+										On: map[string]uidesc.CommandRef{
+											"click": {Command: "agent.steer"},
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						Type:  uidesc.TypeSlot,
+						ID:    "agent-composer-cancel-slot",
+						Props: map[string]any{"name": "chat.composer.cancel", "gap": 0},
+						Children: []uidesc.DescNode{
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-cancel-show",
+								Bind: map[string]string{"when": "signal:agent.running"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeButton,
+										ID:    "agent-cancel-button",
+										Props: map[string]any{"text": "Cancel", "bg": agentPanelBg, "color": "#f87171", "radius": 14, "padding": []int{6, 12}, "fontSize": 12},
+										On: map[string]uidesc.CommandRef{
+											"click": {Command: "agent.cancel"},
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						Type:  uidesc.TypeButton,
+						ID:    "agent-send-button",
+						Props: map[string]any{"text": "↑", "label": "Send", "bg": agentAccent, "color": "#ffffff", "radius": 17, "padding": []int{5, 10}, "fontSize": 15, "bold": true, "width": 32, "height": 32, "align": "center", "justify": "center"},
+						Bind:  map[string]string{"bg": "signal:theme.accent"},
+						On: map[string]uidesc.CommandRef{
+							"click": {Command: "agent.send"},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func modelSelector() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeColumn,
+		ID:    "agent-model-selector",
+		Props: map[string]any{"gap": 0},
+		Children: []uidesc.DescNode{
+			{
+				Type: uidesc.TypeButton,
+				ID:   "agent-model-trigger",
+				Props: map[string]any{
+					"text": "Model ^", "label": "Model selector", "anchorKey": "model-selector",
+					"bg": "#2f2f2f", "color": "#d4d4d4", "padding": []int{5, 10}, "radius": 10, "fontSize": 12,
+				},
+				Bind: map[string]string{
+					"text":  "signal:agent.model_summary",
+					"bg":    "signal:theme.panel_bg",
+					"color": "signal:theme.text",
+				},
+				On: map[string]uidesc.CommandRef{
+					"click": {Command: "agent.model_menu_toggle"},
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "agent-model-menu-show",
+				Bind: map[string]string{"when": "signal:agent.model_menu_open"},
+				Children: []uidesc.DescNode{
+					{
+						Type: uidesc.TypeColumn,
+						ID:   "agent-model-menu",
+						Props: map[string]any{
+							"overlay": true, "anchorKey": "model-selector",
+							"attachAt": "top-end", "attachSelf": "bottom-end", "margin": []int{0, 0, 4, 0},
+							"label": "Model menu", "bg": agentPanelBg, "padding": 6, "gap": 2, "radius": 10, "border": 1, "borderColor": agentBorder,
+						},
+						Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+						On: map[string]uidesc.CommandRef{
+							"dismiss": {Command: "agent.model_menu_close"},
+						},
+						Children: []uidesc.DescNode{
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-model-menu-overview-show",
+								Bind: map[string]string{"when": "not:eq:signal:agent.model_submenu=model"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-model-menu-overview",
+										Props: map[string]any{"gap": 2},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeText,
+												ID:    "agent-model-menu-title",
+												Props: map[string]any{"text": "Select model", "color": agentTextMuted, "fontSize": 10, "padding": []int{2, 4}},
+												Bind:  map[string]string{"color": "signal:theme.muted"},
+											},
+											{
+												Type: uidesc.TypeButton,
+												ID:   "agent-model-current-trigger",
+												Props: map[string]any{
+													"text": "", "label": "Model value", "plain": true, "hoverBg": agentMainBg,
+													"padding": []int{5, 6}, "radius": 6, "fontSize": 12, "gap": 8, "align": "center", "justify": "start",
+												},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "agent.model_submenu_toggle", Args: []any{"model"}},
+												},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeText,
+														ID:    "agent-model-current-label",
+														Props: map[string]any{"text": "Model", "color": agentText, "fontSize": 12, "flex": 1},
+														Bind:  map[string]string{"color": "signal:theme.text"},
+													},
+													{
+														Type:  uidesc.TypeText,
+														ID:    "agent-model-current-value",
+														Props: map[string]any{"text": "Model ›", "color": agentTextMuted, "fontSize": 12},
+														Bind:  map[string]string{"text": "signal:agent.model_selected_summary", "color": "signal:theme.muted"},
+													},
+												},
+											},
+											{
+												Type:  uidesc.TypeBox,
+												ID:    "agent-model-menu-divider",
+												Props: map[string]any{"height": 1, "bg": agentBorder},
+												Bind:  map[string]string{"bg": "signal:theme.border"},
+											},
+											{
+												Type: uidesc.TypeButton,
+												ID:   "agent-thinking-trigger",
+												Props: map[string]any{
+													"text": "", "label": "Reasoning level value", "plain": true, "hoverBg": agentMainBg,
+													"padding": []int{5, 6}, "radius": 6, "fontSize": 12, "gap": 8, "align": "center", "justify": "start",
+												},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "agent.model_submenu_toggle", Args: []any{"thinking"}},
+												},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeText,
+														ID:    "agent-thinking-label",
+														Props: map[string]any{"text": "Reasoning level", "color": agentText, "fontSize": 12, "flex": 1},
+														Bind:  map[string]string{"color": "signal:theme.text"},
+													},
+													{
+														Type:  uidesc.TypeText,
+														ID:    "agent-thinking-value",
+														Props: map[string]any{"text": "High ›", "color": agentTextMuted, "fontSize": 12},
+														Bind:  map[string]string{"text": "signal:agent.thinking_summary", "color": "signal:theme.muted"},
+													},
+												},
+											},
+											{
+												Type: uidesc.TypeShow,
+												ID:   "agent-thinking-submenu-show",
+												Bind: map[string]string{"when": "eq:signal:agent.model_submenu=thinking"},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "agent-thinking-submenu",
+														Props: map[string]any{"gap": 1, "padding": []int{0, 4}},
+														Children: []uidesc.DescNode{
+															{
+																Type: uidesc.TypeFor,
+																ID:   "agent-thinking-choices",
+																Bind: map[string]string{"items": "signal:agent.thinking_choices"},
+																Children: []uidesc.DescNode{
+																	{
+																		Type:  uidesc.TypeButton,
+																		ID:    "agent-thinking-choice",
+																		Props: map[string]any{"text": "", "plain": true, "hoverBg": agentMainBg, "color": agentText, "padding": []int{2, 6}, "radius": 5, "fontSize": 12, "align": "start", "justify": "start"},
+																		On: map[string]uidesc.CommandRef{
+																			"click": {Command: "agent.option_select", Args: []any{"thinking", "item:value"}},
+																		},
+																		Children: []uidesc.DescNode{
+																			{
+																				Type:  uidesc.TypeText,
+																				ID:    "agent-thinking-choice-label",
+																				Props: map[string]any{"text": "", "fontSize": 12},
+																				Bind:  map[string]string{"text": "item:display_label", "color": "signal:theme.text"},
+																			},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+											{
+												Type: uidesc.TypeFor,
+												ID:   "agent-extra-options",
+												Bind: map[string]string{"items": "signal:agent.extra_options"},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "agent-extra-option",
+														Props: map[string]any{"gap": 1},
+														Children: []uidesc.DescNode{
+															{
+																Type: uidesc.TypeButton,
+																ID:   "agent-extra-option-trigger",
+																Props: map[string]any{
+																	"text": "", "plain": true, "hoverBg": agentMainBg,
+																	"padding": []int{5, 6}, "radius": 6, "fontSize": 12, "gap": 8, "align": "center", "justify": "start",
+																},
+																Bind: map[string]string{"label": "item:label"},
+																On: map[string]uidesc.CommandRef{
+																	"click": {Command: "agent.model_submenu_toggle", Args: []any{"item:id"}},
+																},
+																Children: []uidesc.DescNode{
+																	{
+																		Type:  uidesc.TypeText,
+																		ID:    "agent-extra-option-label",
+																		Props: map[string]any{"text": "", "color": agentText, "fontSize": 12, "flex": 1},
+																		Bind:  map[string]string{"text": "item:label", "color": "signal:theme.text"},
+																	},
+																	{
+																		Type:  uidesc.TypeText,
+																		ID:    "agent-extra-option-value",
+																		Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 12},
+																		Bind:  map[string]string{"text": "item:value_label", "color": "signal:theme.muted"},
+																	},
+																},
+															},
+															{
+																Type: uidesc.TypeShow,
+																ID:   "agent-extra-option-submenu-show",
+																Bind: map[string]string{"when": "eq:signal:agent.model_submenu=item:id"},
+																Children: []uidesc.DescNode{
+																	{
+																		Type:  uidesc.TypeColumn,
+																		ID:    "agent-extra-option-submenu",
+																		Props: map[string]any{"gap": 1, "padding": []int{0, 4}},
+																		Children: []uidesc.DescNode{
+																			{
+																				Type: uidesc.TypeFor,
+																				ID:   "agent-extra-option-choices",
+																				Bind: map[string]string{"items": "item:choice_rows"},
+																				Children: []uidesc.DescNode{
+																					{
+																						Type:  uidesc.TypeButton,
+																						ID:    "agent-extra-option-choice",
+																						Props: map[string]any{"text": "", "plain": true, "hoverBg": agentMainBg, "color": agentText, "padding": []int{2, 6}, "radius": 5, "fontSize": 12, "align": "start", "justify": "start"},
+																						On: map[string]uidesc.CommandRef{
+																							"click": {Command: "agent.option_select", Args: []any{"item:option_id", "item:value"}},
+																						},
+																						Children: []uidesc.DescNode{
+																							{
+																								Type:  uidesc.TypeText,
+																								ID:    "agent-extra-option-choice-label",
+																								Props: map[string]any{"text": "", "fontSize": 12},
+																								Bind:  map[string]string{"text": "item:display_label", "color": "signal:theme.text"},
+																							},
+																						},
+																					},
+																				},
+																			},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+											{
+												Type:  uidesc.TypeSlot,
+												ID:    "agent-model-menu-extra-slot",
+												Props: map[string]any{"name": "chat.composer.model_menu.extra", "gap": 1},
+											},
+										},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
+								ID:   "agent-model-list-show",
+								Bind: map[string]string{"when": "eq:signal:agent.model_submenu=model"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeColumn,
+										ID:    "agent-model-list-panel",
+										Props: map[string]any{"gap": 3},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeTextInput,
+												ID:   "agent-model-search",
+												Props: map[string]any{
+													"placeholder": "Search models...", "label": "Model search",
+													"bg": agentMainBg, "color": agentText, "fontSize": 12,
+													"padding": []int{3, 6}, "radius": 6,
+												},
+												Bind: map[string]string{
+													"value": "signal:agent.model_search",
+													"bg":    "signal:theme.bg",
+													"color": "signal:theme.text",
+													"width": "signal:agent.model_menu_width",
+												},
+											},
+											{
+												Type:  uidesc.TypeScroll,
+												ID:    "agent-model-scroll",
+												Props: map[string]any{"height": 240, "gap": 0},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "agent-model-groups",
+														Props: map[string]any{"gap": 1},
+														Children: []uidesc.DescNode{
+															{
+																Type: uidesc.TypeFor,
+																ID:   "agent-model-group-list",
+																Bind: map[string]string{"items": "signal:agent.model_groups"},
+																Children: []uidesc.DescNode{
+																	{
+																		Type:  uidesc.TypeColumn,
+																		ID:    "agent-model-group",
+																		Props: map[string]any{"gap": 1},
+																		Children: []uidesc.DescNode{
+																			{
+																				Type: uidesc.TypeShow,
+																				ID:   "agent-model-group-header-show",
+																				Bind: map[string]string{"when": "item:show_header"},
+																				Children: []uidesc.DescNode{
+																					{
+																						Type:  uidesc.TypeText,
+																						ID:    "agent-model-group-header",
+																						Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 10, "padding": []int{2, 3}},
+																						Bind:  map[string]string{"text": "item:label", "color": "signal:theme.muted"},
+																					},
+																				},
+																			},
+																			{
+																				Type: uidesc.TypeFor,
+																				ID:   "agent-model-group-models",
+																				Bind: map[string]string{"items": "item:models"},
+																				Children: []uidesc.DescNode{
+																					{
+																						Type: uidesc.TypeShow,
+																						ID:   "agent-model-row-match-show",
+																						Bind: map[string]string{"when": "icontains:item:search_text=signal:agent.model_search"},
+																						Children: []uidesc.DescNode{
+																							{
+																								Type:  uidesc.TypeButton,
+																								ID:    "agent-model-choice",
+																								Props: map[string]any{"text": "", "plain": true, "hoverBg": agentMainBg, "padding": []int{2, 6}, "radius": 5, "fontSize": 12, "align": "start", "justify": "start"},
+																								On: map[string]uidesc.CommandRef{
+																									"click": {Command: "agent.option_select", Args: []any{"model", "item:value"}},
+																								},
+																								Children: []uidesc.DescNode{
+																									{
+																										Type:  uidesc.TypeText,
+																										ID:    "agent-model-choice-label",
+																										Props: map[string]any{"text": "", "fontSize": 12},
+																										Bind:  map[string]string{"text": "item:display_label", "color": "item:color"},
+																									},
+																								},
+																							},
+																						},
+																					},
+																				},
+																			},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
 								},
 							},
 						},
 					},
 				},
 			},
+		},
+	}
+}
+
+func statsBar() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeRow,
+		ID:    "agent-stats-bar",
+		Props: map[string]any{"gap": 14, "align": "center", "padding": []int{0, 10}},
+		Children: []uidesc.DescNode{
 			{
-				Type:  uidesc.TypeButton,
-				ID:    "agent-send-button",
-				Props: map[string]any{"text": "Send", "bg": agentAccent, "color": "#ffffff", "radius": 14, "padding": []int{6, 14}, "fontSize": 13, "bold": true},
-				Bind:  map[string]string{"bg": "signal:theme.accent"},
-				On: map[string]uidesc.CommandRef{
-					"click": {Command: "agent.send"},
-				},
+				Type:  uidesc.TypeText,
+				ID:    "agent-stats-activity",
+				Props: map[string]any{"text": "0 turns", "color": agentTextMuted, "fontSize": 10},
+				Bind:  map[string]string{"text": "signal:agent.stats.activity", "color": "signal:theme.muted"},
+			},
+			{
+				Type:  uidesc.TypeText,
+				ID:    "agent-stats-tokens",
+				Props: map[string]any{"text": "0 tok · cache 0%", "color": agentTextMuted, "fontSize": 10},
+				Bind:  map[string]string{"text": "signal:agent.stats.tokens", "color": "signal:theme.muted"},
+			},
+			{
+				Type:  uidesc.TypeText,
+				ID:    "agent-stats-session",
+				Props: map[string]any{"text": "Session $0.0000", "color": agentTextMuted, "fontSize": 10, "flex": 1},
+				Bind:  map[string]string{"text": "signal:agent.stats.session", "color": "signal:theme.muted"},
+			},
+			{
+				Type:  uidesc.TypeText,
+				ID:    "agent-stats-context",
+				Props: map[string]any{"text": "◐ 0%", "color": agentTextMuted, "fontSize": 10},
+				Bind:  map[string]string{"text": "signal:agent.stats.context", "color": "signal:theme.muted"},
 			},
 		},
 	}
@@ -889,4 +1838,129 @@ func appendTimelineMessage(sig pluginapi.Signal, role string, text string, isUse
 		"done":         true,
 	})
 	sig.Set(next)
+}
+
+func queueSection() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeShow,
+		ID:   "agent-queue-show",
+		Bind: map[string]string{"when": "signal:agent.has_queue"},
+		Children: []uidesc.DescNode{
+			{
+				Type:  uidesc.TypeRow,
+				ID:    "agent-queue-row",
+				Props: map[string]any{"gap": 6, "align": "center"},
+				Children: []uidesc.DescNode{
+					{
+						Type:  uidesc.TypeColumn,
+						ID:    "agent-queue-items",
+						Props: map[string]any{"gap": 2, "flex": 1},
+						Children: []uidesc.DescNode{
+							{
+								Type: uidesc.TypeFor,
+								ID:   "agent-queue-list",
+								Bind: map[string]string{"items": "signal:agent.queue"},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeText,
+										ID:    "agent-queue-item",
+										Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11},
+										Bind:  map[string]string{"text": "item:text"},
+									},
+								},
+							},
+						},
+					},
+					{
+						Type:  uidesc.TypeButton,
+						ID:    "agent-queue-clear",
+						Props: map[string]any{"text": "Clear queue", "bg": agentPanelBg, "color": agentTextMuted, "padding": []int{4, 8}, "radius": 6, "fontSize": 11},
+						On: map[string]uidesc.CommandRef{
+							"click": {Command: "agent.clear_queue"},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func slashMenu() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeShow,
+		ID:   "agent-slash-menu-show",
+		Bind: map[string]string{"when": "and:prefix:signal:agent.draft=/|nospace:signal:agent.draft|not:eq:signal:agent.draft=signal:agent.slash_dismissed_draft|fuzzyfilter:signal:agent.slash_commands,trigger,signal:agent.draft"},
+		Children: []uidesc.DescNode{
+			{
+				Type: uidesc.TypeColumn,
+				ID:   "agent-slash-menu",
+				Props: map[string]any{
+					"overlay": true, "anchorKey": "agent-composer", "matchAnchorWidth": true,
+					"attachAt": "top-start", "attachSelf": "bottom-start", "margin": []int{0, 0, 8, 0},
+					"label": "Slash commands",
+					"bg":    agentPanelBg, "padding": 6, "gap": 0, "radius": 14,
+					"border": 1, "borderColor": agentBorder,
+				},
+				Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+				On: map[string]uidesc.CommandRef{
+					"dismiss": {Command: "agent.slash_dismiss"},
+				},
+				Children: []uidesc.DescNode{
+					{
+						Type:  uidesc.TypeScroll,
+						ID:    "agent-slash-scroll",
+						Props: map[string]any{"maxHeight": 260, "gap": 0},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeColumn,
+								ID:    "agent-slash-list",
+								Props: map[string]any{"gap": 2},
+								Children: []uidesc.DescNode{
+									{
+										Type: uidesc.TypeFor,
+										ID:   "agent-slash-commands",
+										Bind: map[string]string{"items": "fuzzyfilter:signal:agent.slash_commands,trigger,signal:agent.draft"},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeButton,
+												ID:   "agent-slash-command",
+												Props: map[string]any{
+													"text": "", "plain": true, "hoverBg": agentMainBg,
+													"padding": []int{6, 10}, "radius": 8, "gap": 12,
+													"align": "center", "justify": "start", "height": 30,
+												},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "agent.slash_insert", Args: []any{"item:trigger"}},
+												},
+												Children: []uidesc.DescNode{
+													{
+														Type: uidesc.TypeText,
+														ID:   "agent-slash-command-trigger",
+														Props: map[string]any{
+															"text": "", "color": agentAccent, "fontSize": 12, "bold": true,
+															"width": 200, "shrink": 0, "minWidth": 0, "singleLine": true,
+														},
+														Bind: map[string]string{"text": "item:trigger", "color": "signal:theme.accent"},
+													},
+													{
+														Type: uidesc.TypeText,
+														ID:   "agent-slash-command-desc",
+														Props: map[string]any{
+															"text": "", "color": agentTextMuted, "fontSize": 12,
+															"flex": 1, "minWidth": 0, "singleLine": true,
+														},
+														Bind: map[string]string{"text": "item:description", "color": "signal:theme.muted"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
 }

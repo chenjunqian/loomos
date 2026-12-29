@@ -149,7 +149,13 @@ func (s *streamSink) UpdateOptions(sessionID string, options []pluginapi.AgentOp
 	}
 	st.mu.Lock()
 	st.options = append([]pluginapi.AgentOption(nil), options...)
+	if st.rec.Meta == nil {
+		st.rec.Meta = map[string]any{}
+	}
+	persistOptionsMeta(st.rec.Meta, st.options)
+	st.rec.UpdatedAt = time.Now().UTC()
 	st.mu.Unlock()
+	s.rt.persistIndex()
 	s.rt.markDirty(sessionID)
 	s.rt.flushActiveMeta()
 }

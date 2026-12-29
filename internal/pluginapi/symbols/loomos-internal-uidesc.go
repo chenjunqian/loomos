@@ -32,6 +32,7 @@ func init() {
 		"TypeSlot":      reflect.ValueOf(constant.MakeFromLiteral("\"Slot\"", token.STRING, 0)),
 		"TypeSpacer":    reflect.ValueOf(constant.MakeFromLiteral("\"Spacer\"", token.STRING, 0)),
 		"TypeText":      reflect.ValueOf(constant.MakeFromLiteral("\"Text\"", token.STRING, 0)),
+		"TypeTextArea":  reflect.ValueOf(constant.MakeFromLiteral("\"TextArea\"", token.STRING, 0)),
 		"TypeTextInput": reflect.ValueOf(constant.MakeFromLiteral("\"TextInput\"", token.STRING, 0)),
 		"Validate":      reflect.ValueOf(uidesc.Validate),
 

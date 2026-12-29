@@ -2,6 +2,7 @@ package agentrt_test
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -282,6 +283,93 @@ func TestSessionViewModesSearchAndWorkspaceAdd(t *testing.T) {
 	if !foundWorkspace {
 		t.Fatalf("workspaces = %v, missing %q", rt.Workspaces(), dirC)
 	}
+}
+
+func TestWorkspaceOrderByCreationTimeNewestFirst(t *testing.T) {
+	rt, h, store, _ := setupRuntime(t, &mockAdapter{})
+	h.EnsureSignal("shell.order_mode", "workspace")
+	h.EnsureSignal("shell.search_query", "")
+
+	workspacePaths := func(hostRef *host.Host) []string {
+		t.Helper()
+		if _, err := hostRef.ExecCommand(context.Background(), "session.view.refresh", nil); err != nil {
+			t.Fatalf("session.view.refresh: %v", err)
+		}
+		v, ok := hostRef.SignalValue("sessions.view")
+		if !ok {
+			t.Fatal("sessions.view signal missing")
+		}
+		rows, _ := v.([]any)
+		var out []string
+		for _, row := range rows {
+			m, _ := row.(map[string]any)
+			if m["is_workspace"] == true {
+				p, _ := m["path"].(string)
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	assertOrder := func(label string, got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: workspace order = %v, want %v", label, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: workspace order = %v, want %v", label, got, want)
+			}
+		}
+	}
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+
+	recA, err := rt.NewSession("A1", dirA, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, err := rt.NewSession("B1", dirB, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	rt.AddWorkspace(dirC)
+
+	want := []string{dirC, dirB, dirA}
+	assertOrder("initial", workspacePaths(h), want)
+
+	// Selecting workspace A, switching to session A1, sending a prompt, and
+	// creating a new session in A must not move workspace A ahead of B or C.
+	if _, err := h.ExecCommand(context.Background(), "workspace.select", []any{dirA}); err != nil {
+		t.Fatalf("workspace.select: %v", err)
+	}
+	assertOrder("after workspace.select A", workspacePaths(h), want)
+
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{recA.ID}); err != nil {
+		t.Fatalf("session.switch: %v", err)
+	}
+	assertOrder("after session.switch A1", workspacePaths(h), want)
+
+	if _, err := rt.SendPrompt(context.Background(), recA.ID, "hello A", nil); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	assertOrder("after SendPrompt A1", workspacePaths(h), want)
+
+	if _, err := rt.NewSession("A2", dirA, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	assertOrder("after NewSession A2", workspacePaths(h), want)
+
+	// Reloading from disk preserves newest-created-first order across
+	// persisted workspaces even though dirA has the newest session/update.
+	h2 := host.New()
+	h2.EnsureSignal("shell.order_mode", "workspace")
+	h2.EnsureSignal("shell.search_query", "")
+	rt2 := agentrt.New(h2, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt2.Close)
+	assertOrder("after reload", workspacePaths(h2), []string{dirB, dirA})
 }
 
 func TestSessionRenameCopyArchive(t *testing.T) {
@@ -658,4 +746,416 @@ func TestHandoffAndWarmPoolEviction(t *testing.T) {
 	if found == nil || found.ParentSessionID != a.ID {
 		t.Fatalf("handoff record = %+v", found)
 	}
+}
+
+func TestQueueRichEventsFreeTextInteractionAndToggles(t *testing.T) {
+	mock := &mockAdapter{}
+	mock.onSend = func(sink pluginapi.AgentStreamSink, req pluginapi.AgentPromptRequest) {
+		lines := strings.Repeat("tool output line\n", 300)
+		sink.Emit([]pluginapi.AgentEvent{
+			{Type: "session_info", SessionID: req.SessionID, Payload: map[string]any{"title": "Named by backend"}},
+			{Type: "queue", SessionID: req.SessionID, Payload: map[string]any{"steering": []any{"keep going"}, "followUp": []any{}}},
+			{Type: "tool_call", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "call-x", Payload: map[string]any{
+				"call_id": "call-x", "name": "bash", "status": "done", "output": lines,
+			}},
+			{Type: "interaction", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "i-text", Payload: map[string]any{
+				"request_id": "i-text", "kind": "input", "title": "Enter a value",
+			}},
+			{Type: "ext", SessionID: req.SessionID, Payload: map[string]any{
+				"ext_type": "ext.pi.notify", "payload": map[string]any{"message": "hello from extension"},
+			}},
+		})
+	}
+	rt, h, _, _ := setupRuntime(t, mock, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	rec, err := rt.NewSession("Original", t.TempDir(), "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SendPrompt(context.Background(), rec.ID, "hello", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+
+	// session_info renamed the session record.
+	for _, r := range rt.ListSessions() {
+		if r.ID == rec.ID && r.Title != "Named by backend" {
+			t.Fatalf("title = %q, want Named by backend", r.Title)
+		}
+	}
+	if q, _ := h.SignalValue("agent.queue"); len(q.([]any)) != 1 {
+		t.Fatalf("agent.queue = %#v", q)
+	}
+	if has, _ := h.SignalValue("agent.has_queue"); has != true {
+		t.Fatalf("agent.has_queue = %#v", has)
+	}
+	timeline, _ := h.SignalValue("agent.timeline")
+	var toolItem map[string]any
+	var interaction map[string]any
+	var extItem map[string]any
+	for _, raw := range timeline.([]any) {
+		m, _ := raw.(map[string]any)
+		switch m["kind"] {
+		case "tool_call":
+			toolItem = m
+		case "interaction":
+			interaction = m
+		case "ext":
+			extItem = m
+		}
+	}
+	if toolItem == nil || toolItem["truncated"] != true {
+		t.Fatalf("tool item = %#v", toolItem)
+	}
+	if interaction == nil || interaction["free_text"] != true || interaction["has_options"] != false {
+		t.Fatalf("interaction = %#v", interaction)
+	}
+	if extItem == nil || extItem["ext_message"] != "hello from extension" {
+		t.Fatalf("ext item = %#v", extItem)
+	}
+	if _, err := h.ExecCommand(context.Background(), "tool.toggle", []any{rec.ID, "call-x"}); err != nil {
+		t.Fatalf("tool.toggle: %v", err)
+	}
+	timeline, _ = h.SignalValue("agent.timeline")
+	for _, raw := range timeline.([]any) {
+		m, _ := raw.(map[string]any)
+		if m["kind"] == "tool_call" && m["call_id"] == "call-x" {
+			text, _ := m["output_text"].(string)
+			if m["expanded"] != true || strings.Count(text, "\n") < 100 {
+				t.Fatalf("expanded tool item = %#v", m)
+			}
+		}
+	}
+	if _, err := h.ExecCommand(context.Background(), "interaction.reply", []any{map[string]any{
+		"request_id": "i-text", "session_id": rec.ID, "text": "typed answer",
+	}}); err != nil {
+		t.Fatalf("interaction.reply: %v", err)
+	}
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if len(mock.replies) != 1 || mock.replies[0].Text != "typed answer" {
+		t.Fatalf("interaction replies = %+v", mock.replies)
+	}
+}
+
+func TestDefaultAdapterPrefersPi(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	scope := h.Scope(root, "adapter.registry")
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "loomos/model-echo", DisplayName: "Echo"}, &mockAdapter{})
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "pi", DisplayName: "Pi"}, &mockAdapter{})
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store)
+	defer rt.Close()
+	rec, err := rt.NewSession("Default", dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.AdapterID != "pi" {
+		t.Fatalf("default adapter id = %q, want pi", rec.AdapterID)
+	}
+}
+
+func TestSessionOptionsPersistAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := []pluginapi.AgentOption{
+		{ID: "model", Label: "Model", Value: "acme/alpha", Choices: []string{"acme/alpha", "acme/beta"}, ChoiceLabels: []string{"Alpha Model", "Beta Model"}, Category: "model"},
+		{ID: "thinking", Label: "Thinking", Value: "low", Choices: []string{"low", "high"}, Category: "thinking"},
+	}
+	newRuntime := func() (*agentrt.Runtime, *host.Host) {
+		root := cordis.New()
+		t.Cleanup(func() { root.Fiber().Dispose() })
+		h := host.New()
+		h.SetStateRoot(dir)
+		scope := h.Scope(root, "persist.adapter")
+		scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "mock", DisplayName: "Mock", Options: options}, &mockAdapter{})
+		rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+		t.Cleanup(rt.Close)
+		return rt, h
+	}
+
+	rt1, _ := newRuntime()
+	rec, err := rt1.NewSession("Persist options", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt1.SetOption(context.Background(), rec.ID, "model", "acme/beta"); err != nil {
+		t.Fatalf("SetOption model: %v", err)
+	}
+	if err := rt1.SetOption(context.Background(), rec.ID, "thinking", "high"); err != nil {
+		t.Fatalf("SetOption thinking: %v", err)
+	}
+	rt1.Close()
+
+	rt2, h2 := newRuntime()
+	if _, err := rt2.SwitchSession(rec.ID); err != nil {
+		t.Fatalf("SwitchSession after restart: %v", err)
+	}
+	summary, _ := h2.SignalValue("agent.model_summary")
+	if summary != "Beta Model High ^" {
+		t.Fatalf("model summary after restart = %#v, want %q", summary, "Beta Model High ^")
+	}
+	thinkingSummary, _ := h2.SignalValue("agent.thinking_summary")
+	if thinkingSummary != "High ›" {
+		t.Fatalf("thinking summary after restart = %#v", thinkingSummary)
+	}
+	opts, _ := h2.SignalValue("agent.options")
+	foundModel, foundThinking := false, false
+	for _, raw := range opts.([]any) {
+		m, _ := raw.(map[string]any)
+		if m["id"] == "model" && m["value"] == "acme/beta" {
+			foundModel = true
+		}
+		if m["id"] == "thinking" && m["value"] == "high" {
+			foundThinking = true
+		}
+	}
+	if !foundModel || !foundThinking {
+		t.Fatalf("options after restart = %#v", opts)
+	}
+	choices, _ := h2.SignalValue("agent.model_choices")
+	hasBetaLabel := false
+	for _, raw := range choices.([]any) {
+		m, _ := raw.(map[string]any)
+		if m["value"] == "acme/beta" && m["label"] == "Beta Model" && m["selected"] == true {
+			hasBetaLabel = true
+		}
+	}
+	if !hasBetaLabel {
+		t.Fatalf("model choices after restart = %#v", choices)
+	}
+}
+
+func TestActiveSessionRestoresAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRuntime := func() (*agentrt.Runtime, *host.Host) {
+		root := cordis.New()
+		t.Cleanup(func() { root.Fiber().Dispose() })
+		h := host.New()
+		h.SetStateRoot(dir)
+		scope := h.Scope(root, "active.adapter")
+		scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "mock", DisplayName: "Mock"}, &mockAdapter{})
+		rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+		t.Cleanup(rt.Close)
+		return rt, h
+	}
+
+	rt1, _ := newRuntime()
+	recA, err := rt1.NewSession("Focus A", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt1.SendPrompt(context.Background(), recA.ID, "remember me", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt1.Flush()
+	recB, err := rt1.NewSession("Focus B", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = recB
+	// Switch back to A so A is the session open on exit.
+	if _, err := rt1.SwitchSession(recA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if rt1.ActiveSessionID() != recA.ID {
+		t.Fatalf("active before restart = %q, want %q", rt1.ActiveSessionID(), recA.ID)
+	}
+	rt1.Close()
+
+	rt2, h2 := newRuntime()
+	if got := rt2.ActiveSessionID(); got != recA.ID {
+		t.Fatalf("active after restart = %q, want %q", got, recA.ID)
+	}
+	if got, _ := h2.SignalValue("agent.active.session"); got != recA.ID {
+		t.Fatalf("agent.active.session = %#v, want %q", got, recA.ID)
+	}
+	timeline, _ := h2.SignalValue("agent.timeline")
+	items, _ := timeline.([]any)
+	hasUserText := false
+	for _, raw := range items {
+		m, _ := raw.(map[string]any)
+		if m["kind"] == "text" && m["role"] == "user" && strings.Contains(fmt.Sprint(m["text"]), "remember me") {
+			hasUserText = true
+		}
+	}
+	if !hasUserText {
+		t.Fatalf("restored timeline missing user text: %#v", items)
+	}
+	view, _ := h2.SignalValue("sessions.view")
+	selectedA := false
+	for _, raw := range view.([]any) {
+		m, _ := raw.(map[string]any)
+		if m["id"] == recA.ID && m["selected"] == true {
+			selectedA = true
+		}
+		if m["id"] == recB.ID && m["selected"] == true {
+			t.Fatalf("session B still selected after restore")
+		}
+	}
+	if !selectedA {
+		t.Fatalf("restored session not selected in sidebar view: %#v", view)
+	}
+}
+
+func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
+	mock := &mockAdapter{}
+	mock.onSend = func(sink pluginapi.AgentStreamSink, req pluginapi.AgentPromptRequest) {
+		sink.Emit([]pluginapi.AgentEvent{
+			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.entry:1", Payload: map[string]any{
+				"ext_type": "ext.pi.entry",
+				"payload":  map[string]any{"entry": map[string]any{"raw_secret": "SHOULD_NOT_APPEAR"}},
+			}},
+			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.commands:1", Payload: map[string]any{
+				"ext_type": "ext.pi.commands",
+				"payload":  map[string]any{"commands": []any{map[string]any{"name": "demo-cmd", "description": "Demo"}}},
+			}},
+			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.status:1", Payload: map[string]any{
+				"ext_type": "ext.pi.status",
+				"payload":  map[string]any{"statusKey": "k", "statusText": "v"},
+			}},
+			{Type: "thought", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "thought-1", Payload: map[string]any{
+				"text": "Let me inspect the repository first.", "done": true, "duration_ms": int64(1200),
+			}},
+			{Type: "text", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "note-1", Payload: map[string]any{
+				"role": "assistant", "text": "Checking main.go now.", "done": true,
+			}},
+			{Type: "tool_call", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "call-read", Payload: map[string]any{
+				"call_id": "call-read", "name": "read", "status": "done",
+				"args":   map[string]any{"path": "main.go"},
+				"output": "package main\nfunc main() {}",
+			}},
+			{Type: "tool_call", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "call-bash", Payload: map[string]any{
+				"call_id": "call-bash", "name": "bash", "status": "done",
+				"args":   map[string]any{"command": "go test ./..."},
+				"output": "ok loomos",
+			}},
+			{Type: "text", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "final-1", Payload: map[string]any{
+				"role": "assistant", "text": "All checks passed!", "done": true,
+			}},
+			{Type: "metrics", SessionID: req.SessionID, TurnID: req.TurnID, Payload: map[string]any{
+				"model": "pi-model", "input_tokens": 10, "output_tokens": 5,
+			}},
+			{Type: "turn_done", SessionID: req.SessionID, TurnID: req.TurnID},
+		})
+	}
+	rt, h, _, _ := setupRuntime(t, mock, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	dir := h.StateRoot()
+	rec, err := rt.NewSession("Folding test", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SendPrompt(context.Background(), rec.ID, "run checks", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+
+	checkTimeline := func(label string, hostRef *host.Host, wantTurnExpanded bool) string {
+		t.Helper()
+		tl, _ := hostRef.SignalValue("agent.timeline")
+		items, _ := tl.([]any)
+		var turnKey string
+		var sawSummary, sawFinal, sawThought, sawReadTool, sawNote bool
+		for _, raw := range items {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "ext" {
+				et, _ := m["ext_type"].(string)
+				if et == "ext.pi.entry" || et == "ext.pi.commands" || et == "ext.pi.status" {
+					t.Fatalf("%s: internal ext event %q leaked into timeline: %#v", label, et, m)
+				}
+			}
+			switch m["kind"] {
+			case "turn_summary":
+				sawSummary = true
+				turnKey, _ = m["turn_key"].(string)
+				if m["is_collapsed"] != !wantTurnExpanded {
+					t.Fatalf("%s: turn_summary is_collapsed=%v, want %v", label, m["is_collapsed"], !wantTurnExpanded)
+				}
+			case "thought":
+				sawThought = true
+				if m["turn_folded"] != !wantTurnExpanded {
+					t.Fatalf("%s: thought turn_folded=%v, want %v", label, m["turn_folded"], !wantTurnExpanded)
+				}
+				if m["session_id"] != rec.ID {
+					t.Fatalf("%s: thought session_id=%v, want %q", label, m["session_id"], rec.ID)
+				}
+			case "tool_call":
+				if m["call_id"] == "call-read" {
+					sawReadTool = true
+					if m["turn_folded"] != !wantTurnExpanded {
+						t.Fatalf("%s: tool_call turn_folded=%v, want %v", label, m["turn_folded"], !wantTurnExpanded)
+					}
+					if hdr, _ := m["header_text"].(string); !strings.Contains(hdr, "read") || !strings.Contains(hdr, "main.go") {
+						t.Fatalf("%s: unexpected tool header_text=%q", label, hdr)
+					}
+				}
+			case "text":
+				if m["logical_id"] == "note-1" {
+					sawNote = true
+					if m["is_intermediate"] != true || m["turn_folded"] != !wantTurnExpanded {
+						t.Fatalf("%s: intermediate note = %#v", label, m)
+					}
+				}
+				if m["logical_id"] == "final-1" {
+					sawFinal = true
+					if m["is_intermediate"] != false || m["turn_folded"] != false {
+						t.Fatalf("%s: final text = %#v", label, m)
+					}
+				}
+			case "metrics":
+				if m["hide_inline"] != true {
+					t.Fatalf("%s: metrics block missing hide_inline=true: %#v", label, m)
+				}
+			}
+		}
+		if !sawSummary || !sawFinal || !sawThought || !sawReadTool || !sawNote {
+			t.Fatalf("%s: missing expected blocks (summary=%v final=%v thought=%v read=%v note=%v); items=%#v",
+				label, sawSummary, sawFinal, sawThought, sawReadTool, sawNote, items)
+		}
+		return turnKey
+	}
+
+	turnKey := checkTimeline("live-collapsed", h, false)
+
+	// Toggle the completed turn open and verify intermediate steps unfold.
+	if _, err := h.ExecCommand(context.Background(), "block.toggle", []any{rec.ID, turnKey}); err != nil {
+		t.Fatalf("block.toggle turn: %v", err)
+	}
+	checkTimeline("live-expanded", h, true)
+
+	// Toggle individual tool_call and thought blocks.
+	if collapsed, err := h.ExecCommand(context.Background(), "block.toggle", []any{rec.ID, "call-read"}); err != nil || collapsed != false {
+		t.Fatalf("block.toggle call-read = (%v, %v), want (false, nil)", collapsed, err)
+	}
+	if collapsed, err := h.ExecCommand(context.Background(), "block.toggle", []any{rec.ID, "thought-1"}); err != nil || collapsed != false {
+		t.Fatalf("block.toggle thought-1 = (%v, %v), want (false, nil)", collapsed, err)
+	}
+	rt.Close()
+
+	// Replay from disk: internal ext events stay filtered out and completed turn folds by default.
+	h2 := host.New()
+	h2.SetStateRoot(dir)
+	store2, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt2 := agentrt.New(h2, store2, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	defer rt2.Close()
+	if _, err := rt2.SwitchSession(rec.ID); err != nil {
+		t.Fatalf("SwitchSession replay: %v", err)
+	}
+	checkTimeline("replayed-collapsed", h2, false)
 }

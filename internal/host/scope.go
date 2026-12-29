@@ -381,6 +381,32 @@ func (a *guardedAdapter) CloseSession(ctx context.Context, sessionID string) err
 	return err
 }
 
+// AgentControl registers an optional controller for an already registered
+// adapter id. It is bound to the plugin's cordis-go lifecycle and uses the
+// same guard as the adapter callbacks.
+func (s *pluginScope) AgentControl(adapterID string, controller pluginapi.AgentController) pluginapi.Disposer {
+	if !s.active.Load() || adapterID == "" || controller == nil {
+		return noopDisposer
+	}
+	entry := &controllerEntry{adapterID: adapterID, controller: &guardedController{scope: s, controller: controller}, plugin: s.plugin}
+	h := s.host
+	if !h.addController(entry) {
+		return noopDisposer
+	}
+	return s.bindDispose(func() { h.removeController(adapterID, entry) })
+}
+
+type guardedController struct {
+	scope      *pluginScope
+	controller pluginapi.AgentController
+}
+
+func (c *guardedController) Control(ctx context.Context, sessionID string, action string, args map[string]any) (any, error) {
+	return c.scope.guard.call(ctx, "adapter control "+action, func(gctx context.Context) (any, error) {
+		return c.controller.Control(gctx, sessionID, action, args)
+	})
+}
+
 // SpawnProcess starts a host-managed subprocess whose callbacks and teardown
 // are bound to this plugin's cordis-go lifecycle.
 func (s *pluginScope) SpawnProcess(spec pluginapi.ProcessSpec) (pluginapi.ManagedProcess, error) {

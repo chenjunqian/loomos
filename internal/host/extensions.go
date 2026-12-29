@@ -71,6 +71,49 @@ func (h *Host) AgentAdapterByID(id string) (RegisteredAdapter, bool) {
 	return RegisteredAdapter{Desc: e.desc, Adapter: e.adapter, Plugin: e.plugin}, true
 }
 
+type controllerEntry struct {
+	adapterID  string
+	controller pluginapi.AgentController
+	plugin     string
+}
+
+func (h *Host) addController(entry *controllerEntry) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if entry.adapterID == "" || entry.controller == nil {
+		return false
+	}
+	if _, exists := h.controllers[entry.adapterID]; exists {
+		return false
+	}
+	h.controllers[entry.adapterID] = entry
+	return true
+}
+
+func (h *Host) removeController(adapterID string, entry *controllerEntry) bool {
+	h.mu.Lock()
+	current, exists := h.controllers[adapterID]
+	if !exists || current != entry {
+		h.mu.Unlock()
+		return false
+	}
+	delete(h.controllers, adapterID)
+	h.mu.Unlock()
+	h.logDispose("controller:" + adapterID)
+	return true
+}
+
+// AgentControllerByID returns the optional controller registered for adapterID.
+func (h *Host) AgentControllerByID(adapterID string) (pluginapi.AgentController, bool) {
+	h.mu.RLock()
+	entry, ok := h.controllers[adapterID]
+	h.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	return entry.controller, true
+}
+
 type middlewareEntry struct {
 	priority int
 	seq      uint64

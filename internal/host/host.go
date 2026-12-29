@@ -33,6 +33,7 @@ type Host struct {
 	commandMW        []*commandMiddlewareEntry
 	listeners        map[string]map[uint64]*listenerEntry
 	adapters         map[string]*adapterEntry
+	controllers      map[string]*controllerEntry
 	middlewares      []*middlewareEntry
 	storeProviders   []*storeProviderEntry
 	searchProviders  []*searchProviderEntry
@@ -56,6 +57,7 @@ func New() *Host {
 		commands:        map[string]*commandEntry{},
 		listeners:       map[string]map[uint64]*listenerEntry{},
 		adapters:        map[string]*adapterEntry{},
+		controllers:     map[string]*controllerEntry{},
 		storeProviders:  []*storeProviderEntry{},
 		searchProviders: []*searchProviderEntry{},
 		callTimeout:     5 * time.Second,

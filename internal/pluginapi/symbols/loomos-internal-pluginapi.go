@@ -22,6 +22,7 @@ func init() {
 		"AgentAdapter":           reflect.ValueOf((*pluginapi.AgentAdapter)(nil)),
 		"AgentAdapterDescriptor": reflect.ValueOf((*pluginapi.AgentAdapterDescriptor)(nil)),
 		"AgentCapabilities":      reflect.ValueOf((*pluginapi.AgentCapabilities)(nil)),
+		"AgentController":        reflect.ValueOf((*pluginapi.AgentController)(nil)),
 		"AgentEvent":             reflect.ValueOf((*pluginapi.AgentEvent)(nil)),
 		"AgentInteractionReply":  reflect.ValueOf((*pluginapi.AgentInteractionReply)(nil)),
 		"AgentMiddleware":        reflect.ValueOf((*pluginapi.AgentMiddleware)(nil)),
@@ -64,6 +65,7 @@ func init() {
 
 		// interface wrapper definitions
 		"_AgentAdapter":          reflect.ValueOf((*_loomos_internal_pluginapi_AgentAdapter)(nil)),
+		"_AgentController":       reflect.ValueOf((*_loomos_internal_pluginapi_AgentController)(nil)),
 		"_AgentStreamSink":       reflect.ValueOf((*_loomos_internal_pluginapi_AgentStreamSink)(nil)),
 		"_HostAPI":               reflect.ValueOf((*_loomos_internal_pluginapi_HostAPI)(nil)),
 		"_KVStore":               reflect.ValueOf((*_loomos_internal_pluginapi_KVStore)(nil)),
@@ -108,6 +110,16 @@ func (W _loomos_internal_pluginapi_AgentAdapter) SetOption(ctx context.Context, 
 	return W.WSetOption(ctx, sessionID, optionID, value)
 }
 
+// _loomos_internal_pluginapi_AgentController is an interface wrapper for AgentController type
+type _loomos_internal_pluginapi_AgentController struct {
+	IValue   interface{}
+	WControl func(ctx context.Context, sessionID string, action string, args map[string]any) (any, error)
+}
+
+func (W _loomos_internal_pluginapi_AgentController) Control(ctx context.Context, sessionID string, action string, args map[string]any) (any, error) {
+	return W.WControl(ctx, sessionID, action, args)
+}
+
 // _loomos_internal_pluginapi_AgentStreamSink is an interface wrapper for AgentStreamSink type
 type _loomos_internal_pluginapi_AgentStreamSink struct {
 	IValue            interface{}
@@ -138,6 +150,7 @@ func (W _loomos_internal_pluginapi_AgentStreamSink) UpdateOptions(sessionID stri
 type _loomos_internal_pluginapi_HostAPI struct {
 	IValue                 interface{}
 	WAgentAdapter          func(desc pluginapi.AgentAdapterDescriptor, adapter pluginapi.AgentAdapter) pluginapi.Disposer
+	WAgentControl          func(adapterID string, controller pluginapi.AgentController) pluginapi.Disposer
 	WAgentMiddleware       func(priority int, middleware pluginapi.AgentMiddleware) pluginapi.Disposer
 	WCommand               func(name string, handler pluginapi.CommandHandler) pluginapi.Disposer
 	WEmit                  func(event string, payload any)
@@ -157,6 +170,9 @@ type _loomos_internal_pluginapi_HostAPI struct {
 
 func (W _loomos_internal_pluginapi_HostAPI) AgentAdapter(desc pluginapi.AgentAdapterDescriptor, adapter pluginapi.AgentAdapter) pluginapi.Disposer {
 	return W.WAgentAdapter(desc, adapter)
+}
+func (W _loomos_internal_pluginapi_HostAPI) AgentControl(adapterID string, controller pluginapi.AgentController) pluginapi.Disposer {
+	return W.WAgentControl(adapterID, controller)
 }
 func (W _loomos_internal_pluginapi_HostAPI) AgentMiddleware(priority int, middleware pluginapi.AgentMiddleware) pluginapi.Disposer {
 	return W.WAgentMiddleware(priority, middleware)

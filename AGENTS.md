@@ -123,9 +123,10 @@ tools and agent capabilities should follow the plugin model.
 - `plugins/model-echo/` — deterministic `model.complete` provider and
   in-process `AgentAdapter` reference plugin.
 - `plugins/adapter-acp/` — generic ACP adapter profiles (Antigravity, Claude
-  Code, Codex, Pi bridges) over `HostAPI.SpawnProcess`.
-- `examples/loomos-adapter-pi/` — reference third-party native adapter plugin
-  for `pi --mode rpc` (installed with `loomos plugin install`).
+  Code, Codex) over `HostAPI.SpawnProcess`.
+- `plugins/adapter-pi/` — default core Pi Coding Agent adapter speaking
+  `pi --mode rpc` directly, with streaming, steering, options, extension UI
+  and optional `HostAPI.AgentControl` actions.
 
 ## Plugin model rules
 
