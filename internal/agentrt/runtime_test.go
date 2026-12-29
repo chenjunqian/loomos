@@ -1015,17 +1015,20 @@ func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
 	mock := &mockAdapter{}
 	mock.onSend = func(sink pluginapi.AgentStreamSink, req pluginapi.AgentPromptRequest) {
 		sink.Emit([]pluginapi.AgentEvent{
-			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.entry:1", Payload: map[string]any{
-				"ext_type": "ext.pi.entry",
+			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.hidden:1", Payload: map[string]any{
+				"ext_type": "ext.internal.entry",
+				"hidden":   true,
 				"payload":  map[string]any{"entry": map[string]any{"raw_secret": "SHOULD_NOT_APPEAR"}},
 			}},
-			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.commands:1", Payload: map[string]any{
-				"ext_type": "ext.pi.commands",
-				"payload":  map[string]any{"commands": []any{map[string]any{"name": "demo-cmd", "description": "Demo"}}},
+			{Type: "commands", SessionID: req.SessionID, TurnID: req.TurnID, Payload: map[string]any{
+				"commands": []any{map[string]any{"trigger": "/demo-cmd", "name": "demo-cmd", "description": "Demo"}},
 			}},
-			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.status:1", Payload: map[string]any{
-				"ext_type": "ext.pi.status",
-				"payload":  map[string]any{"statusKey": "k", "statusText": "v"},
+			{Type: "session_tree", SessionID: req.SessionID, TurnID: req.TurnID, Payload: map[string]any{
+				"tree": map[string]any{"root": "n1"},
+			}},
+			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.hidden:2", Payload: map[string]any{
+				"ext_type": "ext.internal.status",
+				"payload":  map[string]any{"hidden": true, "statusKey": "k", "statusText": "v"},
 			}},
 			{Type: "thought", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "thought-1", Payload: map[string]any{
 				"text": "Let me inspect the repository first.", "done": true, "duration_ms": int64(1200),
@@ -1045,6 +1048,11 @@ func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
 			}},
 			{Type: "text", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "final-1", Payload: map[string]any{
 				"role": "assistant", "text": "All checks passed!", "done": true,
+			}},
+			{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext-post", Payload: map[string]any{
+				"ext_type": "ext.custom.notice",
+				"title":    "Post-answer notice",
+				"detail":   "completed",
 			}},
 			{Type: "metrics", SessionID: req.SessionID, TurnID: req.TurnID, Payload: map[string]any{
 				"model": "pi-model", "input_tokens": 10, "output_tokens": 5,
@@ -1068,24 +1076,38 @@ func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
 		tl, _ := hostRef.SignalValue("agent.timeline")
 		items, _ := tl.([]any)
 		var turnKey string
-		var sawSummary, sawFinal, sawThought, sawReadTool, sawNote bool
-		for _, raw := range items {
+		var sawSummary, sawFinal, sawThought, sawReadTool, sawNote, sawPostExt bool
+		summaryIdx, maxDetailIdx, finalIdx := -1, -1, -1
+		for i, raw := range items {
 			m, _ := raw.(map[string]any)
 			if m["kind"] == "ext" {
 				et, _ := m["ext_type"].(string)
-				if et == "ext.pi.entry" || et == "ext.pi.commands" || et == "ext.pi.status" {
-					t.Fatalf("%s: internal ext event %q leaked into timeline: %#v", label, et, m)
+				if et == "ext.internal.entry" || et == "ext.internal.status" {
+					t.Fatalf("%s: hidden ext event %q leaked into timeline: %#v", label, et, m)
+				}
+				if i > maxDetailIdx {
+					maxDetailIdx = i
+				}
+				if m["block_id"] == "ext-post" {
+					sawPostExt = true
+					if m["turn_folded"] != !wantTurnExpanded {
+						t.Fatalf("%s: ext-post turn_folded=%v, want %v", label, m["turn_folded"], !wantTurnExpanded)
+					}
 				}
 			}
 			switch m["kind"] {
 			case "turn_summary":
 				sawSummary = true
+				summaryIdx = i
 				turnKey, _ = m["turn_key"].(string)
 				if m["is_collapsed"] != !wantTurnExpanded {
 					t.Fatalf("%s: turn_summary is_collapsed=%v, want %v", label, m["is_collapsed"], !wantTurnExpanded)
 				}
 			case "thought":
 				sawThought = true
+				if i > maxDetailIdx {
+					maxDetailIdx = i
+				}
 				if m["turn_folded"] != !wantTurnExpanded {
 					t.Fatalf("%s: thought turn_folded=%v, want %v", label, m["turn_folded"], !wantTurnExpanded)
 				}
@@ -1093,6 +1115,9 @@ func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
 					t.Fatalf("%s: thought session_id=%v, want %q", label, m["session_id"], rec.ID)
 				}
 			case "tool_call":
+				if i > maxDetailIdx {
+					maxDetailIdx = i
+				}
 				if m["call_id"] == "call-read" {
 					sawReadTool = true
 					if m["turn_folded"] != !wantTurnExpanded {
@@ -1105,12 +1130,16 @@ func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
 			case "text":
 				if m["logical_id"] == "note-1" {
 					sawNote = true
+					if i > maxDetailIdx {
+						maxDetailIdx = i
+					}
 					if m["is_intermediate"] != true || m["turn_folded"] != !wantTurnExpanded {
 						t.Fatalf("%s: intermediate note = %#v", label, m)
 					}
 				}
 				if m["logical_id"] == "final-1" {
 					sawFinal = true
+					finalIdx = i
 					if m["is_intermediate"] != false || m["turn_folded"] != false {
 						t.Fatalf("%s: final text = %#v", label, m)
 					}
@@ -1121,14 +1150,28 @@ func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
 				}
 			}
 		}
-		if !sawSummary || !sawFinal || !sawThought || !sawReadTool || !sawNote {
-			t.Fatalf("%s: missing expected blocks (summary=%v final=%v thought=%v read=%v note=%v); items=%#v",
-				label, sawSummary, sawFinal, sawThought, sawReadTool, sawNote, items)
+		if !sawSummary || !sawFinal || !sawThought || !sawReadTool || !sawNote || !sawPostExt {
+			t.Fatalf("%s: missing expected blocks (summary=%v final=%v thought=%v read=%v note=%v postExt=%v); items=%#v",
+				label, sawSummary, sawFinal, sawThought, sawReadTool, sawNote, sawPostExt, items)
+		}
+		if !(summaryIdx >= 0 && maxDetailIdx > summaryIdx && finalIdx > maxDetailIdx) {
+			t.Fatalf("%s: invalid turn item order (summaryIdx=%d maxDetailIdx=%d finalIdx=%d); items=%#v",
+				label, summaryIdx, maxDetailIdx, finalIdx, items)
 		}
 		return turnKey
 	}
 
 	turnKey := checkTimeline("live-collapsed", h, false)
+	cmds, _ := h.SignalValue("agent.slash_commands")
+	foundDemo := false
+	for _, raw := range cmds.([]any) {
+		if m, ok := raw.(map[string]any); ok && m["trigger"] == "/demo-cmd" {
+			foundDemo = true
+		}
+	}
+	if !foundDemo {
+		t.Fatalf("generic commands event did not populate agent.slash_commands: %#v", cmds)
+	}
 
 	// Toggle the completed turn open and verify intermediate steps unfold.
 	if _, err := h.ExecCommand(context.Background(), "block.toggle", []any{rec.ID, turnKey}); err != nil {

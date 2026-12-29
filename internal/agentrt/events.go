@@ -22,7 +22,7 @@ func isImmediateEvent(t string) bool {
 	switch normalizeEventType(t) {
 	case "interaction", "interaction_request", "interaction_update", "interaction_resolved",
 		"plan", "metrics", "status", "error", "ext", "turn_done", "tool_call", "tool_call_update", "tool_output",
-		"queue", "session_info":
+		"queue", "session_info", "commands", "editor_text", "session_tree":
 		return true
 	}
 	return false
@@ -380,6 +380,19 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent, li
 		if msg := payloadString(p, "state"); msg != "" && msg != "error" {
 			// keep error status
 		}
+	case "commands":
+		st.slashCommands = mergeSlashCommands(p["commands"])
+		return nil
+	case "editor_text":
+		if live && r.host != nil {
+			if text := payloadString(p, "text"); text != "" {
+				r.host.SetSignalValueIfExists("agent.draft", text)
+			}
+		}
+		return nil
+	case "session_tree":
+		st.tree = p["tree"]
+		return nil
 	case "ext":
 		extType := payloadString(p, "ext_type", "extType", "type")
 		if extType == "" {
@@ -396,29 +409,10 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent, li
 		} else {
 			payload = p
 		}
-		switch extType {
-		case "ext.pi.commands":
-			if pm, ok := payload.(map[string]any); ok {
-				st.slashCommands = mergeSlashCommands(pm["commands"])
-			}
+		if payloadBool(p, "hidden") {
 			return nil
-		case "ext.pi.editor_text":
-			if live && r.host != nil {
-				if pm, ok := payload.(map[string]any); ok {
-					if text, ok := pm["text"].(string); ok && text != "" {
-						r.host.SetSignalValueIfExists("agent.draft", text)
-					}
-				}
-			}
-			return nil
-		case "ext.pi.tree":
-			if pm, ok := payload.(map[string]any); ok {
-				st.tree = pm["tree"]
-			}
-			return nil
-		case "ext.pi.entry", "ext.pi.status", "ext.pi.widget", "ext.pi.title",
-			"ext.pi.clear_queue", "ext.pi.get_entries", "ext.pi.get_tree",
-			"ext.pi.get_fork_messages", "ext.pi.get_last_assistant_text":
+		}
+		if pm, ok := payload.(map[string]any); ok && payloadBool(pm, "hidden") {
 			return nil
 		}
 		blockID := ev.BlockID

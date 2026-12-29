@@ -1889,7 +1889,7 @@ func slashMenu() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type: uidesc.TypeShow,
 		ID:   "agent-slash-menu-show",
-		Bind: map[string]string{"when": "and:prefix:signal:agent.draft=/|nospace:signal:agent.draft|not:eq:signal:agent.draft=signal:agent.slash_dismissed_draft|fuzzyfilter:signal:agent.slash_commands,trigger,signal:agent.draft"},
+		Bind: map[string]string{"when": "and:prefix:signal:agent.draft=/|nospace:signal:agent.draft|not:eq:signal:agent.draft=signal:agent.slash_dismissed_draft|fuzzyfilter:signal:agent.slash_commands,search_name,trigger,signal:agent.draft"},
 		Children: []uidesc.DescNode{
 			{
 				Type: uidesc.TypeColumn,
@@ -1919,7 +1919,7 @@ func slashMenu() uidesc.DescNode {
 									{
 										Type: uidesc.TypeFor,
 										ID:   "agent-slash-commands",
-										Bind: map[string]string{"items": "fuzzyfilter:signal:agent.slash_commands,trigger,signal:agent.draft"},
+										Bind: map[string]string{"items": "fuzzyfilter:signal:agent.slash_commands,search_name,trigger,signal:agent.draft"},
 										Children: []uidesc.DescNode{
 											{
 												Type: uidesc.TypeButton,

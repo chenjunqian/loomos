@@ -1367,13 +1367,13 @@ func TestChatHistoryPiStyleFoldingAndExpand(t *testing.T) {
 			capturedSink = sink
 			capturedTurn = req.TurnID
 			sink.Emit([]pluginapi.AgentEvent{
-				{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.entry:raw", Payload: map[string]any{
-					"ext_type": "ext.pi.entry",
+				{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.hidden:raw", Payload: map[string]any{
+					"ext_type": "ext.internal.entry",
+					"hidden":   true,
 					"payload":  map[string]any{"entry": map[string]any{"raw_json_leak": "RAW_SESSION_JSON"}},
 				}},
-				{Type: "ext", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "ext.pi.commands:raw", Payload: map[string]any{
-					"ext_type": "ext.pi.commands",
-					"payload":  map[string]any{"commands": []any{map[string]any{"name": "demo", "description": "Demo"}}},
+				{Type: "commands", SessionID: req.SessionID, TurnID: req.TurnID, Payload: map[string]any{
+					"commands": []any{map[string]any{"trigger": "/demo", "name": "demo", "description": "Demo"}},
 				}},
 				{Type: "thought", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: "thought-1", Payload: map[string]any{
 					"text": "Need to inspect main.go carefully.", "done": true, "duration_ms": int64(1500),
@@ -1430,8 +1430,8 @@ func TestChatHistoryPiStyleFoldingAndExpand(t *testing.T) {
 		}
 		return false
 	}
-	if tt.HasText("RAW_SESSION_JSON") || tt.HasText("ext.pi.entry") || tt.HasText("ext.pi.commands") {
-		t.Fatalf("raw internal ext JSON leaked into chat UI; texts=%q", tt.Texts())
+	if tt.HasText("RAW_SESSION_JSON") || tt.HasText("ext.internal.entry") {
+		t.Fatalf("raw hidden ext JSON leaked into chat UI; texts=%q", tt.Texts())
 	}
 	if hasExactText("Need to inspect main.go carefully.") {
 		t.Fatalf("thought body visible before click; texts=%q", tt.Texts())
@@ -1459,15 +1459,20 @@ func TestChatHistoryPiStyleFoldingAndExpand(t *testing.T) {
 		{Type: "text", SessionID: rec.ID, TurnID: capturedTurn, BlockID: "final-1", Payload: map[string]any{
 			"role": "assistant", "text": "All checks passed!", "done": true,
 		}},
+		{Type: "ext", SessionID: rec.ID, TurnID: capturedTurn, BlockID: "ext-post", Payload: map[string]any{
+			"ext_type": "ext.custom.notice",
+			"title":    "Post-answer event",
+			"detail":   "done",
+		}},
 		{Type: "turn_done", SessionID: rec.ID, TurnID: capturedTurn},
 	})
 	rt.Flush()
 
-	const summaryHeader = "▸ 1 thought · 2 tools · 1 note"
+	const summaryHeader = "▸ 1 thought · 2 tools · 1 note · 1 event"
 	waitFor(t, tt, func() bool {
 		return tt.HasText("All checks passed!") && tt.HasText(summaryHeader)
 	})
-	if tt.HasText("Inspecting main.go first.") || tt.HasText("▸ ✓ read main.go (2 lines)") || tt.HasText("▸ ✓ bash go test ./... (1 lines)") {
+	if tt.HasText("Inspecting main.go first.") || tt.HasText("▸ ✓ read main.go (2 lines)") || tt.HasText("▸ ✓ bash go test ./... (1 lines)") || tt.HasText("▸ Post-answer event") {
 		t.Fatalf("intermediate steps still visible after turn completed; texts=%q", tt.Texts())
 	}
 
@@ -1476,9 +1481,10 @@ func TestChatHistoryPiStyleFoldingAndExpand(t *testing.T) {
 		t.Fatalf("expand turn summary: %v", err)
 	}
 	waitFor(t, tt, func() bool {
-		return tt.HasText("▾ Hide details · 1 thought · 2 tools · 1 note") &&
+		return tt.HasText("▾ Hide details · 1 thought · 2 tools · 1 note · 1 event") &&
 			tt.HasText("Inspecting main.go first.") &&
-			tt.HasText("▸ ✓ read main.go (2 lines)")
+			tt.HasText("▸ ✓ read main.go (2 lines)") &&
+			tt.HasText("▸ Post-answer event")
 	})
 
 	// Click the thought header to expand full thinking text.
@@ -1507,12 +1513,13 @@ func TestChatHistoryPiStyleFoldingAndExpand(t *testing.T) {
 		}
 		return r
 	}
-	summaryRect := findRect("▾ Hide details · 1 thought · 2 tools · 1 note")
+	summaryRect := findRect("▾ Hide details · 1 thought · 2 tools · 1 note · 1 event")
 	thoughtHeaderRect := findRect("▾ Thought (1.5s)")
 	thoughtBodyRect := findRect("Need to inspect main.go carefully.")
 	noteRect := findRect("Inspecting main.go first.")
 	readHeaderRect := findRect("▾ ✓ read main.go (2 lines)")
 	readOutputRect := findRect("package main\nfunc main() {}")
+	postExtRect := findRect("▸ Post-answer event")
 	finalRect := findRect("All checks passed!")
 
 	ordered := []struct {
@@ -1525,6 +1532,7 @@ func TestChatHistoryPiStyleFoldingAndExpand(t *testing.T) {
 		{"note", noteRect},
 		{"readHeader", readHeaderRect},
 		{"readOutput", readOutputRect},
+		{"postExt", postExtRect},
 		{"final", finalRect},
 	}
 	for i := 0; i+1 < len(ordered); i++ {
@@ -1631,10 +1639,11 @@ func TestSlashCommandFuzzyMatchingLikePi(t *testing.T) {
 	h.Navigate("agent")
 	cmds := []any{
 		map[string]any{"trigger": "/clear", "label": "/clear", "description": "Clear transcript"},
-		map[string]any{"trigger": "/skill:agents-sdk", "label": "/skill:agents-sdk", "description": "Agents SDK"},
-		map[string]any{"trigger": "/skill:cloudflare", "label": "/skill:cloudflare", "description": "Cloudflare platform"},
-		map[string]any{"trigger": "/skill:cloudflare-email", "label": "/skill:cloudflare-email", "description": "Cloudflare email"},
-		map[string]any{"trigger": "/skill:cf-cli", "label": "/skill:cf-cli", "description": "Cloudflare CLI"},
+		map[string]any{"trigger": "/skill:agents-sdk", "search_name": "agents-sdk", "label": "/skill:agents-sdk", "description": "Agents SDK"},
+		map[string]any{"trigger": "/skill:cloudflare", "search_name": "cloudflare", "label": "/skill:cloudflare", "description": "Cloudflare platform"},
+		map[string]any{"trigger": "/skill:cloudflare-email", "search_name": "cloudflare-email", "label": "/skill:cloudflare-email", "description": "Cloudflare email"},
+		map[string]any{"trigger": "/skill:cf-cli", "search_name": "cf-cli", "label": "/skill:cf-cli", "description": "Cloudflare CLI"},
+		map[string]any{"trigger": "/workflow:deploy", "search_name": "deploy", "label": "/workflow:deploy", "description": "Deploy workflow"},
 	}
 	if err := h.SetSignalValue("agent.slash_commands", cmds); err != nil {
 		t.Fatal(err)
@@ -1679,7 +1688,14 @@ func TestSlashCommandFuzzyMatchingLikePi(t *testing.T) {
 		return tt.HasText("/skill:cloudflare") && tt.HasText("/skill:cloudflare-email") && !tt.HasText("/skill:agents-sdk")
 	})
 
-	// 4. Query with zero matches hides the popup completely.
+	// 4. Generic search_name alias works for any non-skill adapter command.
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("/dep")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("/workflow:deploy") && !tt.HasText("/skill:cloudflare")
+	})
+
+	// 5. Query with zero matches hides the popup completely.
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("/zzzznomatch")
 	waitFor(t, tt, func() bool {

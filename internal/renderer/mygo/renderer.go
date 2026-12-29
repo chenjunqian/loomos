@@ -893,13 +893,21 @@ func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
 		return false, resolved
 	}
 	if strings.HasPrefix(expr, "fuzzyfilter:") {
-		parts := strings.SplitN(strings.TrimPrefix(expr, "fuzzyfilter:"), ",", 3)
-		if len(parts) != 3 {
+		parts := strings.Split(strings.TrimPrefix(expr, "fuzzyfilter:"), ",")
+		var itemsExpr, primaryField, fallbackField, queryExpr string
+		switch len(parts) {
+		case 3:
+			itemsExpr = strings.TrimSpace(parts[0])
+			primaryField = strings.TrimSpace(parts[1])
+			queryExpr = strings.TrimSpace(parts[2])
+		case 4:
+			itemsExpr = strings.TrimSpace(parts[0])
+			primaryField = strings.TrimSpace(parts[1])
+			fallbackField = strings.TrimSpace(parts[2])
+			queryExpr = strings.TrimSpace(parts[3])
+		default:
 			return nil, false
 		}
-		itemsExpr := strings.TrimSpace(parts[0])
-		field := strings.TrimSpace(parts[1])
-		queryExpr := strings.TrimSpace(parts[2])
 		itemsVal, ok := r.resolveBinding(itemsExpr, bc)
 		if !ok {
 			return []any{}, true
@@ -913,7 +921,7 @@ func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
 				queryStr = ""
 			}
 		}
-		return fuzzyFilterItems(items, field, queryStr), true
+		return fuzzyFilterItems(items, primaryField, fallbackField, queryStr), true
 	}
 	if strings.HasPrefix(expr, "signal:") {
 		if r.host == nil {

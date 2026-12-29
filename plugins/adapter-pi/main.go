@@ -745,12 +745,23 @@ func (a *piAdapter) handleMessage(sess *piSession, msg map[string]any) {
 			Payload: map[string]any{"title": title, "name": title},
 		})
 	case "compaction_start":
+		title := "Compaction start"
+		if reason := stringValue(msg["reason"]); reason != "" {
+			title += " (" + reason + ")"
+		}
 		a.emitExt(sess, "ext.pi.compaction", map[string]any{
+			"title":  title,
 			"phase":  "start",
 			"reason": msg["reason"],
 		})
 	case "compaction_end":
+		title := "Compaction end"
+		if reason := stringValue(msg["reason"]); reason != "" {
+			title += " (" + reason + ")"
+		}
 		a.emitExt(sess, "ext.pi.compaction", map[string]any{
+			"title":        title,
+			"detail":       stringValue(msg["errorMessage"]),
 			"phase":        "end",
 			"reason":       msg["reason"],
 			"result":       msg["result"],
@@ -764,7 +775,15 @@ func (a *piAdapter) handleMessage(sess *piSession, msg map[string]any) {
 	case "auto_retry_start", "auto_retry_end",
 		"summarization_retry_scheduled", "summarization_retry_attempt_start",
 		"summarization_retry_finished":
+		title := strings.ReplaceAll(typ, "_", " ")
+		attempt, hasAttempt := intFromAny(msg["attempt"])
+		maxAttempts, hasMax := intFromAny(msg["maxAttempts"])
+		if hasAttempt && hasMax {
+			title = fmt.Sprintf("%s (%d/%d)", title, attempt, maxAttempts)
+		}
 		a.emitExt(sess, "ext.pi.retry", map[string]any{
+			"title":   title,
+			"detail":  firstString(msg, "errorMessage", "finalError", "reason"),
 			"event":   typ,
 			"attempt": msg["attempt"], "maxAttempts": msg["maxAttempts"],
 			"delayMs": msg["delayMs"], "errorMessage": msg["errorMessage"],
@@ -1067,25 +1086,39 @@ func (a *piAdapter) handleExtensionUI(sess *piSession, msg map[string]any) {
 			},
 		})
 	case "notify":
+		message := stringValue(msg["message"])
+		title := message
+		if title == "" {
+			title = "Notification"
+		}
 		a.emitExt(sess, "ext.pi.notify", map[string]any{
-			"message":    stringValue(msg["message"]),
+			"title":      title,
+			"message":    message,
 			"notifyType": firstString(msg, "notifyType", "notify_type"),
 		})
 	case "setStatus":
 		a.emitExtKey(sess, "ext.pi.status", "ext.pi.status:"+firstString(msg, "statusKey"), map[string]any{
+			"hidden":     true,
 			"statusKey":  stringValue(msg["statusKey"]),
 			"statusText": stringValue(msg["statusText"]),
 		})
 	case "setWidget":
 		a.emitExtKey(sess, "ext.pi.widget", "ext.pi.widget:"+firstString(msg, "widgetKey"), map[string]any{
+			"hidden":          true,
 			"widgetKey":       stringValue(msg["widgetKey"]),
 			"widgetLines":     msg["widgetLines"],
 			"widgetPlacement": msg["widgetPlacement"],
 		})
 	case "setTitle":
-		a.emitExtKey(sess, "ext.pi.title", "ext.pi.title", map[string]any{"title": stringValue(msg["title"])})
+		a.emitExtKey(sess, "ext.pi.title", "ext.pi.title", map[string]any{
+			"hidden": true,
+			"title":  stringValue(msg["title"]),
+		})
 	case "set_editor_text":
-		a.emitExtKey(sess, "ext.pi.editor_text", "ext.pi.editor_text", map[string]any{"text": stringValue(msg["text"])})
+		a.emit(sess, pluginapi.AgentEvent{
+			Type:    "editor_text",
+			Payload: map[string]any{"text": stringValue(msg["text"])},
+		})
 	}
 }
 
@@ -1214,17 +1247,47 @@ func (a *piAdapter) handleResponse(sess *piSession, msg map[string]any) {
 	case "get_thinking_level":
 		// not a pi command, kept for forward compatibility
 	case "get_commands":
-		a.emitExt(sess, "ext.pi.commands", map[string]any{"commands": commandsFromData(data)})
+		a.emit(sess, pluginapi.AgentEvent{
+			Type:    "commands",
+			TurnID:  turnID,
+			Payload: map[string]any{"commands": commandsFromData(data)},
+		})
 	case "get_session_stats":
 		a.applyStats(sess, turnID, data)
-	case "fork", "clone":
-		a.emitExt(sess, "ext.pi."+command, data)
+	case "fork":
+		a.emitExt(sess, "ext.pi.fork", withExtTitleDetail(data, "Session forked", ""))
 		a.request(sess, "get_state", map[string]any{"type": "get_state"})
-	case "compact", "get_tree", "get_fork_messages", "get_entries",
-		"get_last_assistant_text", "export_html":
-		a.emitExt(sess, "ext.pi."+command, data)
+	case "clone":
+		a.emitExt(sess, "ext.pi.clone", withExtTitleDetail(data, "Session cloned", ""))
+		a.request(sess, "get_state", map[string]any{"type": "get_state"})
+	case "compact":
+		title := "Context compacted"
+		detail := ""
+		if data != nil {
+			before, hasBefore := intFromAny(data["tokensBefore"])
+			after, hasAfter := intFromAny(data["estimatedTokensAfter"])
+			if hasBefore && hasAfter {
+				title = fmt.Sprintf("Context compacted (%d → %d tokens)", before, after)
+			}
+			detail = stringValue(data["summary"])
+		}
+		a.emitExt(sess, "ext.pi.compact", withExtTitleDetail(data, title, detail))
+	case "get_tree":
+		a.emit(sess, pluginapi.AgentEvent{
+			Type:    "session_tree",
+			TurnID:  turnID,
+			Payload: map[string]any{"tree": data},
+		})
+	case "get_fork_messages", "get_entries", "get_last_assistant_text":
+		a.emitExt(sess, "ext.pi."+command, withHiddenFlag(data))
+	case "export_html":
+		detail := ""
+		if data != nil {
+			detail = firstString(data, "outputPath", "path")
+		}
+		a.emitExt(sess, "ext.pi.export_html", withExtTitleDetail(data, "Exported HTML", detail))
 	case "clear_queue":
-		a.emitExt(sess, "ext.pi.clear_queue", data)
+		a.emitExt(sess, "ext.pi.clear_queue", withHiddenFlag(data))
 		a.emit(sess, pluginapi.AgentEvent{
 			Type:    "queue",
 			TurnID:  turnID,
@@ -1394,14 +1457,39 @@ func commandsFromData(data map[string]any) []any {
 		if !strings.HasPrefix(trigger, "/") {
 			trigger = "/" + trigger
 		}
+		searchName := strings.TrimPrefix(name, "skill:")
 		out = append(out, map[string]any{
 			"trigger":     trigger,
 			"name":        name,
+			"search_name": searchName,
 			"label":       trigger,
 			"description": firstString(m, "description"),
 			"source":      firstString(m, "source", "source_type"),
 		})
 	}
+	return out
+}
+
+func withExtTitleDetail(src map[string]any, title, detail string) map[string]any {
+	out := make(map[string]any, len(src)+2)
+	for k, v := range src {
+		out[k] = v
+	}
+	if title != "" {
+		out["title"] = title
+	}
+	if detail != "" {
+		out["detail"] = detail
+	}
+	return out
+}
+
+func withHiddenFlag(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src)+1)
+	for k, v := range src {
+		out[k] = v
+	}
+	out["hidden"] = true
 	return out
 }
 

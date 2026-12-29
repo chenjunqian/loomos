@@ -218,11 +218,12 @@ func scoreFuzzyTokens(tokens []string, text string) (bool, float64) {
 	return true, total
 }
 
-// fuzzyFilterItems filters and ranks items by Pi Coding Agent's two-pass slash
-// command rule:
-//  1. Match against bare command name (stripping leading "/" and "skill:").
-//  2. Fall back to matching the full "skill:" name for items not matched in (1).
-func fuzzyFilterItems(items []any, field, rawQuery string) []any {
+// fuzzyFilterItems filters and ranks items using two-pass fuzzy matching:
+//  1. Match against primaryField (falling back to fallbackField when primary is
+//     empty). Leading "/" is stripped from both query and field values.
+//  2. When fallbackField is set, append items not matched in (1) whose
+//     fallbackField value matches.
+func fuzzyFilterItems(items []any, primaryField, fallbackField, rawQuery string) []any {
 	if len(items) == 0 {
 		return []any{}
 	}
@@ -235,48 +236,59 @@ func fuzzyFilterItems(items []any, field, rawQuery string) []any {
 		return items
 	}
 
-	names := make([]string, len(items))
+	fieldVal := func(item any, field string) string {
+		if field == "" {
+			return ""
+		}
+		if v, ok := lookupField(item, field); ok {
+			return strings.TrimPrefix(strings.TrimSpace(stringify(v)), "/")
+		}
+		return ""
+	}
+
+	primaries := make([]string, len(items))
+	fallbacks := make([]string, len(items))
 	matched := make([]bool, len(items))
-	bareMatches := make([]fuzzyCandidate, 0, len(items))
+	primaryMatches := make([]fuzzyCandidate, 0, len(items))
 	for i, item := range items {
-		var raw any = item
-		if field != "" {
-			if v, ok := lookupField(item, field); ok {
-				raw = v
-			} else {
-				raw = ""
+		fallback := fieldVal(item, fallbackField)
+		primary := fieldVal(item, primaryField)
+		if primaryField == "" {
+			primary = strings.TrimPrefix(strings.TrimSpace(stringify(item)), "/")
+		} else if primary == "" {
+			primary = fallback
+		}
+		primaries[i] = primary
+		fallbacks[i] = fallback
+		if ok, score := scoreFuzzyTokens(tokens, primary); ok {
+			matched[i] = true
+			primaryMatches = append(primaryMatches, fuzzyCandidate{item: item, score: score})
+		}
+	}
+	sort.SliceStable(primaryMatches, func(i, j int) bool {
+		return primaryMatches[i].score < primaryMatches[j].score
+	})
+
+	fallbackMatches := make([]fuzzyCandidate, 0)
+	if fallbackField != "" {
+		for i, item := range items {
+			if matched[i] || fallbacks[i] == "" || fallbacks[i] == primaries[i] {
+				continue
+			}
+			if ok, score := scoreFuzzyTokens(tokens, fallbacks[i]); ok {
+				fallbackMatches = append(fallbackMatches, fuzzyCandidate{item: item, score: score})
 			}
 		}
-		name := strings.TrimPrefix(stringify(raw), "/")
-		names[i] = name
-		bare := strings.TrimPrefix(name, "skill:")
-		if ok, score := scoreFuzzyTokens(tokens, bare); ok {
-			matched[i] = true
-			bareMatches = append(bareMatches, fuzzyCandidate{item: item, score: score})
-		}
+		sort.SliceStable(fallbackMatches, func(i, j int) bool {
+			return fallbackMatches[i].score < fallbackMatches[j].score
+		})
 	}
-	sort.SliceStable(bareMatches, func(i, j int) bool {
-		return bareMatches[i].score < bareMatches[j].score
-	})
 
-	fullMatches := make([]fuzzyCandidate, 0)
-	for i, item := range items {
-		if matched[i] || !strings.HasPrefix(names[i], "skill:") {
-			continue
-		}
-		if ok, score := scoreFuzzyTokens(tokens, names[i]); ok {
-			fullMatches = append(fullMatches, fuzzyCandidate{item: item, score: score})
-		}
-	}
-	sort.SliceStable(fullMatches, func(i, j int) bool {
-		return fullMatches[i].score < fullMatches[j].score
-	})
-
-	out := make([]any, 0, len(bareMatches)+len(fullMatches))
-	for _, c := range bareMatches {
+	out := make([]any, 0, len(primaryMatches)+len(fallbackMatches))
+	for _, c := range primaryMatches {
 		out = append(out, c.item)
 	}
-	for _, c := range fullMatches {
+	for _, c := range fallbackMatches {
 		out = append(out, c.item)
 	}
 	return out

@@ -436,11 +436,17 @@ func (r *Runtime) projectTurnsLocked(st *sessionState) [][]map[string]any {
 			"turn_folded":     false,
 		})
 
+		var detailItems []map[string]any
+		var finalItems []map[string]any
 		for i := startIdx; i < len(turnBlocks); i++ {
 			b := turnBlocks[i]
 			projected := projectBlock(st, b)
 			keepVisible := i == finalTextIdx || b.kind == "error" || (b.kind == "interaction" && isPendingInteraction(b))
-			if !keepVisible && b.kind != "metrics" {
+			if keepVisible {
+				finalItems = append(finalItems, projected...)
+				continue
+			}
+			if b.kind != "metrics" {
 				for _, m := range projected {
 					if b.kind == "text" && b.role != "user" {
 						m["is_intermediate"] = true
@@ -448,8 +454,10 @@ func (r *Runtime) projectTurnsLocked(st *sessionState) [][]map[string]any {
 					m["turn_folded"] = !expanded
 				}
 			}
-			items = append(items, projected...)
+			detailItems = append(detailItems, projected...)
 		}
+		items = append(items, detailItems...)
+		items = append(items, finalItems...)
 		out = append(out, items)
 	}
 	return out
@@ -895,67 +903,15 @@ func firstMapString(m map[string]any, keys ...string) string {
 
 func extTitleAndDetail(extType string, payload any) (string, string) {
 	m, isMap := payload.(map[string]any)
-	switch extType {
-	case "ext.pi.notify":
-		msg := extMessage(payload)
-		if msg != "" {
-			return msg, ""
-		}
-		return "Notification", ""
-	case "ext.pi.compact":
-		if isMap {
-			before, hasBefore := payloadInt64(m, "tokensBefore")
-			after, hasAfter := payloadInt64(m, "estimatedTokensAfter")
-			summary := firstMapString(m, "summary")
-			title := "Context compacted"
-			if hasBefore && hasAfter {
-				title = fmt.Sprintf("Context compacted (%d → %d tokens)", before, after)
+	if isMap {
+		title := firstMapString(m, "title", "message", "statusText", "text")
+		detail := firstMapString(m, "detail", "summary", "errorMessage", "error", "body")
+		if title != "" {
+			if detail == title {
+				detail = ""
 			}
-			return title, summary
-		}
-		return "Context compacted", ""
-	case "ext.pi.compaction":
-		if isMap {
-			phase := firstMapString(m, "phase")
-			reason := firstMapString(m, "reason")
-			errMsg := firstMapString(m, "errorMessage")
-			title := "Compaction"
-			if phase != "" {
-				title = "Compaction " + phase
-			}
-			if reason != "" {
-				title += " (" + reason + ")"
-			}
-			return title, errMsg
-		}
-		return "Compaction", ""
-	case "ext.pi.retry":
-		if isMap {
-			event := firstMapString(m, "event")
-			attempt, hasAttempt := payloadInt64(m, "attempt")
-			maxAttempts, hasMax := payloadInt64(m, "maxAttempts")
-			title := "Retrying"
-			if event != "" {
-				title = strings.ReplaceAll(event, "_", " ")
-			}
-			if hasAttempt && hasMax {
-				title = fmt.Sprintf("%s (%d/%d)", title, attempt, maxAttempts)
-			}
-			detail := firstMapString(m, "errorMessage", "finalError", "reason")
 			return title, detail
 		}
-		return "Retry", ""
-	case "ext.pi.fork":
-		return "Session forked", extMessage(payload)
-	case "ext.pi.clone":
-		return "Session cloned", extMessage(payload)
-	case "ext.pi.export_html":
-		if isMap {
-			if out := firstMapString(m, "outputPath", "path"); out != "" {
-				return "Exported HTML", out
-			}
-		}
-		return "Exported HTML", ""
 	}
 	title := strings.TrimPrefix(extType, "ext.")
 	title = strings.ReplaceAll(title, ".", " ")
@@ -969,6 +925,9 @@ func extTitleAndDetail(extType string, payload any) (string, string) {
 	if isMap && len(m) > 0 {
 		lines := make([]string, 0, len(m))
 		for _, k := range sortedKeys(m) {
+			if k == "hidden" {
+				continue
+			}
 			lines = append(lines, fmt.Sprintf("%s: %s", k, formatCompactValue(m[k])))
 		}
 		return title, strings.Join(lines, "\n")
