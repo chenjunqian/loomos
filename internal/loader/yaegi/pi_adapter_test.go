@@ -579,3 +579,296 @@ func TestPiAdapterFindsManagedInstallMarker(t *testing.T) {
 	}
 	assertSignal(t, h, "pi.install.active", false)
 }
+
+type stubSwitchAdapter struct{}
+
+func (stubSwitchAdapter) Probe(context.Context) (pluginapi.AgentProbeResult, error) {
+	return pluginapi.AgentProbeResult{Available: true}, nil
+}
+func (stubSwitchAdapter) OpenSession(_ context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	return pluginapi.AgentOpenResult{
+		Options: []pluginapi.AgentOption{
+			{ID: "model", Label: "Model", Value: "stub/m1", Choices: []string{"stub/m1"}, ChoiceLabels: []string{"m1"}, Category: "model"},
+		},
+	}, nil
+}
+func (stubSwitchAdapter) SendPrompt(context.Context, pluginapi.AgentPromptRequest) error { return nil }
+func (stubSwitchAdapter) Cancel(context.Context, string, string) error                   { return nil }
+func (stubSwitchAdapter) ReplyInteraction(context.Context, pluginapi.AgentInteractionReply) error {
+	return nil
+}
+func (stubSwitchAdapter) SetOption(context.Context, string, string, string) error { return nil }
+func (stubSwitchAdapter) CloseSession(context.Context, string) error              { return nil }
+
+func TestPiAdapterSwitchAwayDoesNotEmitExitError(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-pi.py")
+	if err := os.WriteFile(script, []byte(fakePiRPC), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOMOS_PI_COMMAND", script)
+	t.Setenv("LOOMOS_HOME", dir)
+
+	l, h := newTestLoader(t)
+	h.SetStateRoot(dir)
+	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-pi")); err != nil {
+		t.Fatalf("LoadDir(adapter-pi) = %v", err)
+	}
+	scope := h.Scope(l.root, "test.stub")
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{
+		ID:          "loomos/model-provider",
+		DisplayName: "Model Provider",
+		Options: []pluginapi.AgentOption{
+			{ID: "model", Label: "Model", Value: "stub/m1", Choices: []string{"stub/m1"}, ChoiceLabels: []string{"m1"}, Category: "model"},
+		},
+	}, stubSwitchAdapter{})
+
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	defer rt.Close()
+
+	session, err := rt.NewSession("Switch test", dir, "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "options.refresh", nil); err != nil {
+		t.Fatalf("options.refresh: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		opts, _ := h.SignalValue("agent.options")
+		for _, raw := range opts.([]any) {
+			m, _ := raw.(map[string]any)
+			if m["id"] == "model" && m["value"] == "test/pi-model" {
+				return true
+			}
+		}
+		return false
+	}, "initial pi model sync")
+
+	if err := rt.SetOptionForAdapter(context.Background(), session.ID, "loomos/model-provider", "model", "stub/m1"); err != nil {
+		t.Fatalf("SetOptionForAdapter: %v", err)
+	}
+	// Give any async subprocess exit notification time to arrive.
+	time.Sleep(300 * time.Millisecond)
+	rt.Flush()
+
+	tl, _ := h.SignalValue("agent.timeline")
+	if strings.Contains(fmt.Sprint(tl), "pi process exited") {
+		t.Fatalf("spurious pi exit error emitted on adapter switch: %#v", tl)
+	}
+	status, _ := h.SignalValue("agent.active.status")
+	if status != "idle" {
+		t.Fatalf("session status after adapter switch = %#v, want idle", status)
+	}
+}
+
+type memSecrets struct {
+	data map[string][]byte
+}
+
+func (s *memSecrets) Get(key string) ([]byte, bool, error) {
+	v, ok := s.data[key]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), v...), true, nil
+}
+func (s *memSecrets) Set(key string, value []byte) error {
+	if s.data == nil {
+		s.data = map[string][]byte{}
+	}
+	s.data[key] = append([]byte(nil), value...)
+	return nil
+}
+func (s *memSecrets) Delete(key string) error {
+	delete(s.data, key)
+	return nil
+}
+
+func TestPiAdapterReceivesSettingsEnvAndRefreshesOnChange(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "pi-launches.jsonl")
+	script := filepath.Join(dir, "env-pi.py")
+	fake := fmt.Sprintf(`#!/usr/bin/env python3
+import sys, json, os
+
+rec = {
+    "args": sys.argv[1:],
+    "MINIMAX_CN_API_KEY": os.environ.get("MINIMAX_CN_API_KEY", ""),
+    "CUSTOM_KEYS": {k: v for k, v in os.environ.items() if k.startswith("LOOMOS_PROVIDER_KEY_")},
+}
+with open(%q, "a") as f:
+    f.write(json.dumps(rec) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    mid = msg.get("id")
+    typ = msg.get("type")
+    if typ == "get_state":
+        send({"id": mid, "type": "response", "command": "get_state", "success": True, "data": {
+            "model": {"id": "MiniMax-M4", "provider": "minimax-cn", "name": "MiniMax-M4"},
+            "thinkingLevel": "medium",
+            "isStreaming": False,
+        }})
+    elif typ == "get_available_models":
+        send({"id": mid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": [
+            {"id": "MiniMax-M4", "provider": "minimax-cn", "name": "MiniMax-M4"}
+        ]}})
+    elif typ == "get_available_thinking_levels":
+        send({"id": mid, "type": "response", "command": "get_available_thinking_levels", "success": True, "data": {
+            "levels": ["low", "medium", "high", "xhigh", "max"]
+        }})
+    else:
+        send({"id": mid, "type": "response", "command": typ or "unknown", "success": True, "data": {}})
+`, logFile)
+	if err := os.WriteFile(script, []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOMOS_PI_COMMAND", script)
+	t.Setenv("LOOMOS_HOME", dir)
+
+	l, h := newTestLoader(t)
+	h.SetStateRoot(dir)
+	h.SetSecretBackend(&memSecrets{})
+	for _, name := range []string{"settings", "adapter-pi"} {
+		if _, err := l.LoadDir(filepath.Join(pluginDir(t), name)); err != nil {
+			t.Fatalf("LoadDir(%s) = %v", name, err)
+		}
+	}
+
+	// Configure MiniMax CN (built-in host) and a custom endpoint in Settings.
+	addProvider := func(name, protocol, baseURL, model, key string) {
+		if _, err := h.ExecCommand(context.Background(), "settings.provider.add", []any{"api_key"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.ExecCommand(context.Background(), "settings.form.protocol.set", []any{protocol}); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range map[string]string{
+			"settings.form.name":     name,
+			"settings.form.base_url": baseURL,
+			"settings.form.model":    model,
+			"settings.form.key":      key,
+		} {
+			if err := h.SetSignalValue(k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := h.ExecCommand(context.Background(), "settings.provider.save", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addProvider("MiniMax CN", "anthropic", "https://api.minimaxi.com/anthropic", "MiniMax-M4", "mm-key-initial")
+	addProvider("Local Proxy", "openai", "http://127.0.0.1:9999/v1", "proxy-model", "proxy-secret-xyz")
+
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	defer rt.Close()
+	if _, err := rt.NewSession("Pi env test", dir, "pi"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "options.refresh", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	readLaunches := func() []map[string]any {
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			return nil
+		}
+		var out []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if line == "" {
+				continue
+			}
+			var m map[string]any
+			if json.Unmarshal([]byte(line), &m) == nil {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	waitFor(t, 5*time.Second, func() bool {
+		return len(readLaunches()) >= 1
+	}, "initial pi launch")
+
+	launches := readLaunches()
+	first := launches[0]
+	if first["MINIMAX_CN_API_KEY"] != "mm-key-initial" {
+		t.Fatalf("first launch MINIMAX_CN_API_KEY = %#v", first)
+	}
+	customKeys, _ := first["CUSTOM_KEYS"].(map[string]any)
+	foundProxySecret := false
+	for _, v := range customKeys {
+		if v == "proxy-secret-xyz" {
+			foundProxySecret = true
+		}
+	}
+	if !foundProxySecret {
+		t.Fatalf("first launch missing custom provider key: %#v", first)
+	}
+	argsStr := fmt.Sprint(first["args"])
+	if !strings.Contains(argsStr, "settings-providers.mjs") {
+		t.Fatalf("first launch missing -e settings-providers.mjs: %s", argsStr)
+	}
+
+	// Verify the generated extension file contains ONLY "$ENV_VAR", never raw secrets.
+	extPath := filepath.Join(dir, "state", "loomos", "adapter-pi", "settings-providers.mjs")
+	extData, err := os.ReadFile(extPath)
+	if err != nil {
+		t.Fatalf("read extension file: %v", err)
+	}
+	extStr := string(extData)
+	if !strings.Contains(extStr, "$LOOMOS_PROVIDER_KEY_") {
+		t.Fatalf("extension missing $LOOMOS_PROVIDER_KEY_ reference: %s", extStr)
+	}
+	if strings.Contains(extStr, "proxy-secret-xyz") || strings.Contains(extStr, "mm-key-initial") {
+		t.Fatalf("extension leaked raw secret: %s", extStr)
+	}
+
+	// Update a provider in Settings while pi is idle -> should respawn cleanly with new env and zero error events.
+	addProvider("MiniMax CN Updated", "anthropic", "https://api.minimax.cn/anthropic", "MiniMax-M4", "mm-key-updated")
+	// Activate the updated MiniMax CN provider so its key wins MINIMAX_CN_API_KEY.
+	listRaw, _ := h.ExecCommand(context.Background(), "settings.providers.list", nil)
+	for _, item := range listRaw.([]any) {
+		row, _ := item.(map[string]any)
+		if row["name"] == "MiniMax CN Updated" {
+			_, _ = h.ExecCommand(context.Background(), "settings.provider.activate", []any{row["id"]})
+			break
+		}
+	}
+
+	waitFor(t, 5*time.Second, func() bool {
+		for _, rec := range readLaunches() {
+			if rec["MINIMAX_CN_API_KEY"] == "mm-key-updated" {
+				return true
+			}
+		}
+		return false
+	}, "pi respawn with updated MINIMAX_CN_API_KEY")
+
+	// Give any stray exit event time to arrive.
+	time.Sleep(200 * time.Millisecond)
+	rt.Flush()
+	tl, _ := h.SignalValue("agent.timeline")
+	if strings.Contains(fmt.Sprint(tl), "pi process exited") {
+		t.Fatalf("spurious pi exit error after settings refresh: %#v", tl)
+	}
+}

@@ -70,6 +70,15 @@ func Init(api pluginapi.HostAPI) error {
 	api.Command("pi.install", func(ctx context.Context, args []any) (any, error) {
 		return state.install()
 	})
+	api.Command("pi.refresh_settings_env", func(ctx context.Context, args []any) (any, error) {
+		state.adapter.refreshSettingsEnv()
+		return nil, nil
+	})
+	api.On("settings.providers.changed", func(payload any) {
+		// Dispatch asynchronously so querying settings.runtime.env never
+		// deadlocks against the settings plugin's callGuard lock.
+		state.adapter.scheduleSettingsRefresh()
+	})
 	api.Slot("chat.empty", pluginapi.SlotAppend, 10, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
 		return []uidesc.DescNode{piInstallBanner()}, nil
 	})
@@ -428,6 +437,8 @@ type piSession struct {
 	models []map[string]any
 
 	running      bool
+	closed       bool
+	procGen      int64
 	turnID       string
 	nextReq      int64
 	pending      map[string]string
@@ -513,33 +524,74 @@ func (a *piAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequ
 		}
 	}
 
+	sess := newPiSession(req.SessionID, req.CWD, sessionPath, req.Sink, req.Options)
+	a.mu.Lock()
+	a.sessions[req.SessionID] = sess
+	a.mu.Unlock()
+
+	if err := a.spawnSessionProc(sess, req.Options); err != nil {
+		a.mu.Lock()
+		delete(a.sessions, req.SessionID)
+		a.mu.Unlock()
+		return pluginapi.AgentOpenResult{}, err
+	}
+
+	return pluginapi.AgentOpenResult{
+		BackendRef: map[string]any{"session_path": sessionPath},
+		Options:    sess.optionsLocked(),
+	}, nil
+}
+
+func (a *piAdapter) spawnSessionProc(sess *piSession, initialOpts map[string]string) error {
+	sess.mu.Lock()
+	sessionPath := sess.path
+	cwd := sess.cwd
+	sess.procGen++
+	myGen := sess.procGen
+	sess.mu.Unlock()
+
 	args := []string{"--mode", "rpc"}
 	if sessionPath != "" {
 		args = append(args, "--session", sessionPath)
 	}
-	if req.Options != nil {
-		if model := strings.TrimSpace(req.Options["model"]); model != "" && model != "default" {
+	if initialOpts != nil {
+		if model := strings.TrimSpace(initialOpts["model"]); model != "" && model != "default" {
 			args = append(args, "--model", model)
 		}
-		if thinking := strings.TrimSpace(req.Options["thinking"]); thinking != "" {
+		if thinking := strings.TrimSpace(initialOpts["thinking"]); thinking != "" {
 			args = append(args, "--thinking", thinking)
 		}
 	}
 
-	sess := newPiSession(req.SessionID, req.CWD, sessionPath, req.Sink, req.Options)
+	env, customProviders := a.loadSettingsRuntimeEnv()
+	if extPath := writeCustomProvidersExtension(customProviders); extPath != "" {
+		args = append(args, "-e", extPath)
+	}
+
 	proc, err := a.api.SpawnProcess(pluginapi.ProcessSpec{
 		Command:         piExecutablePath(),
 		Args:            args,
-		CWD:             req.CWD,
+		CWD:             cwd,
+		Env:             env,
 		FlushIntervalMS: 10,
 		MaxBatchLines:   64,
 		MaxBatchBytes:   64 * 1024,
 		MaxLineBytes:    16 * 1024 * 1024,
 		OnLines: func(lines []string) {
+			sess.mu.Lock()
+			stale := sess.closed || sess.procGen != myGen
+			sess.mu.Unlock()
+			if stale {
+				return
+			}
 			a.handleLines(sess, lines)
 		},
 		OnStderrLines: func(lines []string) {
 			sess.mu.Lock()
+			if sess.closed || sess.procGen != myGen {
+				sess.mu.Unlock()
+				return
+			}
 			for _, line := range lines {
 				line = strings.TrimSpace(line)
 				if line == "" {
@@ -553,19 +605,26 @@ func (a *piAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequ
 			sess.mu.Unlock()
 		},
 		OnExit: func(code int, err error) {
+			sess.mu.Lock()
+			stale := sess.closed || sess.procGen != myGen
+			sess.mu.Unlock()
+			if stale {
+				return
+			}
 			a.handleExit(sess, code, err)
 		},
 	})
 	if err != nil {
-		return pluginapi.AgentOpenResult{}, err
+		return err
 	}
 	sess.mu.Lock()
+	if sess.closed || sess.procGen != myGen {
+		sess.mu.Unlock()
+		_ = proc.Close()
+		return nil
+	}
 	sess.proc = proc
 	sess.mu.Unlock()
-
-	a.mu.Lock()
-	a.sessions[req.SessionID] = sess
-	a.mu.Unlock()
 
 	// Best-effort initial synchronization. These commands are asynchronous:
 	// responses update options, session metadata and slash commands later.
@@ -573,11 +632,193 @@ func (a *piAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequ
 	a.request(sess, "get_available_models", nil)
 	a.request(sess, "get_available_thinking_levels", nil)
 	a.request(sess, "get_commands", nil)
+	return nil
+}
 
-	return pluginapi.AgentOpenResult{
-		BackendRef: map[string]any{"session_path": sessionPath},
-		Options:    sess.optionsLocked(),
-	}, nil
+func (a *piAdapter) scheduleSettingsRefresh() {
+	go func() {
+		_, _ = a.api.ExecCommand(context.Background(), "pi.refresh_settings_env", nil)
+	}()
+}
+
+func (a *piAdapter) refreshSettingsEnv() {
+	a.mu.Lock()
+	sessions := make([]*piSession, 0, len(a.sessions))
+	for _, s := range a.sessions {
+		sessions = append(sessions, s)
+	}
+	a.mu.Unlock()
+	for _, sess := range sessions {
+		sess.mu.Lock()
+		if sess.closed || sess.running || sess.proc == nil {
+			sess.mu.Unlock()
+			continue
+		}
+		sess.procGen++
+		oldProc := sess.proc
+		sess.proc = nil
+		sess.pending = map[string]string{}
+		opts := copyStringMap(sess.opts)
+		sess.mu.Unlock()
+		_ = oldProc.Close()
+		if err := a.spawnSessionProc(sess, opts); err != nil {
+			a.api.Logger().Warn("pi respawn after settings change failed", map[string]any{
+				"session": sess.id,
+				"error":   err.Error(),
+			})
+		}
+	}
+}
+
+func (a *piAdapter) loadSettingsRuntimeEnv() ([]string, []map[string]any) {
+	raw, err := a.api.ExecCommand(context.Background(), "settings.runtime.env", nil)
+	if err != nil || raw == nil {
+		return nil, nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, nil
+	}
+	var env []string
+	if envRaw, ok := m["env"].([]any); ok {
+		for _, item := range envRaw {
+			if s, ok := item.(string); ok && strings.Contains(s, "=") {
+				env = append(env, s)
+			}
+		}
+	}
+	var custom []map[string]any
+	if customRaw, ok := m["custom_providers"].([]any); ok {
+		for _, item := range customRaw {
+			if cm, ok := item.(map[string]any); ok {
+				custom = append(custom, cm)
+			}
+		}
+	}
+	return env, custom
+}
+
+func loomosHomeDir() string {
+	home := strings.TrimSpace(os.Getenv("LOOMOS_HOME"))
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h + "/.loomos"
+		} else {
+			home = "/tmp/loomos"
+		}
+	}
+	return strings.TrimRight(home, "/")
+}
+
+func piAPIName(protocol string) string {
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "anthropic":
+		return "anthropic-messages"
+	case "gemini":
+		return "google-generative-ai"
+	default:
+		return "openai-completions"
+	}
+}
+
+// writeCustomProvidersExtension writes a small Pi extension that registers
+// non-built-in providers configured in loomos Settings. It NEVER contains raw
+// secrets—only "$ENV_VAR" references resolved from the subprocess environment.
+func writeCustomProvidersExtension(customProviders []map[string]any) string {
+	if len(customProviders) == 0 {
+		return ""
+	}
+	type extModel struct {
+		Type          string         `json:"type"`
+		ID            string         `json:"id"`
+		Name          string         `json:"name"`
+		Reasoning     bool           `json:"reasoning"`
+		Input         []string       `json:"input"`
+		Cost          map[string]any `json:"cost"`
+		ContextWindow int            `json:"contextWindow"`
+		MaxTokens     int            `json:"maxTokens"`
+	}
+	type extProvider struct {
+		Name    string     `json:"name"`
+		BaseURL string     `json:"baseUrl"`
+		APIKey  string     `json:"apiKey"`
+		API     string     `json:"api"`
+		Models  []extModel `json:"models"`
+	}
+	var b strings.Builder
+	b.WriteString("// Auto-generated by loomos adapter-pi. Contains no secrets.\n")
+	b.WriteString("export default function (pi) {\n")
+	wrote := 0
+	for _, p := range customProviders {
+		id := strings.TrimSpace(stringValue(p["id"]))
+		baseURL := strings.TrimSpace(stringValue(p["base_url"]))
+		envVar := strings.TrimSpace(stringValue(p["env_var"]))
+		if id == "" || baseURL == "" || envVar == "" {
+			continue
+		}
+		var models []extModel
+		if rawModels, ok := p["models"].([]any); ok {
+			for _, rm := range rawModels {
+				mid := strings.TrimSpace(stringValue(rm))
+				if mid == "" {
+					continue
+				}
+				models = append(models, extModel{
+					Type:          "chat",
+					ID:            mid,
+					Name:          mid,
+					Reasoning:     true,
+					Input:         []string{"text"},
+					Cost:          map[string]any{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+					ContextWindow: 128000,
+					MaxTokens:     16384,
+				})
+			}
+		}
+		if len(models) == 0 {
+			continue
+		}
+		name := strings.TrimSpace(stringValue(p["name"]))
+		if name == "" {
+			name = id
+		}
+		cfg := extProvider{
+			Name:    name,
+			BaseURL: baseURL,
+			APIKey:  "$" + envVar,
+			API:     piAPIName(stringValue(p["protocol"])),
+			Models:  models,
+		}
+		idJSON, err1 := json.Marshal(id)
+		cfgJSON, err2 := json.MarshalIndent(cfg, "  ", "  ")
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		b.WriteString("  pi.registerProvider(")
+		b.Write(idJSON)
+		b.WriteString(", ")
+		b.Write(cfgJSON)
+		b.WriteString(");\n")
+		wrote++
+	}
+	b.WriteString("}\n")
+	if wrote == 0 {
+		return ""
+	}
+	dir := loomosHomeDir() + "/state/loomos/adapter-pi"
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	target := dir + "/settings-providers.mjs"
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return ""
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return ""
+	}
+	return target
 }
 
 func (a *piAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error {
@@ -862,6 +1103,8 @@ func (a *piAdapter) CloseSession(ctx context.Context, sessionID string) error {
 		return nil
 	}
 	sess.mu.Lock()
+	sess.closed = true
+	sess.sink = nil
 	proc := sess.proc
 	sess.proc = nil
 	sess.mu.Unlock()
@@ -879,24 +1122,23 @@ func (a *piAdapter) session(id string) *piSession {
 
 func (a *piAdapter) handleExit(sess *piSession, code int, err error) {
 	sess.mu.Lock()
+	closed := sess.closed
+	sink := sess.sink
 	stderr := append([]string(nil), sess.stderr...)
 	sess.proc = nil
 	running := sess.running
 	sess.running = false
 	turnID := sess.turnID
 	sess.mu.Unlock()
+	if closed || sink == nil {
+		return
+	}
 	detail := fmt.Sprintf("pi process exited (%d)", code)
 	if err != nil {
 		detail += ": " + err.Error()
 	}
 	if len(stderr) > 0 {
 		detail += " — " + stderr[len(stderr)-1]
-	}
-	sess.mu.Lock()
-	sink := sess.sink
-	sess.mu.Unlock()
-	if sink == nil {
-		return
 	}
 	sink.Emit([]pluginapi.AgentEvent{{
 		Type:      "error",
@@ -964,6 +1206,12 @@ func (a *piAdapter) writeJSON(sess *piSession, payload map[string]any) error {
 }
 
 func (a *piAdapter) handleLines(sess *piSession, lines []string) {
+	sess.mu.Lock()
+	closed := sess.closed
+	sess.mu.Unlock()
+	if closed {
+		return
+	}
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -1835,9 +2083,10 @@ func withHiddenFlag(src map[string]any) map[string]any {
 
 func (a *piAdapter) emit(sess *piSession, ev pluginapi.AgentEvent) {
 	sess.mu.Lock()
+	closed := sess.closed
 	sink := sess.sink
 	sess.mu.Unlock()
-	if sink == nil {
+	if closed || sink == nil {
 		return
 	}
 	ev.SessionID = sess.id
@@ -1862,10 +2111,11 @@ func (a *piAdapter) emitExtKey(sess *piSession, extType, key string, payload any
 		blockID = extType + ":" + a.nextRequestID(sess)
 	}
 	sess.mu.Lock()
+	closed := sess.closed
 	turnID := sess.turnID
 	sink := sess.sink
 	sess.mu.Unlock()
-	if sink == nil {
+	if closed || sink == nil {
 		return
 	}
 	sink.Emit([]pluginapi.AgentEvent{{

@@ -7,7 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"loomos/internal/pluginapi"
@@ -53,17 +57,18 @@ type providerPreset struct {
 	Protocol    string
 	BaseURL     string
 	Model       string
+	Models      []string
 	LoginURL    string
 	Description string
 }
 
 var settingsPresets = []providerPreset{
-	{ID: "openai", Name: "OpenAI", Protocol: settingsProtocolOpenAI, BaseURL: "https://api.openai.com/v1", Model: "gpt-5", LoginURL: "https://platform.openai.com/api-keys", Description: "OpenAI API and ChatGPT account"},
-	{ID: "anthropic", Name: "Anthropic", Protocol: settingsProtocolAnthropic, BaseURL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", LoginURL: "https://console.anthropic.com/settings/keys", Description: "Claude API and account"},
-	{ID: "gemini", Name: "Google Gemini", Protocol: settingsProtocolGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", Model: "gemini-2.5-pro", LoginURL: "https://aistudio.google.com/apikey", Description: "Google AI Studio Gemini"},
-	{ID: "deepseek", Name: "DeepSeek", Protocol: settingsProtocolOpenAI, BaseURL: "https://api.deepseek.com", Model: "deepseek-chat", LoginURL: "https://platform.deepseek.com/api_keys", Description: "DeepSeek platform account"},
-	{ID: "opencode", Name: "OpenCode", Protocol: settingsProtocolOpenAI, BaseURL: "https://opencode.ai/zen/v1", Model: "grok-code", LoginURL: "https://opencode.ai/auth", Description: "OpenCode Zen account"},
-	{ID: "minimax", Name: "MiniMax CN", Protocol: settingsProtocolAnthropic, BaseURL: "https://api.minimaxi.com/anthropic", Model: "MiniMax-M4", LoginURL: "https://platform.minimaxi.com/user-center/basic-information/interface-key", Description: "MiniMax China platform"},
+	{ID: "openai", Name: "OpenAI", Protocol: settingsProtocolOpenAI, BaseURL: "https://api.openai.com/v1", Model: "gpt-5", Models: []string{"gpt-5", "gpt-5-mini", "gpt-4.1", "o3", "o4-mini"}, LoginURL: "https://platform.openai.com/api-keys", Description: "OpenAI API and ChatGPT account"},
+	{ID: "anthropic", Name: "Anthropic", Protocol: settingsProtocolAnthropic, BaseURL: "https://api.anthropic.com", Model: "claude-sonnet-4-5", Models: []string{"claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"}, LoginURL: "https://console.anthropic.com/settings/keys", Description: "Claude API and account"},
+	{ID: "gemini", Name: "Google Gemini", Protocol: settingsProtocolGemini, BaseURL: "https://generativelanguage.googleapis.com/v1beta", Model: "gemini-2.5-pro", Models: []string{"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"}, LoginURL: "https://aistudio.google.com/apikey", Description: "Google AI Studio Gemini"},
+	{ID: "deepseek", Name: "DeepSeek", Protocol: settingsProtocolOpenAI, BaseURL: "https://api.deepseek.com", Model: "deepseek-chat", Models: []string{"deepseek-chat", "deepseek-reasoner"}, LoginURL: "https://platform.deepseek.com/api_keys", Description: "DeepSeek platform account"},
+	{ID: "opencode", Name: "OpenCode", Protocol: settingsProtocolOpenAI, BaseURL: "https://opencode.ai/zen/v1", Model: "grok-code", Models: []string{"grok-code"}, LoginURL: "https://opencode.ai/auth", Description: "OpenCode Zen account"},
+	{ID: "minimax", Name: "MiniMax CN", Protocol: settingsProtocolAnthropic, BaseURL: "https://api.minimaxi.com/anthropic", Model: "MiniMax-M4", Models: []string{"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.5", "MiniMax-M2.5-highspeed"}, LoginURL: "https://platform.minimaxi.com/user-center/basic-information/interface-key", Description: "MiniMax China platform"},
 }
 
 type settingsPlugin struct {
@@ -78,35 +83,51 @@ type settingsPlugin struct {
 	font     string
 	theme    string
 
-	tab     string
-	view    string
-	message string
-	msgCol  string
-	form    map[string]string
+	tab        string
+	view       string
+	message    string
+	msgCol     string
+	form       map[string]string
+	formModels []string
 
-	tabSig            pluginapi.Signal
-	tabTitleSig       pluginapi.Signal
-	tabsSig           pluginapi.Signal
-	viewSig           pluginapi.Signal
-	messageSig        pluginapi.Signal
-	messageColorSig   pluginapi.Signal
-	providersSig      pluginapi.Signal
-	providersEmptySig pluginapi.Signal
-	activeLabelSig    pluginapi.Signal
-	languageSig       pluginapi.Signal
-	fontSig           pluginapi.Signal
-	themeSig          pluginapi.Signal
-	formTitleSig      pluginapi.Signal
-	formSubtitleSig   pluginapi.Signal
-	formKindOptSig    pluginapi.Signal
-	formProtoOptSig   pluginapi.Signal
-	formNameSig       pluginapi.Signal
-	formBaseURLSig    pluginapi.Signal
-	formModelSig      pluginapi.Signal
-	formKeySig        pluginapi.Signal
+	tabSig               pluginapi.Signal
+	tabTitleSig          pluginapi.Signal
+	tabsSig              pluginapi.Signal
+	viewSig              pluginapi.Signal
+	messageSig           pluginapi.Signal
+	messageColorSig      pluginapi.Signal
+	providersSig         pluginapi.Signal
+	providersEmptySig    pluginapi.Signal
+	activeLabelSig       pluginapi.Signal
+	hasActiveProviderSig pluginapi.Signal
+	activeModelsSubSig   pluginapi.Signal
+	activeModelsSig      pluginapi.Signal
+	languageSig          pluginapi.Signal
+	fontSig              pluginapi.Signal
+	themeSig             pluginapi.Signal
+	formTitleSig         pluginapi.Signal
+	formSubtitleSig      pluginapi.Signal
+	formKindOptSig       pluginapi.Signal
+	formProtoOptSig      pluginapi.Signal
+	formNameSig          pluginapi.Signal
+	formBaseURLSig       pluginapi.Signal
+	formModelSig         pluginapi.Signal
+	formKeySig           pluginapi.Signal
+	formHasModelsSig     pluginapi.Signal
+	formModelsSig        pluginapi.Signal
 
-	adapterDispose pluginapi.Disposer
-	adapter        *providerAdapter
+	adapterDispose   pluginapi.Disposer
+	adapter          *providerAdapter
+	piCatalogStamp   string
+	piCatalogDataDir string
+	piDataFiles      []piDataFileMeta
+	piDataFilesDone  bool
+	piLocalDone      bool
+	piLoadedFiles    map[string][]piCatalogEntry
+	piHostSlugs      map[string][]string
+	piStoreEntries   []piCatalogEntry
+	piUserEntries    []piCatalogEntry
+	piResolvedCache  map[string]modelThinkingProfile
 }
 
 // Init registers the settings window page, the sidebar setting button, the
@@ -180,6 +201,15 @@ func (s *settingsPlugin) initSignals() error {
 	if s.activeLabelSig, err = registerSettingSignal(s.api, "settings.active_label", "No active provider selected"); err != nil {
 		return err
 	}
+	if s.hasActiveProviderSig, err = registerSettingSignal(s.api, "settings.has_active_provider", false); err != nil {
+		return err
+	}
+	if s.activeModelsSubSig, err = registerSettingSignal(s.api, "settings.active_models_subtitle", ""); err != nil {
+		return err
+	}
+	if s.activeModelsSig, err = registerSettingSignal(s.api, "settings.active_models", []any{}); err != nil {
+		return err
+	}
 	if s.languageSig, err = registerSettingSignal(s.api, "settings.language_options", []any{}); err != nil {
 		return err
 	}
@@ -211,6 +241,12 @@ func (s *settingsPlugin) initSignals() error {
 		return err
 	}
 	if s.formKeySig, err = registerSettingSignal(s.api, "settings.form.key", ""); err != nil {
+		return err
+	}
+	if s.formHasModelsSig, err = registerSettingSignal(s.api, "settings.form.has_models", false); err != nil {
+		return err
+	}
+	if s.formModelsSig, err = registerSettingSignal(s.api, "settings.form.models", []any{}); err != nil {
 		return err
 	}
 	return nil
@@ -258,8 +294,132 @@ func defaultProviders() []map[string]any {
 	}
 }
 
+func mergeModelLists(primary string, lists ...[]string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0)
+	add := func(m string) {
+		m = strings.TrimSpace(m)
+		if m == "" || seen[m] {
+			return
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	add(primary)
+	for _, list := range lists {
+		for _, m := range list {
+			add(m)
+		}
+	}
+	return out
+}
+
+func stringSliceFromAny(raw any) []string {
+	if raw == nil {
+		return nil
+	}
+	switch list := raw.(type) {
+	case []string:
+		return append([]string(nil), list...)
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func stringSliceToAny(list []string) []any {
+	out := make([]any, 0, len(list))
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func presetForBaseURL(baseURL string) (providerPreset, bool) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return providerPreset{}, false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	switch host {
+	case "api.minimaxi.com", "api.minimax.cn", "api.minimax.io", "api.minimax.chat":
+		return findPreset("minimax")
+	case "api.deepseek.com":
+		return findPreset("deepseek")
+	case "api.openai.com":
+		return findPreset("openai")
+	case "api.anthropic.com":
+		return findPreset("anthropic")
+	case "generativelanguage.googleapis.com":
+		return findPreset("gemini")
+	case "opencode.ai":
+		return findPreset("opencode")
+	}
+	return providerPreset{}, false
+}
+
+func fallbackModelsForProvider(protocol, baseURL, configuredModel string) []string {
+	if preset, ok := presetForBaseURL(baseURL); ok && len(preset.Models) > 0 {
+		return mergeModelLists(configuredModel, preset.Models)
+	}
+	return mergeModelLists(configuredModel)
+}
+
+func (s *settingsPlugin) fallbackModelsForProvider(protocol, baseURL, configuredModel string) []string {
+	agentDir, dataDir := s.resetPiCatalogIfNeeded()
+	s.ensurePiLocalStores(agentDir)
+	host := urlHost(baseURL)
+	var catalogModels []string
+	if host != "" && !isLoopbackHost(host) {
+		for _, e := range s.piUserEntries {
+			if e.Host == host {
+				catalogModels = append(catalogModels, e.ID)
+			}
+		}
+		for _, e := range s.piStoreEntries {
+			if e.Host == host {
+				catalogModels = append(catalogModels, e.ID)
+			}
+		}
+		for _, meta := range s.piDataFilesForHost(dataDir, host) {
+			for _, e := range s.loadPiDataFile(meta) {
+				if e.Host == host {
+					catalogModels = append(catalogModels, e.ID)
+				}
+			}
+		}
+	}
+	if len(catalogModels) > 0 {
+		return mergeModelLists(configuredModel, catalogModels, fallbackModelsForProvider(protocol, baseURL, configuredModel))
+	}
+	return fallbackModelsForProvider(protocol, baseURL, configuredModel)
+}
+
+func providerModels(p map[string]any) []string {
+	if p == nil {
+		return nil
+	}
+	configured := strings.TrimSpace(mapString(p, "model"))
+	stored := stringSliceFromAny(p["models"])
+	if len(stored) > 0 {
+		return mergeModelLists(configured, stored)
+	}
+	return fallbackModelsForProvider(mapString(p, "protocol"), mapString(p, "base_url"), configured)
+}
+
 func defaultAccountProvider(id, name, presetID string) map[string]any {
 	p, _ := findPreset(presetID)
+	models := mergeModelLists(p.Model, p.Models)
 	return map[string]any{
 		"id":         id,
 		"name":       name,
@@ -267,6 +427,7 @@ func defaultAccountProvider(id, name, presetID string) map[string]any {
 		"protocol":   p.Protocol,
 		"base_url":   p.BaseURL,
 		"model":      p.Model,
+		"models":     stringSliceToAny(models),
 		"login_url":  p.LoginURL,
 		"has_secret": false,
 		"key_hint":   "",
@@ -274,13 +435,18 @@ func defaultAccountProvider(id, name, presetID string) map[string]any {
 }
 
 func normalizeProvider(m map[string]any) map[string]any {
+	protocol := stringOr(mapString(m, "protocol"), settingsProtocolOpenAI)
+	baseURL := mapString(m, "base_url")
+	model := mapString(m, "model")
+	models := mergeModelLists(model, stringSliceFromAny(m["models"]))
 	return map[string]any{
 		"id":         mapString(m, "id"),
 		"name":       mapString(m, "name"),
 		"kind":       stringOr(mapString(m, "kind"), settingsKindAPI),
-		"protocol":   stringOr(mapString(m, "protocol"), settingsProtocolOpenAI),
-		"base_url":   mapString(m, "base_url"),
-		"model":      mapString(m, "model"),
+		"protocol":   protocol,
+		"base_url":   baseURL,
+		"model":      model,
+		"models":     stringSliceToAny(models),
 		"login_url":  mapString(m, "login_url"),
 		"has_secret": mapBool(m, "has_secret"),
 		"key_hint":   mapString(m, "key_hint"),
@@ -408,6 +574,7 @@ func (s *settingsPlugin) clearSensitiveForm() {
 
 func (s *settingsPlugin) resetForm() {
 	s.form = map[string]string{}
+	s.formModels = nil
 	s.clearSensitiveForm()
 	s.pushFormSignals()
 }
@@ -451,10 +618,67 @@ func (s *settingsPlugin) refresh() {
 	s.providersSig.Set(rows)
 	s.providersEmptySig.Set(len(rows) == 0)
 	if idx, active := s.findProvider(s.activeID); idx >= 0 {
-		s.activeLabelSig.Set("Active provider: " + mapString(active, "name"))
+		activeName := mapString(active, "name")
+		activeModel := strings.TrimSpace(mapString(active, "model"))
+		models := providerModels(active)
+		s.activeLabelSig.Set("Active provider: " + activeName)
+		s.hasActiveProviderSig.Set(true)
+		sub := fmt.Sprintf("%s · %d models", activeName, len(models))
+		if len(models) == 1 {
+			sub = fmt.Sprintf("%s · 1 model", activeName)
+		}
+		s.activeModelsSubSig.Set(sub)
+		modelRows := make([]any, 0, len(models))
+		for _, m := range models {
+			selected := m == activeModel
+			bg := settingsCardBg
+			color := settingsText
+			display := m
+			if selected {
+				bg = settingsSelected
+				color = "#ffffff"
+				display = "✓ " + m
+			}
+			modelRows = append(modelRows, map[string]any{
+				"value":         m,
+				"label":         m,
+				"display_label": display,
+				"selected":      selected,
+				"bg":            bg,
+				"color":         color,
+			})
+		}
+		s.activeModelsSig.Set(modelRows)
 	} else {
 		s.activeLabelSig.Set("No active provider selected")
+		s.hasActiveProviderSig.Set(false)
+		s.activeModelsSubSig.Set("")
+		s.activeModelsSig.Set([]any{})
 	}
+
+	curFormModel := strings.TrimSpace(signalString(s.formModelSig))
+	formModelRows := make([]any, 0, len(s.formModels))
+	for _, m := range s.formModels {
+		selected := m == curFormModel
+		bg := settingsCardBg
+		color := settingsText
+		display := m
+		if selected {
+			bg = settingsSelected
+			color = "#ffffff"
+			display = "✓ " + m
+		}
+		formModelRows = append(formModelRows, map[string]any{
+			"value":         m,
+			"label":         m,
+			"display_label": display,
+			"selected":      selected,
+			"bg":            bg,
+			"color":         color,
+		})
+	}
+	s.formHasModelsSig.Set(len(formModelRows) > 0)
+	s.formModelsSig.Set(formModelRows)
 
 	kind := s.form["kind"]
 	if kind == "" {
@@ -823,6 +1047,7 @@ func (s *settingsPlugin) registerCommands() {
 		s.form["base_url"] = preset.BaseURL
 		s.form["model"] = preset.Model
 		s.form["login_url"] = preset.LoginURL
+		s.formModels = append([]string(nil), preset.Models...)
 		s.pushFormSignals()
 		s.refresh()
 		return preset.ID, nil
@@ -845,6 +1070,7 @@ func (s *settingsPlugin) registerCommands() {
 		s.form["base_url"] = mapString(p, "base_url")
 		s.form["model"] = mapString(p, "model")
 		s.form["login_url"] = mapString(p, "login_url")
+		s.formModels = providerModels(p)
 		if s.form["kind"] == settingsKindAccount {
 			s.view = settingsViewAccount
 		} else {
@@ -873,11 +1099,136 @@ func (s *settingsPlugin) registerCommands() {
 		s.form["base_url"] = mapString(p, "base_url")
 		s.form["model"] = mapString(p, "model")
 		s.form["login_url"] = mapString(p, "login_url")
+		s.formModels = providerModels(p)
 		s.view = settingsViewAccount
 		s.setMessage("", settingsMuted)
 		s.pushFormSignals()
 		s.refresh()
 		return id, nil
+	})
+
+	s.api.Command("settings.form.model.select", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		modelID, _ := args[0].(string)
+		modelID = strings.TrimSpace(modelID)
+		if modelID == "" {
+			return nil, nil
+		}
+		s.form["model"] = modelID
+		if s.formModelSig != nil {
+			s.formModelSig.Set(modelID)
+		}
+		s.refresh()
+		return modelID, nil
+	})
+
+	s.api.Command("settings.form.load_models", func(ctx context.Context, args []any) (any, error) {
+		protocol := s.form["protocol"]
+		baseURL := strings.TrimRight(strings.TrimSpace(signalString(s.formBaseURLSig)), "/")
+		model := strings.TrimSpace(signalString(s.formModelSig))
+		key := strings.TrimSpace(signalString(s.formKeySig))
+		if id := s.form["id"]; key == "" && id != "" {
+			stored, ok, err := s.secrets.Get(id)
+			if err == nil && ok {
+				key = stored
+			}
+		}
+		if err := validateBaseURL(baseURL); err != nil {
+			s.setMessage(err.Error(), settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		if key == "" {
+			s.setMessage("Enter an API key or token first", settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		models, _, err := discoverProviderModels(ctx, protocol, baseURL, model, key)
+		if err != nil {
+			s.setMessage("Could not load models: "+err.Error(), settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		s.formModels = models
+		if model == "" && len(models) > 0 {
+			s.form["model"] = models[0]
+			if s.formModelSig != nil {
+				s.formModelSig.Set(models[0])
+			}
+		}
+		s.setMessage(fmt.Sprintf("Loaded %d models", len(models)), settingsGreen)
+		s.refresh()
+		return stringSliceToAny(models), nil
+	})
+
+	s.api.Command("settings.active.select_model", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		modelID, _ := args[0].(string)
+		modelID = strings.TrimSpace(modelID)
+		if modelID == "" {
+			return nil, nil
+		}
+		index, p := s.findProvider(s.activeID)
+		if index < 0 || p == nil {
+			return nil, fmt.Errorf("no active provider selected")
+		}
+		models := mergeModelLists(modelID, providerModels(p))
+		next := normalizeProvider(p)
+		next["model"] = modelID
+		next["models"] = stringSliceToAny(models)
+		s.providers[index] = next
+		if err := s.saveProviders(); err != nil {
+			s.setMessage("Could not save selected model: "+err.Error(), settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		s.syncProviderAdapter()
+		s.setMessage("Active model set to "+modelID, settingsGreen)
+		s.refresh()
+		return modelID, nil
+	})
+
+	s.api.Command("settings.active.refresh_models", func(ctx context.Context, args []any) (any, error) {
+		index, p := s.findProvider(s.activeID)
+		if index < 0 || p == nil {
+			s.setMessage("No active provider selected", settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		id := mapString(p, "id")
+		key, ok, err := s.secrets.Get(id)
+		if err != nil {
+			s.setMessage("Could not read credential: "+err.Error(), settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		if !ok || strings.TrimSpace(key) == "" {
+			s.setMessage("No credential saved for this provider", settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		models, _, err := discoverProviderModels(ctx, mapString(p, "protocol"), mapString(p, "base_url"), mapString(p, "model"), strings.TrimSpace(key))
+		if err != nil {
+			s.setMessage("Could not refresh models: "+err.Error(), settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		next := normalizeProvider(p)
+		next["models"] = stringSliceToAny(models)
+		s.providers[index] = next
+		if err := s.saveProviders(); err != nil {
+			s.setMessage("Could not save models: "+err.Error(), settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		s.syncProviderAdapter()
+		s.setMessage(fmt.Sprintf("Loaded %d models for %s", len(models), mapString(p, "name")), settingsGreen)
+		s.refresh()
+		return stringSliceToAny(models), nil
 	})
 
 	s.api.Command("settings.provider.save", func(ctx context.Context, args []any) (any, error) {
@@ -943,6 +1294,27 @@ func (s *settingsPlugin) registerCommands() {
 			s.refresh()
 			return nil, nil
 		}
+		models := mergeModelLists(model, s.formModels, stringSliceFromAny(existing["models"]))
+		if len(models) <= 1 {
+			probeKey := key
+			if probeKey == "" {
+				if stored, ok, err := s.secrets.Get(id); err == nil && ok {
+					probeKey = strings.TrimSpace(stored)
+				}
+			}
+			if probeKey != "" {
+				probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				discovered, _, discErr := discoverProviderModels(probeCtx, protocol, baseURL, model, probeKey)
+				cancel()
+				if discErr == nil && len(discovered) > 0 {
+					models = mergeModelLists(model, discovered)
+				} else {
+					models = s.fallbackModelsForProvider(protocol, baseURL, model)
+				}
+			} else {
+				models = s.fallbackModelsForProvider(protocol, baseURL, model)
+			}
+		}
 		next := map[string]any{
 			"id":         id,
 			"name":       name,
@@ -950,6 +1322,7 @@ func (s *settingsPlugin) registerCommands() {
 			"protocol":   protocol,
 			"base_url":   baseURL,
 			"model":      model,
+			"models":     stringSliceToAny(models),
 			"login_url":  "",
 			"has_secret": hasSecret,
 			"key_hint":   hint,
@@ -1018,14 +1391,8 @@ func (s *settingsPlugin) registerCommands() {
 			s.refresh()
 			return nil, nil
 		}
-		if token == "" {
-			s.setMessage("Paste the access token or API key from your provider", settingsRed)
-			s.refresh()
-			return nil, nil
-		}
-		status, checkErr := checkProvider(ctx, protocol, baseURL, token)
-		if checkErr != nil && (status == 401 || status == 403) {
-			s.setMessage("Connection failed: provider rejected the credential (HTTP "+fmt.Sprint(status)+")", settingsRed)
+		if model == "" {
+			s.setMessage("Model name is required", settingsRed)
 			s.refresh()
 			return nil, nil
 		}
@@ -1035,13 +1402,52 @@ func (s *settingsPlugin) registerCommands() {
 		if id != "" {
 			index, existing = s.findProvider(id)
 		}
+		hasSecret := mapBool(existing, "has_secret")
+		hint := mapString(existing, "key_hint")
+		checkKey := token
+		if index >= 0 && token == "" && hasSecret {
+			if mapString(existing, "protocol") != protocol || strings.TrimRight(strings.TrimSpace(mapString(existing, "base_url")), "/") != baseURL {
+				s.setMessage("Re-enter the access token or API key when changing protocol or base URL", settingsRed)
+				s.refresh()
+				return nil, nil
+			}
+			stored, ok, err := s.secrets.Get(id)
+			if err != nil {
+				s.setMessage("Could not read stored credential: "+err.Error(), settingsRed)
+				s.refresh()
+				return nil, nil
+			}
+			if !ok || strings.TrimSpace(stored) == "" {
+				s.setMessage("Paste the access token or API key from your provider", settingsRed)
+				s.refresh()
+				return nil, nil
+			}
+			checkKey = strings.TrimSpace(stored)
+		} else if token == "" {
+			s.setMessage("Paste the access token or API key from your provider", settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		models, status, checkErr := discoverProviderModels(ctx, protocol, baseURL, model, checkKey)
+		if checkErr != nil && (status == 401 || status == 403) {
+			s.setMessage("Connection failed: provider rejected the credential (HTTP "+fmt.Sprint(status)+")", settingsRed)
+			s.refresh()
+			return nil, nil
+		}
+		if checkErr != nil || len(models) <= 1 {
+			models = mergeModelLists(model, models, s.formModels, s.fallbackModelsForProvider(protocol, baseURL, model))
+		}
 		if index < 0 {
 			id = s.newProviderID(name)
 		}
-		if err := s.secrets.Set(id, token); err != nil {
-			s.setMessage("Could not store account token: "+err.Error(), settingsRed)
-			s.refresh()
-			return nil, nil
+		if token != "" {
+			if err := s.secrets.Set(id, token); err != nil {
+				s.setMessage("Could not store account token: "+err.Error(), settingsRed)
+				s.refresh()
+				return nil, nil
+			}
+			hasSecret = true
+			hint = maskSecret(token)
 		}
 		next := map[string]any{
 			"id":         id,
@@ -1050,9 +1456,10 @@ func (s *settingsPlugin) registerCommands() {
 			"protocol":   protocol,
 			"base_url":   baseURL,
 			"model":      model,
+			"models":     stringSliceToAny(models),
 			"login_url":  s.form["login_url"],
-			"has_secret": true,
-			"key_hint":   maskSecret(token),
+			"has_secret": hasSecret,
+			"key_hint":   hint,
 		}
 		if existing != nil && mapString(next, "login_url") == "" {
 			next["login_url"] = mapString(existing, "login_url")
@@ -1136,8 +1543,21 @@ func (s *settingsPlugin) registerCommands() {
 			s.refresh()
 			return nil, nil
 		}
+		models := providerModels(p)
+		if key, ok, err := s.secrets.Get(id); err == nil && ok && strings.TrimSpace(key) != "" {
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			discovered, _, discErr := discoverProviderModels(probeCtx, mapString(p, "protocol"), mapString(p, "base_url"), mapString(p, "model"), strings.TrimSpace(key))
+			cancel()
+			if discErr == nil && len(discovered) > 0 {
+				models = discovered
+			}
+		}
+		next := normalizeProvider(p)
+		next["models"] = stringSliceToAny(models)
+		s.providers[index] = next
+		_ = s.saveProviders()
 		s.syncProviderAdapter()
-		s.setMessage("Active provider set to "+mapString(p, "name"), settingsGreen)
+		s.setMessage(fmt.Sprintf("Active provider set to %s (%d models loaded)", mapString(p, "name"), len(models)), settingsGreen)
 		s.refresh()
 		return id, nil
 	})
@@ -1147,8 +1567,8 @@ func (s *settingsPlugin) registerCommands() {
 			return nil, nil
 		}
 		id, _ := args[0].(string)
-		_, p := s.findProvider(id)
-		if p == nil {
+		index, p := s.findProvider(id)
+		if index < 0 || p == nil {
 			return nil, nil
 		}
 		key, ok, err := s.secrets.Get(id)
@@ -1162,11 +1582,18 @@ func (s *settingsPlugin) registerCommands() {
 			s.refresh()
 			return nil, nil
 		}
-		_, err = checkProvider(ctx, mapString(p, "protocol"), mapString(p, "base_url"), key)
+		models, _, err := discoverProviderModels(ctx, mapString(p, "protocol"), mapString(p, "base_url"), mapString(p, "model"), key)
 		if err != nil {
 			s.setMessage("Connection failed: "+err.Error(), settingsRed)
 		} else {
-			s.setMessage("Connection succeeded for "+mapString(p, "name"), settingsGreen)
+			if len(models) > 0 {
+				next := normalizeProvider(p)
+				next["models"] = stringSliceToAny(models)
+				s.providers[index] = next
+				_ = s.saveProviders()
+				s.syncProviderAdapter()
+			}
+			s.setMessage(fmt.Sprintf("Connection succeeded for %s (%d models loaded)", mapString(p, "name"), len(models)), settingsGreen)
 		}
 		s.refresh()
 		return nil, nil
@@ -1175,6 +1602,7 @@ func (s *settingsPlugin) registerCommands() {
 	s.api.Command("settings.form.test", func(ctx context.Context, args []any) (any, error) {
 		protocol := s.form["protocol"]
 		baseURL := strings.TrimRight(strings.TrimSpace(signalString(s.formBaseURLSig)), "/")
+		model := strings.TrimSpace(signalString(s.formModelSig))
 		key := strings.TrimSpace(signalString(s.formKeySig))
 		if id := s.form["id"]; key == "" && id != "" {
 			stored, ok, err := s.secrets.Get(id)
@@ -1192,11 +1620,18 @@ func (s *settingsPlugin) registerCommands() {
 			s.refresh()
 			return nil, nil
 		}
-		_, err := checkProvider(ctx, protocol, baseURL, key)
+		models, _, err := discoverProviderModels(ctx, protocol, baseURL, model, key)
 		if err != nil {
 			s.setMessage("Connection failed: "+err.Error(), settingsRed)
 		} else {
-			s.setMessage("Connection succeeded", settingsGreen)
+			s.formModels = models
+			if model == "" && len(models) > 0 {
+				s.form["model"] = models[0]
+				if s.formModelSig != nil {
+					s.formModelSig.Set(models[0])
+				}
+			}
+			s.setMessage(fmt.Sprintf("Connection succeeded (%d models loaded)", len(models)), settingsGreen)
 		}
 		s.refresh()
 		return nil, nil
@@ -1241,6 +1676,100 @@ func (s *settingsPlugin) registerCommands() {
 		}
 		return completeProvider(ctx, mapString(p, "protocol"), mapString(p, "base_url"), mapString(p, "model"), key, prompt)
 	})
+
+	s.api.Command("settings.runtime.env", func(ctx context.Context, args []any) (any, error) {
+		return s.buildRuntimeEnv(), nil
+	})
+}
+
+func builtinEnvVarForBaseURL(baseURL string) string {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	switch host {
+	case "api.minimaxi.com", "api.minimax.cn":
+		return "MINIMAX_CN_API_KEY"
+	case "api.minimax.io", "api.minimax.chat":
+		return "MINIMAX_API_KEY"
+	case "api.openai.com":
+		return "OPENAI_API_KEY"
+	case "api.anthropic.com":
+		return "ANTHROPIC_API_KEY"
+	case "api.deepseek.com":
+		return "DEEPSEEK_API_KEY"
+	case "generativelanguage.googleapis.com":
+		return "GEMINI_API_KEY"
+	case "opencode.ai":
+		return "OPENCODE_API_KEY"
+	}
+	return ""
+}
+
+func (s *settingsPlugin) buildRuntimeEnv() map[string]any {
+	configured := s.configuredProviders()
+	// Put the active provider last so its credential wins when multiple
+	// configured providers share the same built-in env var.
+	ordered := make([]map[string]any, 0, len(configured))
+	var activeProvider map[string]any
+	for _, p := range configured {
+		if mapString(p, "id") == s.activeID {
+			activeProvider = p
+			continue
+		}
+		ordered = append(ordered, p)
+	}
+	if activeProvider != nil {
+		ordered = append(ordered, activeProvider)
+	}
+	envMap := map[string]string{}
+	custom := make([]any, 0)
+	usedSlugs := map[string]int{}
+	customSeq := 0
+	for _, p := range ordered {
+		id := mapString(p, "id")
+		key, ok, err := s.secrets.Get(id)
+		if err != nil || !ok || strings.TrimSpace(key) == "" {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		baseURL := strings.TrimRight(strings.TrimSpace(mapString(p, "base_url")), "/")
+		if envVar := builtinEnvVarForBaseURL(baseURL); envVar != "" {
+			envMap[envVar] = key
+			continue
+		}
+		customSeq++
+		envVar := fmt.Sprintf("LOOMOS_PROVIDER_KEY_%d", customSeq)
+		envMap[envVar] = key
+		slug := makeSlug(mapString(p, "name"))
+		if slug == "" {
+			slug = makeSlug(id)
+		}
+		if slug == "" {
+			slug = fmt.Sprintf("custom-%d", customSeq)
+		}
+		usedSlugs[slug]++
+		if usedSlugs[slug] > 1 {
+			slug = fmt.Sprintf("%s-%d", slug, usedSlugs[slug])
+		}
+		custom = append(custom, map[string]any{
+			"id":       slug,
+			"name":     stringOr(mapString(p, "name"), slug),
+			"protocol": stringOr(mapString(p, "protocol"), settingsProtocolOpenAI),
+			"base_url": baseURL,
+			"models":   stringSliceToAny(providerModels(p)),
+			"env_var":  envVar,
+		})
+	}
+	envList := make([]any, 0, len(envMap))
+	for k, v := range envMap {
+		envList = append(envList, k+"="+v)
+	}
+	return map[string]any{
+		"env":              envList,
+		"custom_providers": custom,
+	}
 }
 
 func providerRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -1270,9 +1799,32 @@ func anthropicModelsURL(base string) string {
 	return base + "/v1/models"
 }
 
+type chatMessage struct {
+	Role    string
+	Content string
+}
+
+type completionResult struct {
+	Text         string
+	Thinking     string
+	InputTokens  int
+	OutputTokens int
+	CachedTokens int
+	TotalTokens  int
+}
+
 func providerClient() *http.Client {
 	return &http.Client{
 		Timeout: 4 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("provider redirects are not allowed")
+		},
+	}
+}
+
+func completeClient() *http.Client {
+	return &http.Client{
+		Timeout: 120 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return fmt.Errorf("provider redirects are not allowed")
 		},
@@ -1287,12 +1839,24 @@ func drainBody(resp *http.Response) {
 	_ = resp.Body.Close()
 }
 
-func checkProvider(ctx context.Context, protocol, baseURL, apiKey string) (int, error) {
+func checkProvider(ctx context.Context, protocol, baseURL, model, apiKey string) (int, error) {
+	_, status, err := discoverProviderModels(ctx, protocol, baseURL, model, apiKey)
+	return status, err
+}
+
+func fetchProviderModels(ctx context.Context, protocol, baseURL, apiKey string) ([]string, int, error) {
 	if err := validateBaseURL(baseURL); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
-	reqCtx, cancel := providerRequestContext(ctx)
-	defer cancel()
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if ctx == nil {
+		reqCtx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+	}
 	var endpoint string
 	switch protocol {
 	case settingsProtocolAnthropic:
@@ -1304,7 +1868,7 @@ func checkProvider(ctx context.Context, protocol, baseURL, apiKey string) (int, 
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return 0, fmt.Errorf("invalid provider request")
+		return nil, 0, fmt.Errorf("invalid provider request")
 	}
 	req.Header.Set("Accept", "application/json")
 	switch protocol {
@@ -1318,6 +1882,130 @@ func checkProvider(ctx context.Context, protocol, baseURL, apiKey string) (int, 
 	}
 	resp, err := providerClient().Do(req)
 	if err != nil {
+		return nil, 0, fmt.Errorf("request failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	status := resp.StatusCode
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, status, fmt.Errorf("read models response failed")
+	}
+	if status < 200 || status >= 300 {
+		return nil, status, fmt.Errorf("provider returned HTTP %d", status)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil, status, nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, status, nil
+	}
+	var models []string
+	switch protocol {
+	case settingsProtocolGemini:
+		list, _ := root["models"].([]any)
+		for _, raw := range list {
+			item, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if methods, hasMethods := item["supportedGenerationMethods"].([]any); hasMethods && len(methods) > 0 {
+				supportsGenerate := false
+				for _, m := range methods {
+					if s, ok := m.(string); ok && s == "generateContent" {
+						supportsGenerate = true
+						break
+					}
+				}
+				if !supportsGenerate {
+					continue
+				}
+			}
+			name := strings.TrimSpace(mapString(item, "name"))
+			name = strings.TrimPrefix(name, "models/")
+			if name != "" {
+				models = append(models, name)
+			}
+		}
+	case settingsProtocolAnthropic:
+		list, _ := root["data"].([]any)
+		if len(list) == 0 {
+			list, _ = root["models"].([]any)
+		}
+		for _, raw := range list {
+			item, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if id := strings.TrimSpace(mapString(item, "id")); id != "" {
+				models = append(models, id)
+			}
+		}
+	default:
+		list, _ := root["data"].([]any)
+		for _, raw := range list {
+			item, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if id := strings.TrimSpace(mapString(item, "id")); id != "" {
+				models = append(models, id)
+			}
+		}
+	}
+	return mergeModelLists("", models), status, nil
+}
+
+func discoverProviderModels(ctx context.Context, protocol, baseURL, model, apiKey string) ([]string, int, error) {
+	models, status, err := fetchProviderModels(ctx, protocol, baseURL, apiKey)
+	if err == nil {
+		if len(models) > 0 {
+			return mergeModelLists(model, models), status, nil
+		}
+		return fallbackModelsForProvider(protocol, baseURL, model), status, nil
+	}
+	if status == 401 || status == 403 {
+		return nil, status, err
+	}
+	if protocol == settingsProtocolAnthropic && (status == 404 || status == 405) && strings.TrimSpace(model) != "" {
+		reqCtx := ctx
+		var cancel context.CancelFunc
+		if ctx == nil {
+			reqCtx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+		} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			reqCtx, cancel = context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+		}
+		probeStatus, probeErr := probeAnthropicMessages(reqCtx, baseURL, model, apiKey)
+		if probeErr == nil {
+			return fallbackModelsForProvider(protocol, baseURL, model), probeStatus, nil
+		}
+		return nil, probeStatus, probeErr
+	}
+	return nil, status, err
+}
+
+func probeAnthropicMessages(ctx context.Context, baseURL, model, apiKey string) (int, error) {
+	payload := map[string]any{
+		"model":      strings.TrimSpace(model),
+		"max_tokens": 1,
+		"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return 0, fmt.Errorf("encode provider request failed")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, anthropicMessagesURL(baseURL), strings.NewReader(string(bodyBytes)))
+	if err != nil {
+		return 0, fmt.Errorf("invalid provider request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("x-api-key", apiKey)
+	req.Header.Set("anthropic-version", "2023-06-01")
+	resp, err := providerClient().Do(req)
+	if err != nil {
 		return 0, fmt.Errorf("request failed: %v", err)
 	}
 	status := resp.StatusCode
@@ -1328,89 +2016,991 @@ func checkProvider(ctx context.Context, protocol, baseURL, apiKey string) (int, 
 	return status, fmt.Errorf("provider returned HTTP %d", status)
 }
 
+func intFromAny(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case float32:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case int32:
+		return int(n)
+	}
+	return 0
+}
+
+func sanitizeProviderError(data []byte, apiKey string) string {
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return ""
+	}
+	msg := ""
+	if errObj, ok := root["error"].(map[string]any); ok {
+		msg = mapString(errObj, "message")
+	}
+	if msg == "" {
+		msg = mapString(root, "message")
+	}
+	msg = strings.TrimSpace(msg)
+	if apiKey != "" && msg != "" {
+		msg = strings.ReplaceAll(msg, apiKey, "[redacted]")
+	}
+	if len(msg) > 200 {
+		msg = msg[:197] + "..."
+	}
+	return msg
+}
+
+var extendedThinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+type modelThinkingProfile struct {
+	Levels           []string
+	AdaptiveThinking bool
+	ThinkingFormat   string
+	LevelMap         map[string]string
+}
+
+func computeSupportedThinkingLevels(reasoning bool, rawMap map[string]any) ([]string, map[string]string) {
+	if !reasoning {
+		return []string{"off"}, nil
+	}
+	levels := make([]string, 0, len(extendedThinkingLevels))
+	levelMap := map[string]string{}
+	for _, level := range extendedThinkingLevels {
+		val, present := rawMap[level]
+		if present && val == nil {
+			continue
+		}
+		if (level == "xhigh" || level == "max") && (!present || val == nil) {
+			continue
+		}
+		levels = append(levels, level)
+		if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+			levelMap[level] = strings.TrimSpace(s)
+		}
+	}
+	if len(levels) == 0 {
+		return []string{"off"}, nil
+	}
+	return levels, levelMap
+}
+
+func containsLevel(levels []string, target string) bool {
+	for _, l := range levels {
+		if l == target {
+			return true
+		}
+	}
+	return false
+}
+
+func clampThinkingLevel(levels []string, requested string) string {
+	if len(levels) == 0 {
+		return "off"
+	}
+	req := strings.ToLower(strings.TrimSpace(requested))
+	if req == "" {
+		if containsLevel(levels, "off") {
+			return "off"
+		}
+		if containsLevel(levels, "medium") {
+			return "medium"
+		}
+		if containsLevel(levels, "high") {
+			return "high"
+		}
+		return levels[0]
+	}
+	if containsLevel(levels, req) {
+		return req
+	}
+	reqIdx := -1
+	for i, l := range extendedThinkingLevels {
+		if l == req {
+			reqIdx = i
+			break
+		}
+	}
+	if reqIdx < 0 {
+		return levels[0]
+	}
+	for i := reqIdx; i < len(extendedThinkingLevels); i++ {
+		if containsLevel(levels, extendedThinkingLevels[i]) {
+			return extendedThinkingLevels[i]
+		}
+	}
+	for i := reqIdx - 1; i >= 0; i-- {
+		if containsLevel(levels, extendedThinkingLevels[i]) {
+			return extendedThinkingLevels[i]
+		}
+	}
+	return levels[0]
+}
+
+type piDataFileMeta struct {
+	Slug string
+	Path string
+	Size int64
+}
+
+type piCatalogEntry struct {
+	Slug    string
+	ID      string
+	LowerID string
+	API     string
+	Host    string
+	Profile modelThinkingProfile
+}
+
+func defaultThinkingProfile() modelThinkingProfile {
+	return modelThinkingProfile{Levels: []string{"off", "minimal", "low", "medium", "high"}}
+}
+
+func isDir(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+func fileStamp(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return "0:0"
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "0:0"
+	}
+	return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
+}
+
+func urlHost(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
+func protocolMatchesPiAPI(protocol, api string) bool {
+	api = strings.ToLower(strings.TrimSpace(api))
+	if api == "" {
+		return false
+	}
+	switch protocol {
+	case settingsProtocolAnthropic:
+		return strings.Contains(api, "anthropic")
+	case settingsProtocolGemini:
+		return strings.Contains(api, "google") || strings.Contains(api, "gemini")
+	default:
+		return strings.Contains(api, "openai") || api == "mistral-conversations"
+	}
+}
+
+func piDataDirFromInstallRoot(installRoot string) string {
+	verBytes, err := os.ReadFile(filepath.Join(installRoot, "current-version"))
+	if err != nil {
+		return ""
+	}
+	version := strings.TrimSpace(string(verBytes))
+	if version == "" || strings.Contains(version, "/") || strings.Contains(version, "\\") || strings.Contains(version, "..") {
+		return ""
+	}
+	dataDir := filepath.Join(installRoot, "releases", version, "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data")
+	if isDir(dataDir) {
+		return dataDir
+	}
+	return ""
+}
+
+func resolvePiAIDataDir(agentDir string) string {
+	if envDir := strings.TrimSpace(os.Getenv("PI_AI_DATA_DIR")); envDir != "" && isDir(envDir) {
+		return envDir
+	}
+	if agentDir != "" {
+		if dir := piDataDirFromInstallRoot(filepath.Join(agentDir, "install")); dir != "" {
+			return dir
+		}
+	}
+	// Keep hermetic tests isolated when PI_CODING_AGENT_DIR is explicitly set.
+	if strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")) != "" {
+		return ""
+	}
+	candidates := []string{"pi", "pi.cmd", "pi.exe"}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		for _, name := range candidates {
+			binPath := filepath.Join(dir, name)
+			info, err := os.Stat(binPath)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			resolved := binPath
+			if sym, err := filepath.EvalSymlinks(binPath); err == nil && sym != "" {
+				resolved = sym
+			}
+			cur := filepath.Dir(resolved)
+			for i := 0; i < 6; i++ {
+				if d := filepath.Join(cur, "pi-ai", "dist", "providers", "data"); isDir(d) {
+					return d
+				}
+				if d := filepath.Join(cur, "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data"); isDir(d) {
+					return d
+				}
+				if d := piDataDirFromInstallRoot(filepath.Join(cur, "install")); d != "" {
+					return d
+				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
+			}
+		}
+	}
+	return ""
+}
+
+func piAgentDir() string {
+	if dir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); dir != "" {
+		return strings.TrimRight(dir, "/")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return strings.TrimRight(home, "/") + "/.pi/agent"
+	}
+	return ""
+}
+
+func parseProfileFromModelMap(m map[string]any) (string, modelThinkingProfile, bool) {
+	id := strings.TrimSpace(mapString(m, "id"))
+	if id == "" {
+		return "", modelThinkingProfile{}, false
+	}
+	reasoning := true
+	if r, ok := m["reasoning"].(bool); ok {
+		reasoning = r
+	}
+	rawMap, _ := m["thinkingLevelMap"].(map[string]any)
+	levels, levelMap := computeSupportedThinkingLevels(reasoning, rawMap)
+	adaptive := false
+	format := ""
+	if compat, ok := m["compat"].(map[string]any); ok {
+		adaptive = mapBool(compat, "forceAdaptiveThinking")
+		format = strings.TrimSpace(mapString(compat, "thinkingFormat"))
+	}
+	return strings.ToLower(id), modelThinkingProfile{
+		Levels:           levels,
+		AdaptiveThinking: adaptive,
+		ThinkingFormat:   format,
+		LevelMap:         levelMap,
+	}, true
+}
+
+func parseCatalogEntry(slug, fallbackAPI, fallbackBaseURL string, m map[string]any) (piCatalogEntry, bool) {
+	if t := strings.TrimSpace(mapString(m, "type")); t != "" && t != "chat" {
+		return piCatalogEntry{}, false
+	}
+	id := strings.TrimSpace(mapString(m, "id"))
+	if id == "" {
+		return piCatalogEntry{}, false
+	}
+	lowerID, prof, ok := parseProfileFromModelMap(m)
+	if !ok {
+		return piCatalogEntry{}, false
+	}
+	api := strings.TrimSpace(mapString(m, "api"))
+	if api == "" {
+		api = strings.TrimSpace(fallbackAPI)
+	}
+	baseURL := strings.TrimSpace(mapString(m, "baseUrl"))
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(fallbackBaseURL)
+	}
+	return piCatalogEntry{
+		Slug:    slug,
+		ID:      id,
+		LowerID: lowerID,
+		API:     api,
+		Host:    urlHost(baseURL),
+		Profile: prof,
+	}, true
+}
+
+func (s *settingsPlugin) resetPiCatalogIfNeeded() (string, string) {
+	agentDir := piAgentDir()
+	dataDir := resolvePiAIDataDir(agentDir)
+	storeStamp := "0:0"
+	userStamp := "0:0"
+	if agentDir != "" {
+		storeStamp = fileStamp(filepath.Join(agentDir, "models-store.json"))
+		userStamp = fileStamp(filepath.Join(agentDir, "models.json"))
+	}
+	stamp := fmt.Sprintf("%s|%s|%s|%s", agentDir, dataDir, storeStamp, userStamp)
+	if s.piCatalogStamp != stamp || s.piLoadedFiles == nil {
+		s.piCatalogStamp = stamp
+		s.piCatalogDataDir = dataDir
+		s.piDataFiles = nil
+		s.piDataFilesDone = false
+		s.piLocalDone = false
+		s.piLoadedFiles = map[string][]piCatalogEntry{}
+		s.piHostSlugs = map[string][]string{}
+		s.piStoreEntries = nil
+		s.piUserEntries = nil
+		s.piResolvedCache = map[string]modelThinkingProfile{}
+	}
+	return agentDir, dataDir
+}
+
+func (s *settingsPlugin) ensurePiLocalStores(agentDir string) {
+	if s.piLocalDone || agentDir == "" {
+		return
+	}
+	s.piLocalDone = true
+
+	// Layer 2: dynamically refreshed catalog in <agentDir>/models-store.json.
+	if raw, err := os.ReadFile(filepath.Join(agentDir, "models-store.json")); err == nil {
+		var root map[string]any
+		if err := json.Unmarshal(raw, &root); err == nil {
+			for slug, pv := range root {
+				pm, ok := pv.(map[string]any)
+				if !ok {
+					continue
+				}
+				list, ok := pm["models"].([]any)
+				if !ok {
+					continue
+				}
+				for _, mv := range list {
+					mm, ok := mv.(map[string]any)
+					if !ok {
+						continue
+					}
+					if entry, ok := parseCatalogEntry(slug, "", "", mm); ok {
+						s.piStoreEntries = append(s.piStoreEntries, entry)
+					}
+				}
+			}
+		}
+	}
+
+	// Layer 3: user overrides in <agentDir>/models.json (metadata only; ignore apiKey).
+	if raw, err := os.ReadFile(filepath.Join(agentDir, "models.json")); err == nil {
+		var root map[string]any
+		if err := json.Unmarshal(raw, &root); err == nil {
+			if provs, ok := root["providers"].(map[string]any); ok {
+				for slug, pv := range provs {
+					pm, ok := pv.(map[string]any)
+					if !ok {
+						continue
+					}
+					fallbackAPI := mapString(pm, "api")
+					fallbackBaseURL := mapString(pm, "baseUrl")
+					list, ok := pm["models"].([]any)
+					if !ok {
+						continue
+					}
+					for _, mv := range list {
+						mm, ok := mv.(map[string]any)
+						if !ok {
+							continue
+						}
+						if entry, ok := parseCatalogEntry(slug, fallbackAPI, fallbackBaseURL, mm); ok {
+							s.piUserEntries = append(s.piUserEntries, entry)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *settingsPlugin) ensurePiDataFiles(dataDir string) {
+	if s.piDataFilesDone || dataDir == "" {
+		return
+	}
+	s.piDataFilesDone = true
+	dirEntries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return
+	}
+	files := make([]piDataFileMeta, 0, len(dirEntries))
+	for _, de := range dirEntries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		var size int64
+		if info, err := de.Info(); err == nil {
+			size = info.Size()
+		}
+		slug := strings.TrimSuffix(name, ".json")
+		files = append(files, piDataFileMeta{
+			Slug: slug,
+			Path: filepath.Join(dataDir, name),
+			Size: size,
+		})
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].Size != files[j].Size {
+			return files[i].Size < files[j].Size
+		}
+		return files[i].Slug < files[j].Slug
+	})
+	s.piDataFiles = files
+}
+
+func (s *settingsPlugin) loadPiDataFile(meta piDataFileMeta) []piCatalogEntry {
+	if entries, ok := s.piLoadedFiles[meta.Slug]; ok {
+		return entries
+	}
+	raw, err := os.ReadFile(meta.Path)
+	if err != nil {
+		s.piLoadedFiles[meta.Slug] = nil
+		return nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		s.piLoadedFiles[meta.Slug] = nil
+		return nil
+	}
+	var entries []piCatalogEntry
+	for apiName, apiVal := range root {
+		apiMap, ok := apiVal.(map[string]any)
+		if !ok {
+			continue
+		}
+		for key, entryVal := range apiMap {
+			if !strings.HasPrefix(key, "chat:") {
+				continue
+			}
+			mm, ok := entryVal.(map[string]any)
+			if !ok {
+				continue
+			}
+			if entry, ok := parseCatalogEntry(meta.Slug, apiName, "", mm); ok {
+				entries = append(entries, entry)
+			}
+		}
+	}
+	s.piLoadedFiles[meta.Slug] = entries
+	return entries
+}
+
+func (s *settingsPlugin) piDataFilesForHost(dataDir, host string) []piDataFileMeta {
+	if dataDir == "" || host == "" || isLoopbackHost(host) {
+		return nil
+	}
+	s.ensurePiDataFiles(dataDir)
+	if slugs, ok := s.piHostSlugs[host]; ok {
+		out := make([]piDataFileMeta, 0, len(slugs))
+		for _, slug := range slugs {
+			for _, meta := range s.piDataFiles {
+				if meta.Slug == slug {
+					out = append(out, meta)
+					break
+				}
+			}
+		}
+		return out
+	}
+	var matched []piDataFileMeta
+	var slugs []string
+	for _, meta := range s.piDataFiles {
+		if entries, loaded := s.piLoadedFiles[meta.Slug]; loaded {
+			found := false
+			for _, e := range entries {
+				if e.Host == host {
+					found = true
+					break
+				}
+			}
+			if found {
+				matched = append(matched, meta)
+				slugs = append(slugs, meta.Slug)
+			}
+			continue
+		}
+		raw, err := os.ReadFile(meta.Path)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(strings.ToLower(string(raw)), host) {
+			entries := s.loadPiDataFile(meta)
+			found := false
+			for _, e := range entries {
+				if e.Host == host {
+					found = true
+					break
+				}
+			}
+			if found {
+				matched = append(matched, meta)
+				slugs = append(slugs, meta.Slug)
+			}
+		}
+	}
+	s.piHostSlugs[host] = slugs
+	return matched
+}
+
+func findInEntries(entries []piCatalogEntry, protocol, host, lowerID string, requireHost bool) (modelThinkingProfile, bool) {
+	bestScore := 0
+	var best modelThinkingProfile
+	for _, e := range entries {
+		if e.LowerID != lowerID {
+			continue
+		}
+		hostMatch := host != "" && e.Host == host
+		if requireHost && !hostMatch {
+			continue
+		}
+		protoMatch := protocolMatchesPiAPI(protocol, e.API)
+		score := 1
+		if hostMatch && protoMatch {
+			score = 4
+		} else if hostMatch {
+			score = 3
+		} else if protoMatch {
+			score = 2
+		}
+		if score > bestScore {
+			bestScore = score
+			best = e.Profile
+			if score == 4 {
+				break
+			}
+		}
+	}
+	if bestScore == 0 {
+		return modelThinkingProfile{}, false
+	}
+	return best, true
+}
+
+func cloneThinkingProfile(p modelThinkingProfile) modelThinkingProfile {
+	out := p
+	if p.Levels != nil {
+		out.Levels = append([]string(nil), p.Levels...)
+	}
+	if p.LevelMap != nil {
+		out.LevelMap = make(map[string]string, len(p.LevelMap))
+		for k, v := range p.LevelMap {
+			out.LevelMap[k] = v
+		}
+	}
+	return out
+}
+
+func (s *settingsPlugin) resolveThinkingProfile(protocol, baseURL, modelID string) modelThinkingProfile {
+	lowerID := strings.ToLower(strings.TrimSpace(modelID))
+	if lowerID == "" {
+		return defaultThinkingProfile()
+	}
+	agentDir, dataDir := s.resetPiCatalogIfNeeded()
+	host := urlHost(baseURL)
+	cacheKey := protocol + "|" + host + "|" + lowerID
+	if cached, ok := s.piResolvedCache[cacheKey]; ok {
+		return cloneThinkingProfile(cached)
+	}
+	s.ensurePiLocalStores(agentDir)
+
+	var resolved modelThinkingProfile
+	found := false
+
+	// 1. User overrides in models.json (host match first, then protocol/ID match).
+	if prof, ok := findInEntries(s.piUserEntries, protocol, host, lowerID, true); ok {
+		resolved, found = prof, true
+	} else if prof, ok := findInEntries(s.piUserEntries, protocol, host, lowerID, false); ok {
+		resolved, found = prof, true
+	}
+
+	// 2. Dynamically refreshed catalog in models-store.json.
+	if !found {
+		if prof, ok := findInEntries(s.piStoreEntries, protocol, host, lowerID, true); ok {
+			resolved, found = prof, true
+		} else if prof, ok := findInEntries(s.piStoreEntries, protocol, host, lowerID, false); ok {
+			resolved, found = prof, true
+		}
+	}
+
+	// 3. Bundled pi-ai provider data matching the configured host.
+	if !found && dataDir != "" && host != "" && !isLoopbackHost(host) {
+		var hostEntries []piCatalogEntry
+		for _, meta := range s.piDataFilesForHost(dataDir, host) {
+			hostEntries = append(hostEntries, s.loadPiDataFile(meta)...)
+		}
+		if prof, ok := findInEntries(hostEntries, protocol, host, lowerID, true); ok {
+			resolved, found = prof, true
+		}
+	}
+
+	// 4. Bundled pi-ai provider data matching the model ID (smallest files first).
+	if !found && dataDir != "" {
+		s.ensurePiDataFiles(dataDir)
+		var fallbackMatch modelThinkingProfile
+		hasFallbackMatch := false
+		for _, meta := range s.piDataFiles {
+			var entries []piCatalogEntry
+			if cached, loaded := s.piLoadedFiles[meta.Slug]; loaded {
+				entries = cached
+			} else {
+				raw, err := os.ReadFile(meta.Path)
+				if err != nil {
+					continue
+				}
+				if !strings.Contains(strings.ToLower(string(raw)), lowerID) {
+					continue
+				}
+				entries = s.loadPiDataFile(meta)
+			}
+			for _, e := range entries {
+				if e.LowerID != lowerID {
+					continue
+				}
+				if protocolMatchesPiAPI(protocol, e.API) {
+					resolved, found = e.Profile, true
+					break
+				}
+				if !hasFallbackMatch {
+					fallbackMatch = e.Profile
+					hasFallbackMatch = true
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found && hasFallbackMatch {
+			resolved, found = fallbackMatch, true
+		}
+	}
+
+	if !found {
+		resolved = defaultThinkingProfile()
+	}
+	s.piResolvedCache[cacheKey] = resolved
+	return cloneThinkingProfile(resolved)
+}
+
+func (s *settingsPlugin) thinkingOptionFor(p map[string]any, modelID, currentLevel string) pluginapi.AgentOption {
+	protocol := mapString(p, "protocol")
+	baseURL := mapString(p, "base_url")
+	if strings.TrimSpace(modelID) == "" {
+		modelID = strings.TrimSpace(mapString(p, "model"))
+	}
+	profile := s.resolveThinkingProfile(protocol, baseURL, modelID)
+	value := clampThinkingLevel(profile.Levels, currentLevel)
+	return pluginapi.AgentOption{
+		ID:       "thinking",
+		Label:    "Thinking",
+		Value:    value,
+		Choices:  append([]string(nil), profile.Levels...),
+		Category: "thinking",
+	}
+}
+
+func thinkingBudgetTokens(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "minimal":
+		return 1024
+	case "low":
+		return 2048
+	case "medium":
+		return 4096
+	case "high":
+		return 8192
+	case "xhigh":
+		return 16384
+	case "max":
+		return 32768
+	default:
+		return 0
+	}
+}
+
+func geminiThinkingBudgetTokens(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "minimal":
+		return 1024
+	case "low":
+		return 2048
+	case "medium":
+		return 4096
+	case "high":
+		return 8192
+	case "xhigh":
+		return 16384
+	case "max":
+		return 24576
+	default:
+		return 0
+	}
+}
+
 func completeProvider(ctx context.Context, protocol, baseURL, model, apiKey, prompt string) (string, error) {
-	if err := validateBaseURL(baseURL); err != nil {
+	profile := modelThinkingProfile{Levels: []string{"off"}}
+	res, err := completeProviderMessages(ctx, protocol, baseURL, model, apiKey, "off", profile, []chatMessage{{Role: "user", Content: prompt}})
+	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(model) == "" {
-		return "", fmt.Errorf("model is required")
+	return res.Text, nil
+}
+
+func completeProviderMessages(ctx context.Context, protocol, baseURL, model, apiKey, thinking string, profile modelThinkingProfile, messages []chatMessage) (completionResult, error) {
+	var result completionResult
+	if err := validateBaseURL(baseURL); err != nil {
+		return result, err
 	}
-	reqCtx, cancel := providerRequestContext(ctx)
-	defer cancel()
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return result, fmt.Errorf("model is required")
+	}
+	if len(messages) == 0 {
+		return result, fmt.Errorf("message is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+	}
+	thinkLevel := clampThinkingLevel(profile.Levels, thinking)
+	wireLevel := thinkLevel
+	if profile.LevelMap != nil {
+		if mapped := strings.TrimSpace(profile.LevelMap[thinkLevel]); mapped != "" {
+			wireLevel = mapped
+		}
+	}
 	var endpoint string
 	var payload any
 	headers := map[string]string{"Content-Type": "application/json", "Accept": "application/json"}
 	switch protocol {
 	case settingsProtocolAnthropic:
 		endpoint = anthropicMessagesURL(baseURL)
-		payload = map[string]any{
-			"model":      model,
-			"max_tokens": 512,
-			"messages":   []any{map[string]any{"role": "user", "content": prompt}},
+		apiMsgs := make([]any, 0, len(messages))
+		for _, m := range messages {
+			role := m.Role
+			if role != "assistant" {
+				role = "user"
+			}
+			apiMsgs = append(apiMsgs, map[string]any{"role": role, "content": m.Content})
 		}
+		body := map[string]any{
+			"model":      model,
+			"max_tokens": 4096,
+			"messages":   apiMsgs,
+		}
+		if thinkLevel != "off" {
+			if profile.AdaptiveThinking {
+				body["max_tokens"] = 16384
+				body["thinking"] = map[string]any{
+					"type":    "adaptive",
+					"display": "summarized",
+				}
+				body["output_config"] = map[string]any{
+					"effort": wireLevel,
+				}
+			} else if budget := thinkingBudgetTokens(thinkLevel); budget > 0 {
+				body["max_tokens"] = budget + 4096
+				body["thinking"] = map[string]any{
+					"type":          "enabled",
+					"budget_tokens": budget,
+				}
+			}
+		}
+		payload = body
 		headers["x-api-key"] = apiKey
 		headers["anthropic-version"] = "2023-06-01"
 	case settingsProtocolGemini:
 		endpoint = providerEndpoint(baseURL, "/models/"+url.PathEscape(model)+":generateContent")
-		payload = map[string]any{
-			"contents": []any{map[string]any{"parts": []any{map[string]any{"text": prompt}}}},
+		contents := make([]any, 0, len(messages))
+		for _, m := range messages {
+			role := "user"
+			if m.Role == "assistant" {
+				role = "model"
+			}
+			contents = append(contents, map[string]any{
+				"role":  role,
+				"parts": []any{map[string]any{"text": m.Content}},
+			})
 		}
+		body := map[string]any{
+			"contents": contents,
+		}
+		if budget := geminiThinkingBudgetTokens(thinkLevel); budget > 0 {
+			body["generationConfig"] = map[string]any{
+				"thinkingConfig": map[string]any{
+					"thinkingBudget": budget,
+				},
+			}
+		}
+		payload = body
 		headers["x-goog-api-key"] = apiKey
 	default:
 		endpoint = providerEndpoint(baseURL, "/chat/completions")
-		payload = map[string]any{
-			"model":    model,
-			"messages": []any{map[string]any{"role": "user", "content": prompt}},
+		apiMsgs := make([]any, 0, len(messages))
+		for _, m := range messages {
+			role := m.Role
+			if role != "assistant" && role != "system" {
+				role = "user"
+			}
+			apiMsgs = append(apiMsgs, map[string]any{"role": role, "content": m.Content})
 		}
+		body := map[string]any{
+			"model":    model,
+			"messages": apiMsgs,
+		}
+		switch profile.ThinkingFormat {
+		case "deepseek":
+			if thinkLevel == "off" {
+				if containsLevel(profile.Levels, "off") {
+					body["thinking"] = map[string]any{"type": "disabled"}
+				}
+			} else {
+				body["thinking"] = map[string]any{"type": "enabled"}
+				body["reasoning_effort"] = wireLevel
+			}
+		case "zai":
+			if thinkLevel == "off" {
+				body["thinking"] = map[string]any{"type": "disabled"}
+			} else {
+				body["thinking"] = map[string]any{"type": "enabled", "clear_thinking": false}
+				body["reasoning_effort"] = wireLevel
+			}
+		case "qwen":
+			body["enable_thinking"] = thinkLevel != "off"
+			if thinkLevel != "off" {
+				body["reasoning_effort"] = wireLevel
+			}
+		default:
+			if thinkLevel != "off" {
+				effort := wireLevel
+				if effort == "minimal" {
+					effort = "low"
+				}
+				body["reasoning_effort"] = effort
+			}
+		}
+		payload = body
 		headers["Authorization"] = "Bearer " + apiKey
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("encode provider request failed")
+		return result, fmt.Errorf("encode provider request failed")
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, strings.NewReader(string(bodyBytes)))
 	if err != nil {
-		return "", fmt.Errorf("invalid provider request")
+		return result, fmt.Errorf("invalid provider request")
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := providerClient().Do(req)
+	resp, err := completeClient().Do(req)
 	if err != nil {
-		return "", fmt.Errorf("request failed: %v", err)
+		return result, fmt.Errorf("request failed: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return "", fmt.Errorf("read provider response failed")
+		return result, fmt.Errorf("read provider response failed")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
+		detail := sanitizeProviderError(data, apiKey)
+		if detail != "" {
+			return result, fmt.Errorf("provider returned HTTP %d: %s", resp.StatusCode, detail)
+		}
+		return result, fmt.Errorf("provider returned HTTP %d", resp.StatusCode)
 	}
 	var root map[string]any
 	if err := json.Unmarshal(data, &root); err != nil {
-		return "", fmt.Errorf("provider returned invalid JSON")
+		return result, fmt.Errorf("provider returned invalid JSON")
 	}
 	switch protocol {
 	case settingsProtocolAnthropic:
 		content, _ := root["content"].([]any)
-		if len(content) > 0 {
-			block, _ := content[0].(map[string]any)
-			if text, _ := block["text"].(string); text != "" {
-				return text, nil
+		var textParts []string
+		var thinkingParts []string
+		var fallbackText []string
+		for _, raw := range content {
+			block, ok := raw.(map[string]any)
+			if !ok {
+				continue
 			}
+			blockType := mapString(block, "type")
+			switch blockType {
+			case "thinking":
+				t := mapString(block, "thinking")
+				if t == "" {
+					t = mapString(block, "text")
+				}
+				if t != "" {
+					thinkingParts = append(thinkingParts, t)
+				}
+			case "text":
+				if t := mapString(block, "text"); t != "" {
+					textParts = append(textParts, t)
+				}
+			default:
+				if t := mapString(block, "text"); t != "" {
+					fallbackText = append(fallbackText, t)
+				}
+			}
+		}
+		if len(textParts) == 0 && len(fallbackText) > 0 {
+			textParts = fallbackText
+		}
+		result.Text = strings.Join(textParts, "\n")
+		result.Thinking = strings.Join(thinkingParts, "\n")
+		if usage, ok := root["usage"].(map[string]any); ok {
+			result.InputTokens = intFromAny(usage["input_tokens"])
+			result.OutputTokens = intFromAny(usage["output_tokens"])
+			result.CachedTokens = intFromAny(usage["cache_read_input_tokens"])
+			result.TotalTokens = result.InputTokens + result.OutputTokens + result.CachedTokens
 		}
 	case settingsProtocolGemini:
 		candidates, _ := root["candidates"].([]any)
+		var textParts []string
+		var thinkingParts []string
 		if len(candidates) > 0 {
 			candidate, _ := candidates[0].(map[string]any)
 			content, _ := candidate["content"].(map[string]any)
 			parts, _ := content["parts"].([]any)
-			if len(parts) > 0 {
-				part, _ := parts[0].(map[string]any)
-				if text, _ := part["text"].(string); text != "" {
-					return text, nil
+			for _, raw := range parts {
+				part, ok := raw.(map[string]any)
+				if !ok {
+					continue
 				}
+				t := mapString(part, "text")
+				if t == "" {
+					continue
+				}
+				if mapBool(part, "thought") {
+					thinkingParts = append(thinkingParts, t)
+				} else {
+					textParts = append(textParts, t)
+				}
+			}
+		}
+		result.Text = strings.Join(textParts, "\n")
+		result.Thinking = strings.Join(thinkingParts, "\n")
+		if usage, ok := root["usageMetadata"].(map[string]any); ok {
+			result.InputTokens = intFromAny(usage["promptTokenCount"])
+			result.OutputTokens = intFromAny(usage["candidatesTokenCount"])
+			result.TotalTokens = intFromAny(usage["totalTokenCount"])
+			if result.TotalTokens == 0 {
+				result.TotalTokens = result.InputTokens + result.OutputTokens
 			}
 		}
 	default:
@@ -1418,34 +3008,228 @@ func completeProvider(ctx context.Context, protocol, baseURL, model, apiKey, pro
 		if len(choices) > 0 {
 			choice, _ := choices[0].(map[string]any)
 			message, _ := choice["message"].(map[string]any)
-			if text, _ := message["content"].(string); text != "" {
-				return text, nil
+			result.Text = mapString(message, "content")
+			result.Thinking = mapString(message, "reasoning_content")
+		}
+		if usage, ok := root["usage"].(map[string]any); ok {
+			result.InputTokens = intFromAny(usage["prompt_tokens"])
+			result.OutputTokens = intFromAny(usage["completion_tokens"])
+			result.TotalTokens = intFromAny(usage["total_tokens"])
+			if result.TotalTokens == 0 {
+				result.TotalTokens = result.InputTokens + result.OutputTokens
 			}
 		}
 	}
-	return "", fmt.Errorf("provider response did not contain text")
+	if result.Text == "" {
+		return result, fmt.Errorf("provider response did not contain text")
+	}
+	return result, nil
+}
+
+func (s *settingsPlugin) configuredProviders() []map[string]any {
+	out := make([]map[string]any, 0, len(s.providers))
+	for _, p := range s.providers {
+		if !mapBool(p, "has_secret") {
+			continue
+		}
+		if strings.TrimSpace(mapString(p, "model")) == "" {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (s *settingsPlugin) defaultConfiguredProviderID() string {
+	configured := s.configuredProviders()
+	if len(configured) == 0 {
+		return ""
+	}
+	for _, p := range configured {
+		if mapString(p, "id") == s.activeID {
+			return s.activeID
+		}
+	}
+	return mapString(configured[0], "id")
+}
+
+func shortProviderID(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) > 6 {
+		return id[len(id)-6:]
+	}
+	return id
+}
+
+func providerGroupLabel(p map[string]any) string {
+	group := strings.TrimSpace(mapString(p, "name"))
+	group = strings.ReplaceAll(group, "/", "-")
+	if group == "" {
+		group = strings.ReplaceAll(strings.TrimSpace(mapString(p, "id")), "/", "-")
+	}
+	if group == "" {
+		group = "provider"
+	}
+	return group
+}
+
+func (s *settingsPlugin) providerGroupNames() ([]map[string]any, map[string]string) {
+	configured := s.configuredProviders()
+	rawGroups := make([]string, len(configured))
+	counts := map[string]int{}
+	for i, p := range configured {
+		g := providerGroupLabel(p)
+		rawGroups[i] = g
+		counts[g]++
+	}
+	groupByID := make(map[string]string, len(configured))
+	for i, p := range configured {
+		id := mapString(p, "id")
+		g := rawGroups[i]
+		if counts[g] > 1 {
+			g = g + " (" + shortProviderID(id) + ")"
+		}
+		groupByID[id] = g
+	}
+	return configured, groupByID
+}
+
+func (s *settingsPlugin) providerModelOption(selectedProviderID, selectedModel string) pluginapi.AgentOption {
+	configured, groupByID := s.providerGroupNames()
+	choices := make([]string, 0)
+	labels := make([]string, 0)
+	selectedValue := ""
+	for _, p := range configured {
+		id := mapString(p, "id")
+		group := groupByID[id]
+		models := providerModels(p)
+		defaultModel := strings.TrimSpace(mapString(p, "model"))
+		targetModel := defaultModel
+		if id == selectedProviderID && strings.TrimSpace(selectedModel) != "" {
+			targetModel = strings.TrimSpace(selectedModel)
+		}
+		for _, m := range models {
+			choice := group + "/" + m
+			choices = append(choices, choice)
+			labels = append(labels, m)
+			if id == selectedProviderID && m == targetModel {
+				selectedValue = choice
+			}
+		}
+		if id == selectedProviderID && selectedValue == "" && len(models) > 0 {
+			selectedValue = group + "/" + models[0]
+		}
+	}
+	if selectedValue == "" && len(choices) > 0 {
+		selectedValue = choices[0]
+	}
+	if selectedValue == "" {
+		selectedValue = "default"
+	}
+	return pluginapi.AgentOption{
+		ID:           "model",
+		Label:        "Model",
+		Value:        selectedValue,
+		Choices:      choices,
+		ChoiceLabels: labels,
+		Category:     "model",
+	}
+}
+
+func (s *settingsPlugin) findConfiguredProviderAndModelByChoice(choice string) (map[string]any, string) {
+	choice = strings.TrimSpace(choice)
+	if choice == "" {
+		return nil, ""
+	}
+	configured, groupByID := s.providerGroupNames()
+	// Exact "<group>/<model>" match.
+	for _, p := range configured {
+		id := mapString(p, "id")
+		group := groupByID[id]
+		for _, m := range providerModels(p) {
+			if group+"/"+m == choice {
+				return p, m
+			}
+		}
+	}
+	// Group prefix fallback for custom model entered under the same provider group.
+	if idx := strings.Index(choice, "/"); idx > 0 && idx < len(choice)-1 {
+		prefix := choice[:idx]
+		modelID := strings.TrimSpace(choice[idx+1:])
+		for _, p := range configured {
+			if groupByID[mapString(p, "id")] == prefix {
+				return p, modelID
+			}
+		}
+	}
+	// Provider ID match.
+	for _, p := range configured {
+		if mapString(p, "id") == choice {
+			return p, strings.TrimSpace(mapString(p, "model"))
+		}
+	}
+	// Raw model ID match, preferring the active provider first.
+	for _, p := range configured {
+		if mapString(p, "id") != s.activeID {
+			continue
+		}
+		for _, m := range providerModels(p) {
+			if m == choice {
+				return p, m
+			}
+		}
+	}
+	for _, p := range configured {
+		for _, m := range providerModels(p) {
+			if m == choice {
+				return p, m
+			}
+		}
+	}
+	return nil, ""
 }
 
 func (s *settingsPlugin) syncProviderAdapter() {
+	configured := s.configuredProviders()
+	if len(configured) == 0 {
+		if s.adapter != nil {
+			s.adapter.cancelAll()
+		}
+		if s.adapterDispose != nil {
+			s.adapterDispose()
+			s.adapterDispose = nil
+		}
+		s.adapter = nil
+		s.api.Emit("settings.providers.changed", map[string]any{"active_id": s.activeID})
+		return
+	}
+	if s.adapter == nil {
+		s.adapter = &providerAdapter{
+			settings:        s,
+			sinks:           map[string]pluginapi.AgentStreamSink{},
+			sessionProvider: map[string]string{},
+			sessionModel:    map[string]string{},
+			sessionThinking: map[string]string{},
+			histories:       map[string][]chatMessage{},
+			cancels:         map[string]activeTurnCancel{},
+		}
+	}
 	if s.adapterDispose != nil {
 		s.adapterDispose()
 		s.adapterDispose = nil
 	}
-	_, p := s.findProvider(s.activeID)
-	if p == nil || !mapBool(p, "has_secret") {
-		s.adapter = nil
-		return
+	defaultID := s.defaultConfiguredProviderID()
+	_, def := s.findProvider(defaultID)
+	defaultModel := ""
+	desc := "Direct API model provider configured in Settings."
+	if def != nil {
+		defaultModel = strings.TrimSpace(mapString(def, "model"))
+		desc = "Direct API model provider configured in Settings (" + mapString(def, "name") + ")."
 	}
-	model := strings.TrimSpace(mapString(p, "model"))
-	if model == "" {
-		model = "default"
-	}
-	adapter := &providerAdapter{settings: s, sinks: map[string]pluginapi.AgentStreamSink{}}
-	s.adapter = adapter
 	s.adapterDispose = s.api.AgentAdapter(pluginapi.AgentAdapterDescriptor{
 		ID:          providerAdapterID,
 		DisplayName: "Model Provider",
-		Description: "Direct API model provider configured in Settings (" + mapString(p, "name") + ").",
+		Description: desc,
 		Priority:    100,
 		Capabilities: pluginapi.AgentCapabilities{
 			Streaming: true,
@@ -1454,56 +3238,223 @@ func (s *settingsPlugin) syncProviderAdapter() {
 			Options:   true,
 		},
 		Options: []pluginapi.AgentOption{
-			{ID: "model", Label: "Model", Value: model, Choices: []string{model}, ChoiceLabels: []string{model}, Category: "model"},
+			s.providerModelOption(defaultID, defaultModel),
+			s.thinkingOptionFor(def, defaultModel, ""),
 		},
-	}, adapter)
+	}, s.adapter)
+
+	// Push updated options to any open sessions outside the adapter mutex.
+	s.adapter.mu.Lock()
+	type sinkUpdate struct {
+		sid      string
+		sink     pluginapi.AgentStreamSink
+		pid      string
+		model    string
+		thinking string
+	}
+	updates := make([]sinkUpdate, 0, len(s.adapter.sinks))
+	for sid, sink := range s.adapter.sinks {
+		if sink == nil {
+			continue
+		}
+		updates = append(updates, sinkUpdate{
+			sid:      sid,
+			sink:     sink,
+			pid:      s.adapter.sessionProvider[sid],
+			model:    s.adapter.sessionModel[sid],
+			thinking: s.adapter.sessionThinking[sid],
+		})
+	}
+	s.adapter.mu.Unlock()
+	for _, u := range updates {
+		pid := u.pid
+		model := u.model
+		_, p := s.findProvider(pid)
+		if p == nil || !mapBool(p, "has_secret") || strings.TrimSpace(mapString(p, "model")) == "" {
+			pid = defaultID
+			model = defaultModel
+			p = def
+		} else if model == "" {
+			model = strings.TrimSpace(mapString(p, "model"))
+		}
+		u.sink.UpdateOptions(u.sid, []pluginapi.AgentOption{
+			s.providerModelOption(pid, model),
+			s.thinkingOptionFor(p, model, u.thinking),
+		})
+	}
+	s.api.Emit("settings.providers.changed", map[string]any{"active_id": s.activeID})
+}
+
+type activeTurnCancel struct {
+	token  int64
+	cancel context.CancelFunc
 }
 
 type providerAdapter struct {
 	settings *settingsPlugin
-	sinks    map[string]pluginapi.AgentStreamSink
+
+	mu              sync.Mutex
+	sinks           map[string]pluginapi.AgentStreamSink
+	sessionProvider map[string]string
+	sessionModel    map[string]string
+	sessionThinking map[string]string
+	histories       map[string][]chatMessage
+	cancels         map[string]activeTurnCancel
+	nextToken       int64
+}
+
+func (a *providerAdapter) cancelAll() {
+	a.mu.Lock()
+	list := make([]context.CancelFunc, 0, len(a.cancels))
+	for sid, entry := range a.cancels {
+		if entry.cancel != nil {
+			list = append(list, entry.cancel)
+		}
+		delete(a.cancels, sid)
+	}
+	a.mu.Unlock()
+	for _, cancel := range list {
+		cancel()
+	}
+}
+
+func (a *providerAdapter) optionsForSession(sessionID string) []pluginapi.AgentOption {
+	a.mu.Lock()
+	pid := a.sessionProvider[sessionID]
+	model := a.sessionModel[sessionID]
+	thinking := a.sessionThinking[sessionID]
+	a.mu.Unlock()
+	_, p := a.settings.findProvider(pid)
+	if p == nil || !mapBool(p, "has_secret") || strings.TrimSpace(mapString(p, "model")) == "" {
+		pid = a.settings.defaultConfiguredProviderID()
+		_, p = a.settings.findProvider(pid)
+		model = ""
+	}
+	if model == "" && p != nil {
+		model = strings.TrimSpace(mapString(p, "model"))
+	}
+	return []pluginapi.AgentOption{
+		a.settings.providerModelOption(pid, model),
+		a.settings.thinkingOptionFor(p, model, thinking),
+	}
+}
+
+func (a *providerAdapter) resolveSessionProviderAndModel(sessionID string) (map[string]any, string) {
+	a.mu.Lock()
+	pid := a.sessionProvider[sessionID]
+	model := strings.TrimSpace(a.sessionModel[sessionID])
+	a.mu.Unlock()
+	if pid != "" {
+		if _, p := a.settings.findProvider(pid); p != nil && mapBool(p, "has_secret") && strings.TrimSpace(mapString(p, "model")) != "" {
+			if model == "" {
+				model = strings.TrimSpace(mapString(p, "model"))
+			}
+			return p, model
+		}
+	}
+	defaultID := a.settings.defaultConfiguredProviderID()
+	if defaultID == "" {
+		return nil, ""
+	}
+	_, p := a.settings.findProvider(defaultID)
+	if p == nil {
+		return nil, ""
+	}
+	return p, strings.TrimSpace(mapString(p, "model"))
 }
 
 func (a *providerAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
-	_, p := a.settings.findProvider(a.settings.activeID)
-	if p == nil || !mapBool(p, "has_secret") {
+	defaultID := a.settings.defaultConfiguredProviderID()
+	if defaultID == "" {
+		return pluginapi.AgentProbeResult{Available: false, Detail: "No configured model provider"}, nil
+	}
+	_, p := a.settings.findProvider(defaultID)
+	if p == nil {
 		return pluginapi.AgentProbeResult{Available: false, Detail: "No configured model provider"}, nil
 	}
 	return pluginapi.AgentProbeResult{Available: true, Version: "provider-1", Detail: mapString(p, "name")}, nil
 }
 
 func (a *providerAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	provID := ""
+	modelID := ""
+	if req.Options != nil {
+		if modelChoice := strings.TrimSpace(req.Options["model"]); modelChoice != "" {
+			if p, m := a.settings.findConfiguredProviderAndModelByChoice(modelChoice); p != nil {
+				provID = mapString(p, "id")
+				modelID = m
+			}
+		}
+	}
+	if provID == "" && req.BackendRef != nil {
+		if refID, ok := req.BackendRef["provider_id"].(string); ok && refID != "" {
+			if _, p := a.settings.findProvider(refID); p != nil && mapBool(p, "has_secret") && strings.TrimSpace(mapString(p, "model")) != "" {
+				provID = refID
+				if refModel, ok := req.BackendRef["model"].(string); ok && strings.TrimSpace(refModel) != "" {
+					modelID = strings.TrimSpace(refModel)
+				} else {
+					modelID = strings.TrimSpace(mapString(p, "model"))
+				}
+			}
+		}
+	}
+	if provID == "" {
+		provID = a.settings.defaultConfiguredProviderID()
+		if _, p := a.settings.findProvider(provID); p != nil {
+			modelID = strings.TrimSpace(mapString(p, "model"))
+		}
+	}
+	requestedThinking := ""
+	if req.Options != nil {
+		if t := strings.TrimSpace(req.Options["thinking"]); t != "" {
+			requestedThinking = t
+		}
+	}
+	if requestedThinking == "" && req.BackendRef != nil {
+		if t, ok := req.BackendRef["thinking"].(string); ok && strings.TrimSpace(t) != "" {
+			requestedThinking = t
+		}
+	}
+	_, openProv := a.settings.findProvider(provID)
+	thinkOpt := a.settings.thinkingOptionFor(openProv, modelID, requestedThinking)
+	thinking := thinkOpt.Value
+	a.mu.Lock()
 	if req.Sink != nil {
 		a.sinks[req.SessionID] = req.Sink
 	}
+	if provID != "" {
+		a.sessionProvider[req.SessionID] = provID
+	}
+	if modelID != "" {
+		a.sessionModel[req.SessionID] = modelID
+	}
+	a.sessionThinking[req.SessionID] = thinking
+	a.mu.Unlock()
 	ref := req.BackendRef
 	if ref == nil {
 		ref = map[string]any{}
 	}
-	ref["provider_id"] = a.settings.activeID
-	_, p := a.settings.findProvider(a.settings.activeID)
-	model := "default"
-	if p != nil {
-		if m := strings.TrimSpace(mapString(p, "model")); m != "" {
-			model = m
-		}
+	ref["provider_id"] = provID
+	if modelID != "" {
+		ref["model"] = modelID
 	}
+	ref["thinking"] = thinking
 	return pluginapi.AgentOpenResult{
 		BackendRef: ref,
-		Options: []pluginapi.AgentOption{
-			{ID: "model", Label: "Model", Value: model, Choices: []string{model}, ChoiceLabels: []string{model}, Category: "model"},
-		},
-		Title: "Model Provider session",
+		Options:    a.optionsForSession(req.SessionID),
+		Title:      "Model Provider session",
 	}, nil
 }
 
 func (a *providerAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error {
+	a.mu.Lock()
 	sink := a.sinks[req.SessionID]
+	a.mu.Unlock()
 	if sink == nil {
 		return fmt.Errorf("model provider session is not open")
 	}
-	_, p := a.settings.findProvider(a.settings.activeID)
-	if p == nil || !mapBool(p, "has_secret") {
+	p, model := a.resolveSessionProviderAndModel(req.SessionID)
+	if p == nil {
 		return fmt.Errorf("no configured model provider")
 	}
 	id := mapString(p, "id")
@@ -1514,24 +3465,132 @@ func (a *providerAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPro
 	if !ok || key == "" {
 		return fmt.Errorf("provider credential is missing")
 	}
-	reply, err := completeProvider(ctx, mapString(p, "protocol"), mapString(p, "base_url"), mapString(p, "model"), key, req.Text)
-	if err != nil {
-		return err
+	protocol := mapString(p, "protocol")
+	baseURL := mapString(p, "base_url")
+	if model == "" {
+		model = strings.TrimSpace(mapString(p, "model"))
 	}
-	blockID := req.TurnID + ":text"
-	sink.EmitTextDelta(req.SessionID, req.TurnID, blockID, "assistant", reply)
-	sink.Emit([]pluginapi.AgentEvent{{
-		Type:      "turn_done",
-		SessionID: req.SessionID,
-		TurnID:    req.TurnID,
-		Payload: map[string]any{
-			"reason": "stop",
-		},
-	}})
+
+	profile := a.settings.resolveThinkingProfile(protocol, baseURL, model)
+	reqCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	a.mu.Lock()
+	if prev, exists := a.cancels[req.SessionID]; exists && prev.cancel != nil {
+		prev.cancel()
+	}
+	a.nextToken++
+	token := a.nextToken
+	a.cancels[req.SessionID] = activeTurnCancel{token: token, cancel: cancel}
+	thinking := clampThinkingLevel(profile.Levels, a.sessionThinking[req.SessionID])
+	history := a.histories[req.SessionID]
+	messages := make([]chatMessage, 0, len(history)+1)
+	messages = append(messages, history...)
+	messages = append(messages, chatMessage{Role: "user", Content: req.Text})
+	a.mu.Unlock()
+
+	sessionID := req.SessionID
+	turnID := req.TurnID
+	userText := req.Text
+
+	go func() {
+		defer func() {
+			cancel()
+			a.mu.Lock()
+			if cur, exists := a.cancels[sessionID]; exists && cur.token == token {
+				delete(a.cancels, sessionID)
+			}
+			a.mu.Unlock()
+		}()
+		res, callErr := completeProviderMessages(reqCtx, protocol, baseURL, model, key, thinking, profile, messages)
+		if callErr != nil {
+			if reqCtx.Err() == context.Canceled {
+				sink.Emit([]pluginapi.AgentEvent{{
+					Type:      "cancel_done",
+					SessionID: sessionID,
+					TurnID:    turnID,
+					Payload:   map[string]any{"reason": "cancelled"},
+				}})
+				return
+			}
+			sink.Emit([]pluginapi.AgentEvent{
+				{
+					Type:      "error",
+					SessionID: sessionID,
+					TurnID:    turnID,
+					Payload: map[string]any{
+						"message": callErr.Error(),
+						"code":    "provider_error",
+					},
+				},
+				{
+					Type:      "turn_done",
+					SessionID: sessionID,
+					TurnID:    turnID,
+					Payload:   map[string]any{"reason": "error"},
+				},
+			})
+			return
+		}
+		a.mu.Lock()
+		nextHist := append(a.histories[sessionID],
+			chatMessage{Role: "user", Content: userText},
+			chatMessage{Role: "assistant", Content: res.Text},
+		)
+		if len(nextHist) > 40 {
+			nextHist = append([]chatMessage(nil), nextHist[len(nextHist)-40:]...)
+		}
+		a.histories[sessionID] = nextHist
+		a.mu.Unlock()
+
+		if res.Thinking != "" {
+			thoughtID := turnID + ":thought"
+			sink.EmitThoughtDelta(sessionID, turnID, thoughtID, res.Thinking)
+			sink.Emit([]pluginapi.AgentEvent{{
+				Type:      "thought_done",
+				SessionID: sessionID,
+				TurnID:    turnID,
+				BlockID:   thoughtID,
+			}})
+		}
+		blockID := turnID + ":text"
+		sink.EmitTextDelta(sessionID, turnID, blockID, "assistant", res.Text)
+		events := []pluginapi.AgentEvent{{
+			Type:      "text_done",
+			SessionID: sessionID,
+			TurnID:    turnID,
+			BlockID:   blockID,
+		}}
+		if res.InputTokens > 0 || res.OutputTokens > 0 || res.CachedTokens > 0 || res.TotalTokens > 0 {
+			events = append(events, pluginapi.AgentEvent{
+				Type:      "metrics",
+				SessionID: sessionID,
+				TurnID:    turnID,
+				Payload: map[string]any{
+					"model":         model,
+					"input_tokens":  res.InputTokens,
+					"output_tokens": res.OutputTokens,
+					"cached_tokens": res.CachedTokens,
+					"total_tokens":  res.TotalTokens,
+				},
+			})
+		}
+		events = append(events, pluginapi.AgentEvent{
+			Type:      "turn_done",
+			SessionID: sessionID,
+			TurnID:    turnID,
+			Payload:   map[string]any{"reason": "stop"},
+		})
+		sink.Emit(events)
+	}()
 	return nil
 }
 
 func (a *providerAdapter) Cancel(ctx context.Context, sessionID string, turnID string) error {
+	a.mu.Lock()
+	entry, exists := a.cancels[sessionID]
+	a.mu.Unlock()
+	if exists && entry.cancel != nil {
+		entry.cancel()
+	}
 	return nil
 }
 
@@ -1540,11 +3599,63 @@ func (a *providerAdapter) ReplyInteraction(ctx context.Context, reply pluginapi.
 }
 
 func (a *providerAdapter) SetOption(ctx context.Context, sessionID string, optionID string, value string) error {
-	return nil
+	switch optionID {
+	case "model":
+		p, modelID := a.settings.findConfiguredProviderAndModelByChoice(value)
+		if p == nil {
+			return fmt.Errorf("unknown model provider choice %q", value)
+		}
+		id := mapString(p, "id")
+		if modelID == "" {
+			modelID = strings.TrimSpace(mapString(p, "model"))
+		}
+		a.mu.Lock()
+		prevThinking := a.sessionThinking[sessionID]
+		a.sessionProvider[sessionID] = id
+		a.sessionModel[sessionID] = modelID
+		thinkOpt := a.settings.thinkingOptionFor(p, modelID, prevThinking)
+		a.sessionThinking[sessionID] = thinkOpt.Value
+		sink := a.sinks[sessionID]
+		a.mu.Unlock()
+		if sink != nil {
+			sink.UpdateOptions(sessionID, []pluginapi.AgentOption{
+				a.settings.providerModelOption(id, modelID),
+				thinkOpt,
+			})
+			sink.UpdateBackendRef(sessionID, map[string]any{"provider_id": id, "model": modelID, "thinking": thinkOpt.Value})
+		}
+		return nil
+	case "thinking":
+		p, modelID := a.resolveSessionProviderAndModel(sessionID)
+		thinkOpt := a.settings.thinkingOptionFor(p, modelID, value)
+		pid := mapString(p, "id")
+		a.mu.Lock()
+		a.sessionThinking[sessionID] = thinkOpt.Value
+		sink := a.sinks[sessionID]
+		a.mu.Unlock()
+		if sink != nil {
+			sink.UpdateOptions(sessionID, a.optionsForSession(sessionID))
+			sink.UpdateBackendRef(sessionID, map[string]any{"provider_id": pid, "model": modelID, "thinking": thinkOpt.Value})
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 func (a *providerAdapter) CloseSession(ctx context.Context, sessionID string) error {
+	a.mu.Lock()
+	entry, exists := a.cancels[sessionID]
+	delete(a.cancels, sessionID)
 	delete(a.sinks, sessionID)
+	delete(a.sessionProvider, sessionID)
+	delete(a.sessionModel, sessionID)
+	delete(a.sessionThinking, sessionID)
+	delete(a.histories, sessionID)
+	a.mu.Unlock()
+	if exists && entry.cancel != nil {
+		entry.cancel()
+	}
 	return nil
 }
 
@@ -1837,6 +3948,91 @@ func (s *settingsPlugin) modelContent() uidesc.DescNode {
 							},
 							{
 								Type: uidesc.TypeShow,
+								ID:   "settings-active-models-show",
+								Bind: map[string]string{"when": "signal:settings.has_active_provider"},
+								Children: []uidesc.DescNode{
+									{
+										Type: uidesc.TypeColumn,
+										ID:   "settings-active-models-card",
+										Props: map[string]any{
+											"bg": settingsPanelBg, "padding": []int{10, 12}, "gap": 8,
+											"radius": 12, "border": 1, "borderColor": settingsBorder,
+										},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeRow,
+												ID:    "settings-active-models-header",
+												Props: map[string]any{"gap": 8, "align": "center"},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "settings-active-models-titles",
+														Props: map[string]any{"gap": 1, "flex": 1},
+														Children: []uidesc.DescNode{
+															{Type: uidesc.TypeText, ID: "settings-active-models-title", Props: map[string]any{"text": "Available Models", "color": settingsText, "fontSize": 13, "bold": true}},
+															{Type: uidesc.TypeText, ID: "settings-active-models-subtitle", Props: map[string]any{"text": "", "color": settingsMuted, "fontSize": 11}, Bind: map[string]string{"text": "signal:settings.active_models_subtitle"}},
+														},
+													},
+													{
+														Type: uidesc.TypeButton,
+														ID:   "settings-active-models-refresh",
+														Props: map[string]any{
+															"text": "Refresh models", "label": "Refresh models",
+															"plain": true, "hoverBg": settingsHoverBg, "color": settingsText,
+															"bg": settingsCardBg, "padding": []int{5, 9}, "radius": 6, "fontSize": 11,
+														},
+														On: map[string]uidesc.CommandRef{"click": {Command: "settings.active.refresh_models"}},
+													},
+												},
+											},
+											{
+												Type:  uidesc.TypeScroll,
+												ID:    "settings-active-models-scroll",
+												Props: map[string]any{"maxHeight": 160, "gap": 0},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "settings-active-models-list",
+														Props: map[string]any{"gap": 3},
+														Children: []uidesc.DescNode{
+															{
+																Type: uidesc.TypeFor,
+																ID:   "settings-active-models-for",
+																Bind: map[string]string{"items": "signal:settings.active_models"},
+																Children: []uidesc.DescNode{
+																	{
+																		Type: uidesc.TypeButton,
+																		ID:   "settings-active-model-button",
+																		Props: map[string]any{
+																			"text": "", "label": "", "plain": true, "hoverable": true, "hoverBg": settingsHoverBg,
+																			"padding": []int{5, 8}, "radius": 6, "fontSize": 12,
+																			"align": "start", "justify": "start",
+																		},
+																		Bind: map[string]string{"bg": "item:bg", "color": "item:color", "label": "item:label"},
+																		On: map[string]uidesc.CommandRef{
+																			"click": {Command: "settings.active.select_model", Args: []any{"item:value"}},
+																		},
+																		Children: []uidesc.DescNode{
+																			{
+																				Type:  uidesc.TypeText,
+																				ID:    "settings-active-model-label",
+																				Props: map[string]any{"text": "", "fontSize": 12, "color": settingsText},
+																				Bind:  map[string]string{"text": "item:display_label", "color": "item:color"},
+																			},
+																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+							{
+								Type: uidesc.TypeShow,
 								ID:   "settings-providers-empty-show",
 								Bind: map[string]string{"when": "signal:settings.providers_empty"},
 								Children: []uidesc.DescNode{
@@ -2123,6 +4319,55 @@ func (s *settingsPlugin) providerForm() uidesc.DescNode {
 			},
 			settingsFormInput("settings-form-base-url", "Base URL", "https://api.openai.com/v1", "signal:settings.form.base_url", false),
 			settingsFormInput("settings-form-model", "Model", "e.g. gpt-5", "signal:settings.form.model", false),
+			{
+				Type: uidesc.TypeShow,
+				ID:   "settings-form-models-show",
+				Bind: map[string]string{"when": "signal:settings.form.has_models"},
+				Children: []uidesc.DescNode{
+					{
+						Type:  uidesc.TypeScroll,
+						ID:    "settings-form-models-scroll",
+						Props: map[string]any{"maxHeight": 96, "gap": 0},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeColumn,
+								ID:    "settings-form-models-list",
+								Props: map[string]any{"gap": 2},
+								Children: []uidesc.DescNode{
+									{
+										Type: uidesc.TypeFor,
+										ID:   "settings-form-models-for",
+										Bind: map[string]string{"items": "signal:settings.form.models"},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeButton,
+												ID:   "settings-form-model-button",
+												Props: map[string]any{
+													"text": "", "label": "", "plain": true, "hoverable": true, "hoverBg": settingsHoverBg,
+													"padding": []int{4, 8}, "radius": 6, "fontSize": 11,
+													"align": "start", "justify": "start",
+												},
+												Bind: map[string]string{"bg": "item:bg", "color": "item:color", "label": "item:label"},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "settings.form.model.select", Args: []any{"item:value"}},
+												},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeText,
+														ID:    "settings-form-model-label",
+														Props: map[string]any{"text": "", "fontSize": 11, "color": settingsText},
+														Bind:  map[string]string{"text": "item:display_label", "color": "item:color"},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
 			{
 				Type: uidesc.TypeShow,
 				ID:   "settings-form-api-key-show",

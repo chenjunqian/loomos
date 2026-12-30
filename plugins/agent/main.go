@@ -312,10 +312,26 @@ func Init(api pluginapi.HostAPI) error {
 		}
 		optID, _ := args[0].(string)
 		value, _ := args[1].(string)
+		adapterID := ""
+		if len(args) >= 3 {
+			if raw, ok := args[2].(string); ok && !strings.HasPrefix(raw, "item:") {
+				adapterID = raw
+			}
+		}
 		modelMenuOpen.Set(false)
 		modelSubmenu.Set("")
 		modelSearch.Set("")
-		if _, err := api.ExecCommand(ctx, "session.set_option", []any{optID, value}); err != nil {
+		var setArgs []any
+		if adapterID != "" {
+			setArgs = []any{map[string]any{
+				"option_id":  optID,
+				"value":      value,
+				"adapter_id": adapterID,
+			}}
+		} else {
+			setArgs = []any{optID, value}
+		}
+		if _, err := api.ExecCommand(ctx, "session.set_option", setArgs); err != nil {
 			return nil, err
 		}
 		_, _ = api.ExecCommand(ctx, "options.refresh", nil)
@@ -1858,7 +1874,7 @@ func modelSelector() uidesc.DescNode {
 																								ID:    "agent-model-choice",
 																								Props: map[string]any{"text": "", "plain": true, "hoverBg": agentMainBg, "padding": []int{2, 6}, "radius": 5, "fontSize": 12, "align": "start", "justify": "start"},
 																								On: map[string]uidesc.CommandRef{
-																									"click": {Command: "agent.option_select", Args: []any{"model", "item:value"}},
+																									"click": {Command: "agent.option_select", Args: []any{"model", "item:value", "item:adapter_id"}},
 																								},
 																								Children: []uidesc.DescNode{
 																									{

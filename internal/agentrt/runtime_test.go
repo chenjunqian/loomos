@@ -1524,3 +1524,75 @@ func TestAdapterRegistrationRefreshesProjection(t *testing.T) {
 		t.Fatalf("adapters after registration = %v", got)
 	}
 }
+
+func TestGenericCrossAdapterModelAndThinkingSelection(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+
+	scopeA := h.Scope(root, "local/agent-a")
+	scopeA.AgentAdapter(pluginapi.AgentAdapterDescriptor{
+		ID:          "local/agent-a",
+		DisplayName: "Agent Alpha",
+		Options: []pluginapi.AgentOption{
+			{ID: "model", Label: "Model", Value: "alpha/m1", Choices: []string{"alpha/m1"}, ChoiceLabels: []string{"Alpha One"}, Category: "model"},
+			{ID: "thinking", Label: "Thinking", Value: "low", Choices: []string{"off", "low"}, Category: "thinking"},
+		},
+	}, &mockAdapter{})
+
+	scopeB := h.Scope(root, "local/provider-b")
+	scopeB.AgentAdapter(pluginapi.AgentAdapterDescriptor{
+		ID:          "local/provider-b",
+		DisplayName: "Provider Beta",
+		Options: []pluginapi.AgentOption{
+			{ID: "model", Label: "Model", Value: "beta/m2", Choices: []string{"beta/m2"}, ChoiceLabels: []string{"Beta Two"}, Category: "model"},
+			{ID: "thinking", Label: "Thinking", Value: "medium", Choices: []string{"off", "low", "medium", "high", "xhigh"}, Category: "thinking"},
+		},
+	}, &mockAdapter{})
+
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	defer rt.Close()
+
+	rec, err := rt.NewSession("Generic switch", dir, "local/agent-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	groupsRaw, _ := h.SignalValue("agent.model_groups")
+	groupsStr := fmt.Sprint(groupsRaw)
+	if !strings.Contains(groupsStr, "Alpha One") || !strings.Contains(groupsStr, "Beta Two") || !strings.Contains(groupsStr, "beta (Provider Beta)") {
+		t.Fatalf("model_groups missing third-party adapters: %s", groupsStr)
+	}
+
+	// Switch to Provider Beta's model and verify thinking choices update to Beta's levels.
+	if err := rt.SetOptionForAdapter(context.Background(), rec.ID, "local/provider-b", "model", "beta/m2"); err != nil {
+		t.Fatalf("switch to provider-b: %v", err)
+	}
+	if adapter, _ := h.SignalValue("agent.active.adapter"); adapter != "local/provider-b" {
+		t.Fatalf("active adapter = %#v, want local/provider-b", adapter)
+	}
+	thinkRaw, _ := h.SignalValue("agent.thinking_choices")
+	thinkStr := fmt.Sprint(thinkRaw)
+	if !strings.Contains(thinkStr, "xhigh") || !strings.Contains(thinkStr, "medium") {
+		t.Fatalf("thinking_choices did not switch to provider-b levels: %s", thinkStr)
+	}
+
+	// Switch back to Agent Alpha's model and verify thinking choices revert.
+	if err := rt.SetOptionForAdapter(context.Background(), rec.ID, "local/agent-a", "model", "alpha/m1"); err != nil {
+		t.Fatalf("switch back to agent-a: %v", err)
+	}
+	if adapter, _ := h.SignalValue("agent.active.adapter"); adapter != "local/agent-a" {
+		t.Fatalf("active adapter after switch back = %#v, want local/agent-a", adapter)
+	}
+	thinkRaw, _ = h.SignalValue("agent.thinking_choices")
+	thinkStr = fmt.Sprint(thinkRaw)
+	if strings.Contains(thinkStr, "xhigh") {
+		t.Fatalf("thinking_choices kept stale provider-b levels: %s", thinkStr)
+	}
+}

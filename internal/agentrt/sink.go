@@ -10,6 +10,7 @@ import (
 type streamSink struct {
 	rt        *Runtime
 	sessionID string
+	gen       uint64
 }
 
 var _ pluginapi.AgentStreamSink = (*streamSink)(nil)
@@ -20,6 +21,23 @@ func (s *streamSink) sessionFor(sessionID string) *sessionState {
 	}
 	st, err := s.rt.getSession(sessionID)
 	if err != nil {
+		return nil
+	}
+	return st
+}
+
+// activeSessionFor returns the session only if this sink still belongs to the
+// session's current adapter generation; late callbacks from closed/replaced
+// adapters are ignored.
+func (s *streamSink) activeSessionFor(sessionID string) *sessionState {
+	st := s.sessionFor(sessionID)
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	curGen := st.adapterGen
+	st.mu.Unlock()
+	if s.gen != 0 && curGen != s.gen {
 		return nil
 	}
 	return st
@@ -42,7 +60,7 @@ func (s *streamSink) Emit(events []pluginapi.AgentEvent) {
 			sid = s.sessionID
 			ev.SessionID = sid
 		}
-		st := s.sessionFor(sid)
+		st := s.activeSessionFor(sid)
 		if st == nil {
 			continue
 		}
@@ -129,7 +147,7 @@ func (s *streamSink) UpdateBackendRef(sessionID string, ref map[string]any) {
 	if sessionID == "" {
 		sessionID = s.sessionID
 	}
-	st := s.sessionFor(sessionID)
+	st := s.activeSessionFor(sessionID)
 	if st == nil {
 		return
 	}
@@ -155,18 +173,20 @@ func (s *streamSink) UpdateOptions(sessionID string, options []pluginapi.AgentOp
 	if sessionID == "" {
 		sessionID = s.sessionID
 	}
-	st := s.sessionFor(sessionID)
+	st := s.activeSessionFor(sessionID)
 	if st == nil {
 		return
 	}
 	st.mu.Lock()
 	st.options = append([]pluginapi.AgentOption(nil), options...)
+	adapterID := st.adapterID
 	if st.rec.Meta == nil {
 		st.rec.Meta = map[string]any{}
 	}
 	persistOptionsMeta(st.rec.Meta, st.options)
 	st.rec.UpdatedAt = time.Now().UTC()
 	st.mu.Unlock()
+	s.rt.cacheAdapterOptions(adapterID, options)
 	s.rt.persistIndex()
 	s.rt.markDirty(sessionID)
 	s.rt.flushActiveMeta()

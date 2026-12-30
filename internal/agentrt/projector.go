@@ -186,11 +186,30 @@ func (r *Runtime) flushActiveMeta() {
 		options := []pluginapi.AgentOption(nil)
 		adapterName := adapterID
 		if reg, err := r.adapterFor(adapterID); err == nil {
-			options = append([]pluginapi.AgentOption(nil), reg.Desc.Options...)
+			for _, o := range reg.Desc.Options {
+				options = append(options, cloneAgentOption(o))
+			}
 			if reg.Desc.DisplayName != "" {
 				adapterName = reg.Desc.DisplayName
 			} else if reg.Desc.ID != "" {
 				adapterName = reg.Desc.ID
+			}
+		}
+		r.mu.Lock()
+		prefModel := r.preferredModel
+		prefAdapter := r.preferredAdapter
+		r.mu.Unlock()
+		if prefModel != "" && (prefAdapter == "" || prefAdapter == adapterID) {
+			found := false
+			for i := range options {
+				if options[i].ID == "model" {
+					options[i].Value = prefModel
+					found = true
+					break
+				}
+			}
+			if !found {
+				options = append(options, pluginapi.AgentOption{ID: "model", Label: "Model", Value: prefModel, Category: "model"})
 			}
 		}
 		if adapterName == "" {
@@ -199,12 +218,15 @@ func (r *Runtime) flushActiveMeta() {
 		r.host.SetSignalValueIfExists("agent.active.adapter", adapterID)
 		r.host.SetSignalValueIfExists("agent.active.adapter_label", adapterName+" ▾")
 		r.host.SetSignalValueIfExists("agent.options", optionsToAny(options, r.uiOptionMenuID()))
-		r.projectOptionDerived(options)
+		r.projectOptionDerived(adapterID, options)
 		r.host.SetSignalValueIfExists("agent.active.status", "idle")
 		return
 	}
 	st.mu.Lock()
-	options := append([]pluginapi.AgentOption(nil), st.options...)
+	options := make([]pluginapi.AgentOption, 0, len(st.options))
+	for _, o := range st.options {
+		options = append(options, cloneAgentOption(o))
+	}
 	status := st.status
 	adapterID := st.adapterID
 	metrics := cloneMap(st.metrics)
@@ -215,10 +237,33 @@ func (r *Runtime) flushActiveMeta() {
 	if len(options) == 0 {
 		reg, err := r.adapterFor(adapterID)
 		if err == nil {
-			options = reg.Desc.Options
+			for _, o := range reg.Desc.Options {
+				options = append(options, cloneAgentOption(o))
+			}
 		}
 	}
-	r.projectOptionDerived(options)
+	if r.host != nil && adapterID != "" {
+		if reg, ok := r.host.AgentAdapterByID(adapterID); ok {
+			if freshOpt, found := findModelOption(reg.Desc.Options); found && len(freshOpt.Choices) > 0 {
+				merged := false
+				for i := range options {
+					if options[i].ID == "model" {
+						options[i].Choices = freshOpt.Choices
+						options[i].ChoiceLabels = freshOpt.ChoiceLabels
+						if options[i].Value == "" || options[i].Value == "default" {
+							options[i].Value = freshOpt.Value
+						}
+						merged = true
+						break
+					}
+				}
+				if !merged {
+					options = append(options, freshOpt)
+				}
+			}
+		}
+	}
+	r.projectOptionDerived(adapterID, options)
 	if metrics != nil {
 		r.projectStatsSignals(metrics)
 	}
@@ -916,7 +961,7 @@ func (r *Runtime) flushAll() {
 	r.flushActiveMeta()
 }
 
-func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
+func (r *Runtime) projectOptionDerived(activeAdapterID string, options []pluginapi.AgentOption) {
 	if r.host == nil {
 		return
 	}
@@ -976,14 +1021,23 @@ func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
 	}
 	summary := modelLabel
 	if thinkingValue != "" && thinkingValue != "off" {
-		summary += " " + titleCase(thinkingValue)
+		summary += " " + formatThinkingLabel(thinkingValue)
 	}
 	summary += " ^"
 	r.host.SetSignalValueIfExists("agent.model_summary", summary)
 
 	modelRows := []any{}
 	groupOrder := []string{}
+	groupLabels := map[string]string{}
 	groupModels := map[string][]any{}
+	appendGroupRow := func(groupKey, groupLabel string, row map[string]any) {
+		modelRows = append(modelRows, row)
+		if _, exists := groupModels[groupKey]; !exists {
+			groupOrder = append(groupOrder, groupKey)
+			groupLabels[groupKey] = groupLabel
+		}
+		groupModels[groupKey] = append(groupModels[groupKey], row)
+	}
 	if modelOpt != nil {
 		for i, choice := range modelOpt.Choices {
 			label := shortModelName(choice)
@@ -994,6 +1048,10 @@ func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
 			if idx := strings.Index(choice, "/"); idx > 0 {
 				provider = choice[:idx]
 			}
+			groupLabel := provider
+			if groupLabel == "other" {
+				groupLabel = "Other"
+			}
 			row := map[string]any{
 				"value":         choice,
 				"label":         label,
@@ -1001,13 +1059,10 @@ func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
 				"selected":      choice == modelValue,
 				"color":         selectedColor(choice == modelValue),
 				"provider":      provider,
+				"adapter_id":    activeAdapterID,
 				"search_text":   strings.ToLower(label + " " + choice + " " + provider),
 			}
-			modelRows = append(modelRows, row)
-			if _, exists := groupModels[provider]; !exists {
-				groupOrder = append(groupOrder, provider)
-			}
-			groupModels[provider] = append(groupModels[provider], row)
+			appendGroupRow(provider, groupLabel, row)
 		}
 	}
 	if len(modelRows) == 0 && modelValue != "default" {
@@ -1018,24 +1073,72 @@ func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
 			"selected":      true,
 			"color":         selectedColor(true),
 			"provider":      "other",
+			"adapter_id":    activeAdapterID,
 			"search_text":   strings.ToLower(modelLabel + " " + modelValue),
 		}
-		modelRows = append(modelRows, row)
-		groupOrder = append(groupOrder, "other")
-		groupModels["other"] = []any{row}
+		appendGroupRow("other", "Other", row)
+	}
+	if r.host != nil {
+		for _, reg := range r.host.AgentAdapters() {
+			otherID := reg.Desc.ID
+			if otherID == activeAdapterID || otherID == "loomos/model-echo" {
+				continue
+			}
+			otherOpt, found := r.adapterModelOption(otherID)
+			if !found || len(otherOpt.Choices) == 0 {
+				continue
+			}
+			badge := reg.Desc.DisplayName
+			switch otherID {
+			case "loomos/model-provider":
+				badge = "Settings"
+			case "pi":
+				badge = "Pi"
+			default:
+				if badge == "" {
+					badge = otherID
+				}
+			}
+			for i, choice := range otherOpt.Choices {
+				label := shortModelName(choice)
+				if i < len(otherOpt.ChoiceLabels) && otherOpt.ChoiceLabels[i] != "" {
+					label = otherOpt.ChoiceLabels[i]
+				}
+				provider := "other"
+				if idx := strings.Index(choice, "/"); idx > 0 {
+					provider = choice[:idx]
+				}
+				groupKey := otherID + ":" + provider
+				groupLabel := badge
+				if provider != "other" {
+					groupLabel = provider + " (" + badge + ")"
+				}
+				row := map[string]any{
+					"value":         choice,
+					"label":         label,
+					"display_label": markSelected(label, false),
+					"selected":      false,
+					"color":         selectedColor(false),
+					"provider":      provider,
+					"adapter_id":    otherID,
+					"search_text":   strings.ToLower(label + " " + choice + " " + provider + " " + badge),
+				}
+				appendGroupRow(groupKey, groupLabel, row)
+			}
+		}
 	}
 	modelGroups := make([]any, 0, len(groupOrder))
-	showHeader := len(groupOrder) > 1
-	for _, provider := range groupOrder {
-		label := provider
-		if label == "other" {
-			label = "Other"
+	showHeader := len(groupOrder) > 1 || (len(groupOrder) == 1 && groupOrder[0] != "other")
+	for _, groupKey := range groupOrder {
+		label := groupLabels[groupKey]
+		if label == "" {
+			label = groupKey
 		}
 		modelGroups = append(modelGroups, map[string]any{
-			"provider":    provider,
+			"provider":    groupKey,
 			"label":       label,
 			"show_header": showHeader,
-			"models":      groupModels[provider],
+			"models":      groupModels[groupKey],
 		})
 	}
 	// Estimate a compact popup width from the longest model display name so
@@ -1062,11 +1165,12 @@ func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
 	thinkingRows := []any{}
 	if thinkOpt != nil {
 		for _, choice := range thinkOpt.Choices {
+			label := formatThinkingLabel(choice)
 			thinkingRows = append(thinkingRows, map[string]any{
 				"option_id":     "thinking",
 				"value":         choice,
-				"label":         titleCase(choice),
-				"display_label": markSelected(titleCase(choice), choice == thinkingValue),
+				"label":         label,
+				"display_label": markSelected(label, choice == thinkingValue),
 				"selected":      choice == thinkingValue,
 			})
 		}
@@ -1074,7 +1178,7 @@ func (r *Runtime) projectOptionDerived(options []pluginapi.AgentOption) {
 	r.host.SetSignalValueIfExists("agent.thinking_choices", thinkingRows)
 	thinkSummary := "Default ›"
 	if thinkingValue != "" {
-		thinkSummary = titleCase(thinkingValue) + " ›"
+		thinkSummary = formatThinkingLabel(thinkingValue) + " ›"
 	}
 	r.host.SetSignalValueIfExists("agent.thinking_summary", thinkSummary)
 	r.host.SetSignalValueIfExists("agent.extra_options", extras)
@@ -1144,6 +1248,13 @@ func shortModelName(value string) string {
 		value = value[idx+1:]
 	}
 	return value
+}
+
+func formatThinkingLabel(value string) string {
+	if strings.EqualFold(strings.TrimSpace(value), "xhigh") {
+		return "XHigh"
+	}
+	return titleCase(value)
 }
 
 func titleCase(value string) string {

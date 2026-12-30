@@ -48,6 +48,8 @@ type Runtime struct {
 	sessions          map[string]*sessionState
 	activeID          string
 	preferredAdapter  string
+	preferredModel    string
+	adapterModels     map[string]pluginapi.AgentOption
 	workspace         string
 	workspaces        []string
 	workspaceCreated  map[string]time.Time
@@ -77,6 +79,7 @@ type sessionState struct {
 	turnID        string
 	adapterID     string
 	adapter       pluginapi.AgentAdapter
+	adapterGen    uint64
 	open          bool
 	options       []pluginapi.AgentOption
 	blocks        []*block
@@ -119,6 +122,7 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 		host:              h,
 		store:             store,
 		sessions:          map[string]*sessionState{},
+		adapterModels:     map[string]pluginapi.AgentOption{},
 		workspaceCreated:  map[string]time.Time{},
 		workspaceSeq:      map[string]uint64{},
 		dirty:             map[string]bool{},
@@ -136,7 +140,18 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 		// Adapters can appear or disappear while loomos runs (for example
 		// after an on-demand Pi Coding Agent install registers its plugin).
 		// Re-project the adapter list so the selector reflects the registry.
-		r.disposers = append(r.disposers, h.OnListener("loomos:adapters.changed", func(any) {
+		r.disposers = append(r.disposers, h.OnListener("loomos:adapters.changed", func(payload any) {
+			if changedID, ok := payload.(string); ok && changedID != "" {
+				if reg, exists := r.host.AgentAdapterByID(changedID); exists {
+					if opt, found := findModelOption(reg.Desc.Options); found && len(opt.Choices) > 0 {
+						r.cacheAdapterOptions(changedID, reg.Desc.Options)
+					}
+				} else {
+					r.mu.Lock()
+					delete(r.adapterModels, changedID)
+					r.mu.Unlock()
+				}
+			}
 			r.flushActiveMeta()
 		}))
 	}
@@ -762,9 +777,22 @@ func (r *Runtime) newSession(title, cwd, adapterID string, pristine bool) (plugi
 		metrics:      map[string]any{},
 	}
 	r.mu.Lock()
+	prefAdapter := r.preferredAdapter
+	prefModel := r.preferredModel
 	r.sessions[rec.ID] = st
 	r.noteWorkspaceCreatedLocked(cwd, now)
 	r.mu.Unlock()
+	if prefModel != "" && prefAdapter == adapterID {
+		opt := pluginapi.AgentOption{ID: "model", Label: "Model", Value: prefModel, Category: "model"}
+		if baseOpt, ok := r.adapterModelOption(adapterID); ok {
+			opt = cloneAgentOption(baseOpt)
+			opt.Value = prefModel
+		}
+		st.mu.Lock()
+		st.options = []pluginapi.AgentOption{opt}
+		persistOptionsMeta(st.rec.Meta, st.options)
+		st.mu.Unlock()
+	}
 	r.activateSession(rec.ID)
 	r.flushSession(rec.ID)
 	r.flushActiveMeta()
@@ -1365,12 +1393,13 @@ func (r *Runtime) ensureAdapterOpen(st *sessionState, adapterID string) (plugina
 	prevAdapterID := st.adapterID
 	st.open = false
 	st.adapter = nil
+	st.adapterGen++
 	req := pluginapi.AgentOpenRequest{
 		SessionID:  st.rec.ID,
 		CWD:        st.rec.CWD,
 		BackendRef: cloneMap(st.rec.BackendRef),
 		Options:    optionMap(st.options),
-		Sink:       &streamSink{rt: r, sessionID: st.rec.ID},
+		Sink:       &streamSink{rt: r, sessionID: st.rec.ID, gen: st.adapterGen},
 	}
 	st.mu.Unlock()
 	if oldOpen && oldAdapter != nil && prevAdapterID != adapterID {
@@ -1404,6 +1433,7 @@ func (r *Runtime) ensureAdapterOpen(st *sessionState, adapterID string) (plugina
 	st.open = true
 	st.rec.UpdatedAt = time.Now().UTC()
 	st.mu.Unlock()
+	r.cacheAdapterOptions(reg.Desc.ID, res.Options)
 	r.persistIndex()
 	r.flushActiveMeta()
 	return reg.Adapter, nil
@@ -1441,8 +1471,124 @@ func (r *Runtime) Cancel(ctx context.Context, sessionID string, turnID string) e
 	return adapter.Cancel(ctx, sid, turnID)
 }
 
+func cloneAgentOption(o pluginapi.AgentOption) pluginapi.AgentOption {
+	out := o
+	if o.Choices != nil {
+		out.Choices = append([]string(nil), o.Choices...)
+	}
+	if o.ChoiceLabels != nil {
+		out.ChoiceLabels = append([]string(nil), o.ChoiceLabels...)
+	}
+	return out
+}
+
+func findModelOption(options []pluginapi.AgentOption) (pluginapi.AgentOption, bool) {
+	for _, o := range options {
+		if o.ID == "model" {
+			return cloneAgentOption(o), true
+		}
+	}
+	return pluginapi.AgentOption{}, false
+}
+
+func optionHasChoice(o pluginapi.AgentOption, value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, c := range o.Choices {
+		if c == value {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) cacheAdapterOptions(adapterID string, options []pluginapi.AgentOption) {
+	if adapterID == "" {
+		return
+	}
+	opt, ok := findModelOption(options)
+	if !ok || len(opt.Choices) == 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.adapterModels == nil {
+		r.adapterModels = map[string]pluginapi.AgentOption{}
+	}
+	r.adapterModels[adapterID] = opt
+	r.mu.Unlock()
+}
+
+func (r *Runtime) cachedAdapterModel(adapterID string) (pluginapi.AgentOption, bool) {
+	r.mu.Lock()
+	opt, ok := r.adapterModels[adapterID]
+	r.mu.Unlock()
+	if !ok || len(opt.Choices) == 0 {
+		return pluginapi.AgentOption{}, false
+	}
+	return cloneAgentOption(opt), true
+}
+
+func (r *Runtime) adapterModelOption(adapterID string) (pluginapi.AgentOption, bool) {
+	if adapterID == "" {
+		return pluginapi.AgentOption{}, false
+	}
+	if r.host != nil {
+		if reg, ok := r.host.AgentAdapterByID(adapterID); ok {
+			if opt, found := findModelOption(reg.Desc.Options); found && len(opt.Choices) > 0 {
+				return opt, true
+			}
+		}
+	}
+	return r.cachedAdapterModel(adapterID)
+}
+
+func (r *Runtime) findModelOwnerAdapter(currentAdapterID string, sessionOpts []pluginapi.AgentOption, value string) string {
+	if value == "" || r.host == nil {
+		return ""
+	}
+	if currentAdapterID != "" {
+		if opt, ok := findModelOption(sessionOpts); ok && optionHasChoice(opt, value) {
+			return currentAdapterID
+		}
+		if opt, ok := r.adapterModelOption(currentAdapterID); ok && optionHasChoice(opt, value) {
+			return currentAdapterID
+		}
+		if reg, ok := r.host.AgentAdapterByID(currentAdapterID); ok {
+			if opt, found := findModelOption(reg.Desc.Options); found && optionHasChoice(opt, value) {
+				return currentAdapterID
+			}
+		}
+	}
+	if currentAdapterID != "loomos/model-provider" {
+		if opt, ok := r.adapterModelOption("loomos/model-provider"); ok && optionHasChoice(opt, value) {
+			return "loomos/model-provider"
+		}
+	}
+	for _, reg := range r.host.AgentAdapters() {
+		id := reg.Desc.ID
+		if id == currentAdapterID || id == "loomos/model-provider" {
+			continue
+		}
+		if opt, ok := findModelOption(reg.Desc.Options); ok && optionHasChoice(opt, value) {
+			return id
+		}
+		if opt, ok := r.cachedAdapterModel(id); ok && optionHasChoice(opt, value) {
+			return id
+		}
+	}
+	return ""
+}
+
 // SetOption updates a runtime option for a session and notifies its adapter.
 func (r *Runtime) SetOption(ctx context.Context, sessionID string, optionID string, value string) error {
+	return r.SetOptionForAdapter(ctx, sessionID, "", optionID, value)
+}
+
+// SetOptionForAdapter updates a runtime option, optionally switching the
+// session to targetAdapterID (or inferring the owning adapter when choosing a
+// model from another adapter's catalog).
+func (r *Runtime) SetOptionForAdapter(ctx context.Context, sessionID string, targetAdapterID string, optionID string, value string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1454,17 +1600,109 @@ func (r *Runtime) SetOption(ctx context.Context, sessionID string, optionID stri
 		st, err = r.getSession(sessionID)
 	}
 	if err != nil {
+		if sessionID == "" {
+			if targetAdapterID == "" && optionID == "model" {
+				targetAdapterID = r.findModelOwnerAdapter(r.defaultAdapterID(), nil, value)
+			}
+			if targetAdapterID != "" {
+				if r.host != nil {
+					if _, ok := r.host.AgentAdapterByID(targetAdapterID); !ok {
+						return fmt.Errorf("agent adapter %q is not registered", targetAdapterID)
+					}
+				}
+				r.mu.Lock()
+				r.preferredAdapter = targetAdapterID
+				if optionID == "model" {
+					r.preferredModel = value
+				}
+				r.mu.Unlock()
+				r.flushActiveMeta()
+				return nil
+			}
+		}
 		return err
 	}
+
 	st.mu.Lock()
 	sid := st.rec.ID
-	if len(st.options) == 0 && r.host != nil {
-		adapterID := st.adapterID
-		if adapterID == "" {
-			adapterID = r.defaultAdapterID()
+	currentAdapterID := st.adapterID
+	sessionOpts := append([]pluginapi.AgentOption(nil), st.options...)
+	st.mu.Unlock()
+
+	if currentAdapterID == "" {
+		currentAdapterID = r.defaultAdapterID()
+	}
+	if targetAdapterID == "" && optionID == "model" {
+		targetAdapterID = r.findModelOwnerAdapter(currentAdapterID, sessionOpts, value)
+	}
+	if targetAdapterID == "" {
+		targetAdapterID = currentAdapterID
+	}
+
+	switching := targetAdapterID != "" && targetAdapterID != currentAdapterID
+	if switching {
+		if r.host != nil {
+			if _, ok := r.host.AgentAdapterByID(targetAdapterID); !ok {
+				return fmt.Errorf("agent adapter %q is not registered", targetAdapterID)
+			}
 		}
-		if reg, regErr := r.adapterFor(adapterID); regErr == nil {
-			st.options = append([]pluginapi.AgentOption(nil), reg.Desc.Options...)
+		st.openMu.Lock()
+		st.mu.Lock()
+		oldAdapter := st.adapter
+		oldOpen := st.open
+		st.open = false
+		st.adapter = nil
+		st.adapterGen++
+		st.adapterID = targetAdapterID
+		st.rec.AdapterID = targetAdapterID
+		st.rec.BackendRef = nil
+		st.options = nil
+		if st.rec.Meta != nil {
+			for key := range st.rec.Meta {
+				if strings.HasPrefix(key, "option.") {
+					delete(st.rec.Meta, key)
+				}
+			}
+		}
+		st.mu.Unlock()
+		if oldOpen && oldAdapter != nil {
+			_ = oldAdapter.CloseSession(ctx, sid)
+		}
+		st.openMu.Unlock()
+
+		r.mu.Lock()
+		r.preferredAdapter = targetAdapterID
+		if optionID == "model" {
+			r.preferredModel = value
+		}
+		r.mu.Unlock()
+	}
+
+	st.mu.Lock()
+	if len(st.options) == 0 && r.host != nil {
+		if reg, regErr := r.adapterFor(targetAdapterID); regErr == nil {
+			st.options = make([]pluginapi.AgentOption, 0, len(reg.Desc.Options))
+			for _, o := range reg.Desc.Options {
+				st.options = append(st.options, cloneAgentOption(o))
+			}
+		}
+	}
+	if optionID == "model" {
+		if cached, ok := r.adapterModelOption(targetAdapterID); ok {
+			foundModel := false
+			for i := range st.options {
+				if st.options[i].ID == "model" {
+					if len(st.options[i].Choices) == 0 {
+						st.options[i].Choices = cached.Choices
+						st.options[i].ChoiceLabels = cached.ChoiceLabels
+					}
+					foundModel = true
+					break
+				}
+			}
+			if !foundModel {
+				st.options = append(st.options, cached)
+			}
 		}
 	}
 	found := false
@@ -2053,16 +2291,29 @@ func (r *Runtime) cmdSetAdapter(ctx context.Context, args []any) (any, error) {
 }
 
 func (r *Runtime) cmdSetOption(ctx context.Context, args []any) (any, error) {
-	if len(args) < 2 {
+	if len(args) == 0 {
 		return nil, fmt.Errorf("session.set_option requires [option_id, value]")
 	}
-	optID, _ := args[0].(string)
-	val, _ := args[1].(string)
-	sessionID := ""
-	if len(args) > 2 {
-		sessionID, _ = args[2].(string)
+	optID, val, sessionID, adapterID := "", "", "", ""
+	if m, ok := args[0].(map[string]any); ok {
+		optID, _ = m["option_id"].(string)
+		val, _ = m["value"].(string)
+		sessionID, _ = m["session_id"].(string)
+		adapterID, _ = m["adapter_id"].(string)
+		if optID == "" {
+			return nil, fmt.Errorf("session.set_option requires option_id")
+		}
+	} else {
+		if len(args) < 2 {
+			return nil, fmt.Errorf("session.set_option requires [option_id, value]")
+		}
+		optID, _ = args[0].(string)
+		val, _ = args[1].(string)
+		if len(args) > 2 {
+			sessionID, _ = args[2].(string)
+		}
 	}
-	if err := r.SetOption(ctx, sessionID, optID, val); err != nil {
+	if err := r.SetOptionForAdapter(ctx, sessionID, adapterID, optID, val); err != nil {
 		return nil, err
 	}
 	return val, nil
