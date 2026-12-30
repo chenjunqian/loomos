@@ -16,6 +16,9 @@ const (
 	agentTextMuted = "#8a8a8a"
 	agentBorder    = "#3a3a3a"
 	agentAccent    = "#4d6bfe"
+
+	defaultDraftPlaceholder = "Message or create a task, / commands, @ files or conversations"
+	commandDraftPlaceholder = "Add instructions..."
 )
 
 // Init registers the agent chat page, signals, commands and shell slot entries.
@@ -57,19 +60,43 @@ func Init(api pluginapi.HostAPI) error {
 	modelSubmenu, _, _ := api.Signal("agent.model_submenu", "")
 	modelSearch, _, _ := api.Signal("agent.model_search", "")
 	slashDismissedDraft, _, _ := api.Signal("agent.slash_dismissed_draft", "")
+	selectedCommand, _, _ := api.Signal("agent.selected_command", "")
+	selectedCommandLabel, _, _ := api.Signal("agent.selected_command_label", "")
+	draftPlaceholder, _, _ := api.Signal("agent.draft_placeholder", defaultDraftPlaceholder)
 	interactionText, _, _ := api.Signal("agent.interaction_text", "")
+
+	clearSelectedCommand := func() {
+		selectedCommand.Set("")
+		selectedCommandLabel.Set("")
+		draftPlaceholder.Set(defaultDraftPlaceholder)
+	}
+
+	clearTranscript := func() {
+		messages.Set([]any{})
+		if timeline != nil {
+			timeline.Set([]any{})
+		}
+		draft.Set("")
+		slashDismissedDraft.Set("")
+		clearSelectedCommand()
+		empty.Set(true)
+		status.Set("Plugin agent ready")
+	}
 
 	api.Command("agent.send", func(ctx context.Context, args []any) (any, error) {
 		raw, _ := draft.Get().(string)
 		text := strings.TrimSpace(raw)
 		mode := ""
+		hasExplicitText := false
 		if len(args) > 0 {
 			if s, ok := args[0].(string); ok && strings.TrimSpace(s) != "" {
 				text = strings.TrimSpace(s)
+				hasExplicitText = true
 			}
 			if m, ok := args[0].(map[string]any); ok {
 				if s, ok := m["text"].(string); ok && strings.TrimSpace(s) != "" {
 					text = strings.TrimSpace(s)
+					hasExplicitText = true
 				}
 				if s, ok := m["mode"].(string); ok {
 					mode = s
@@ -81,29 +108,47 @@ func Init(api pluginapi.HostAPI) error {
 				mode = s
 			}
 		}
+		if !hasExplicitText {
+			selCmd, _ := selectedCommand.Get().(string)
+			selCmd = strings.TrimSpace(selCmd)
+			if selCmd != "" {
+				if text != "" {
+					text = selCmd + " " + text
+				} else {
+					text = selCmd
+				}
+			}
+		}
 		if text == "" {
 			status.Set("Type a message first")
 			return nil, nil
 		}
 		switch text {
 		case "/clear":
-			draft.Set("")
-			slashDismissedDraft.Set("")
-			_, err := api.ExecCommand(ctx, "agent.clear", nil)
-			return nil, err
+			clearTranscript()
+			return nil, nil
 		case "/new":
 			draft.Set("")
 			slashDismissedDraft.Set("")
+			if !hasExplicitText {
+				clearSelectedCommand()
+			}
 			_, err := api.ExecCommand(ctx, "session.new", nil)
 			return nil, err
 		case "/compact":
 			draft.Set("")
 			slashDismissedDraft.Set("")
+			if !hasExplicitText {
+				clearSelectedCommand()
+			}
 			_, err := api.ExecCommand(ctx, "session.compact", nil)
 			return nil, err
 		}
 		draft.Set("")
 		slashDismissedDraft.Set("")
+		if !hasExplicitText {
+			clearSelectedCommand()
+		}
 		empty.Set(false)
 		if mode == "steer" {
 			status.Set("Steering...")
@@ -147,14 +192,7 @@ func Init(api pluginapi.HostAPI) error {
 	})
 
 	api.Command("agent.clear", func(ctx context.Context, args []any) (any, error) {
-		messages.Set([]any{})
-		if timeline != nil {
-			timeline.Set([]any{})
-		}
-		draft.Set("")
-		slashDismissedDraft.Set("")
-		empty.Set(true)
-		status.Set("Plugin agent ready")
+		clearTranscript()
 		return nil, nil
 	})
 
@@ -204,11 +242,22 @@ func Init(api pluginapi.HostAPI) error {
 	api.Command("agent.steer", func(ctx context.Context, args []any) (any, error) {
 		raw, _ := draft.Get().(string)
 		text := strings.TrimSpace(raw)
+		selCmd, _ := selectedCommand.Get().(string)
+		selCmd = strings.TrimSpace(selCmd)
+		if selCmd != "" {
+			if text != "" {
+				text = selCmd + " " + text
+			} else {
+				text = selCmd
+			}
+		}
 		if text == "" {
 			status.Set("Type a steer message first")
 			return nil, nil
 		}
 		draft.Set("")
+		slashDismissedDraft.Set("")
+		clearSelectedCommand()
 		status.Set("Steering...")
 		_, err := api.ExecCommand(ctx, "agentrt.send", []any{map[string]any{"text": text, "mode": "steer"}})
 		return nil, err
@@ -279,35 +328,44 @@ func Init(api pluginapi.HostAPI) error {
 		return nil, nil
 	})
 
+	api.Command("agent.selected_command_clear", func(ctx context.Context, args []any) (any, error) {
+		clearSelectedCommand()
+		return nil, nil
+	})
+
 	api.Command("agent.slash_insert", func(ctx context.Context, args []any) (any, error) {
 		if len(args) == 0 {
 			return nil, nil
 		}
 		trigger, _ := args[0].(string)
+		trigger = strings.TrimSpace(trigger)
 		if trigger == "" {
 			return nil, nil
 		}
 		slashDismissedDraft.Set("")
 		switch trigger {
 		case "/clear":
-			draft.Set("")
-			_, err := api.ExecCommand(ctx, "agent.clear", nil)
-			return nil, err
+			clearTranscript()
+			return nil, nil
 		case "/new":
 			draft.Set("")
+			clearSelectedCommand()
 			_, err := api.ExecCommand(ctx, "session.new", nil)
 			return nil, err
 		case "/compact":
 			draft.Set("")
+			clearSelectedCommand()
 			_, err := api.ExecCommand(ctx, "session.compact", nil)
 			return nil, err
-		case "/handoff":
-			draft.Set("/handoff ")
-			return nil, nil
 		}
 		// Adapter-provided commands (skills, prompt templates, extension
-		// commands) are expanded by the backend itself when sent as a prompt.
-		draft.Set(trigger + " ")
+		// commands) and /handoff are attached as a chip and prepended when sent.
+		selectedCommand.Set(trigger)
+		selectedCommandLabel.Set(commandChipLabel(trigger))
+		draftPlaceholder.Set(commandDraftPlaceholder)
+		if cur, _ := draft.Get().(string); strings.HasPrefix(cur, "/") {
+			draft.Set("")
+		}
 		return nil, nil
 	})
 
@@ -368,6 +426,22 @@ func Init(api pluginapi.HostAPI) error {
 	})
 
 	return nil
+}
+
+func commandChipLabel(trigger string) string {
+	trigger = strings.TrimSpace(trigger)
+	if trigger == "" {
+		return ""
+	}
+	if !strings.HasPrefix(trigger, "/") {
+		trigger = "/" + trigger
+	}
+	if strings.HasPrefix(trigger, "/skill:") {
+		if name := strings.TrimPrefix(trigger, "/skill:"); name != "" {
+			return "/" + name
+		}
+	}
+	return trigger
 }
 
 func defaultSlashCommands() []any {
@@ -483,20 +557,68 @@ func agentPage() uidesc.DescNode {
 								Props: map[string]any{"name": "chat.composer.input"},
 								Children: []uidesc.DescNode{
 									{
-										Type: uidesc.TypeTextArea,
-										ID:   "agent-draft",
-										Props: map[string]any{
-											"placeholder": "Message or create a task, / commands, @ files or conversations",
-											"label":       "Agent input",
-											"lines":       []int{1, 8},
-											"anchorKey":   "agent-input",
-											"bg":          agentPanelBg,
-											"color":       agentText,
-											"fontSize":    14,
-										},
-										Bind: map[string]string{"value": "signal:agent.draft", "bg": "signal:theme.panel_bg", "color": "signal:theme.text"},
-										On: map[string]uidesc.CommandRef{
-											"submit": {Command: "agent.send"},
+										Type:  uidesc.TypeRow,
+										ID:    "agent-input-row",
+										Props: map[string]any{"gap": 4, "align": "start", "padding": []int{4, 2}},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeShow,
+												ID:   "agent-selected-command-show",
+												Bind: map[string]string{"when": "signal:agent.selected_command"},
+												Children: []uidesc.DescNode{
+													{
+														Type: uidesc.TypeButton,
+														ID:   "agent-selected-command-chip",
+														Props: map[string]any{
+															"text":       "",
+															"label":      "Selected command",
+															"plain":      true,
+															"keepFocus":  true,
+															"hoverBg":    "#2e3952",
+															"color":      "#7aa2f7",
+															"padding":    []int{2, 4},
+															"radius":     5,
+															"fontSize":   14,
+															"singleLine": true,
+															"shrink":     0,
+														},
+														Bind: map[string]string{"text": "signal:agent.selected_command_label"},
+														On: map[string]uidesc.CommandRef{
+															"click": {Command: "agent.selected_command_clear"},
+														},
+													},
+												},
+											},
+											{
+												Type: uidesc.TypeTextArea,
+												ID:   "agent-draft",
+												Props: map[string]any{
+													"placeholder": defaultDraftPlaceholder,
+													"label":       "Agent input",
+													"plain":       true,
+													"padding":     []int{2, 0},
+													"minHeight":   24,
+													"lines":       []int{1, 8},
+													"anchorKey":   "agent-input",
+													"navGroup":    "slash",
+													"flex":        1,
+													"minWidth":    0,
+													"bg":          agentPanelBg,
+													"color":       agentText,
+													"fontSize":    14,
+												},
+												Bind: map[string]string{
+													"value":              "signal:agent.draft",
+													"placeholder":        "signal:agent.draft_placeholder",
+													"bg":                 "signal:theme.panel_bg",
+													"color":              "signal:theme.text",
+													"backspaceEmptyWhen": "signal:agent.selected_command",
+												},
+												On: map[string]uidesc.CommandRef{
+													"submit":         {Command: "agent.send"},
+													"backspaceEmpty": {Command: "agent.selected_command_clear"},
+												},
+											},
 										},
 									},
 								},
@@ -1897,19 +2019,21 @@ func slashMenu() uidesc.DescNode {
 				Props: map[string]any{
 					"overlay": true, "anchorKey": "agent-composer", "matchAnchorWidth": true,
 					"attachAt": "top-start", "attachSelf": "bottom-start", "margin": []int{0, 0, 8, 0},
+					"navGroup": "slash", "clearInputOnSelect": true, "keepFocus": true,
 					"label": "Slash commands",
 					"bg":    agentPanelBg, "padding": 6, "gap": 0, "radius": 14,
 					"border": 1, "borderColor": agentBorder,
 				},
-				Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+				Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border", "navQuery": "signal:agent.draft"},
 				On: map[string]uidesc.CommandRef{
 					"dismiss": {Command: "agent.slash_dismiss"},
+					"select":  {Command: "agent.slash_insert", Args: []any{"item:trigger"}},
 				},
 				Children: []uidesc.DescNode{
 					{
 						Type:  uidesc.TypeScroll,
 						ID:    "agent-slash-scroll",
-						Props: map[string]any{"maxHeight": 260, "gap": 0},
+						Props: map[string]any{"maxHeight": 260, "gap": 0, "keepFocus": true},
 						Children: []uidesc.DescNode{
 							{
 								Type:  uidesc.TypeColumn,
@@ -1925,7 +2049,8 @@ func slashMenu() uidesc.DescNode {
 												Type: uidesc.TypeButton,
 												ID:   "agent-slash-command",
 												Props: map[string]any{
-													"text": "", "plain": true, "hoverBg": agentMainBg,
+													"text": "", "plain": true, "keepFocus": true,
+													"hoverBg": agentMainBg, "activeBg": "#333d52",
 													"padding": []int{6, 10}, "radius": 8, "gap": 12,
 													"align": "center", "justify": "start", "height": 30,
 												},

@@ -33,12 +33,29 @@ type Renderer struct {
 	cachedTree    uidesc.DescNode
 	hasCache      bool
 
-	inputs map[string]*string
+	inputs   map[string]*string
+	navMenus map[string]*navMenuState
+}
+
+type navMenuState struct {
+	open          bool
+	seenThisFrame bool
+	query         string
+	activeIndex   int
+	items         []any
+	itemBCs       []bindContext
+	selectRef     uidesc.CommandRef
+	clearOnSelect bool
+	scrollDirty   bool
 }
 
 // New creates a renderer backed by the host registry.
 func New(h *host.Host) *Renderer {
-	return &Renderer{host: h, inputs: map[string]*string{}}
+	return &Renderer{
+		host:     h,
+		inputs:   map[string]*string{},
+		navMenus: map[string]*navMenuState{},
+	}
 }
 
 // NewStatic creates a renderer that always renders one hardcoded tree. It is
@@ -47,7 +64,23 @@ func NewStatic(tree uidesc.DescNode) *Renderer {
 	if err := uidesc.Validate(tree); err != nil {
 		tree = uidesc.ErrorNode(err.Error())
 	}
-	return &Renderer{staticTree: &tree, inputs: map[string]*string{}}
+	return &Renderer{
+		staticTree: &tree,
+		inputs:     map[string]*string{},
+		navMenus:   map[string]*navMenuState{},
+	}
+}
+
+func (r *Renderer) navMenu(group string) *navMenuState {
+	if r.navMenus == nil {
+		r.navMenus = map[string]*navMenuState{}
+	}
+	nav, ok := r.navMenus[group]
+	if !ok {
+		nav = &navMenuState{}
+		r.navMenus[group] = nav
+	}
+	return nav
 }
 
 // Content returns the MyGo window content for this renderer.
@@ -60,8 +93,21 @@ func (r *Renderer) Content() gom.Content {
 // Validation happens only when buildTree() rebuilds the cached description
 // tree, never on frames served from the structural cache.
 func (r *Renderer) View(c *ui.Context) {
+	for _, nav := range r.navMenus {
+		nav.seenThisFrame = false
+	}
 	tree := r.resolveTree()
 	r.renderNode(c, tree, bindContext{anchors: map[string]ui.Element{}}, "root")
+	for _, nav := range r.navMenus {
+		if !nav.seenThisFrame {
+			nav.open = false
+			nav.items = nil
+			nav.itemBCs = nil
+			nav.activeIndex = 0
+			nav.query = ""
+			nav.scrollDirty = false
+		}
+	}
 }
 
 func (r *Renderer) resolveTree() uidesc.DescNode {
@@ -237,6 +283,8 @@ type bindContext struct {
 	hovered  bool
 	hasHover bool
 	anchors  map[string]ui.Element
+	navMenu  *navMenuState
+	active   bool
 }
 
 func (bc bindContext) withHover(hovered bool) bindContext {
@@ -311,8 +359,27 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 		}
 	case uidesc.TypeFor:
 		items := r.itemsValue(node, bc)
+		nav := bc.navMenu
+		if nav != nil {
+			if len(items) == 0 {
+				nav.activeIndex = 0
+			} else {
+				if nav.activeIndex < 0 {
+					nav.activeIndex = 0
+				} else if nav.activeIndex >= len(items) {
+					nav.activeIndex = len(items) - 1
+				}
+			}
+			nav.items = append(nav.items[:0], items...)
+			nav.itemBCs = make([]bindContext, len(items))
+		}
 		for i, item := range items {
 			childBC := bindContext{item: item, hasItem: true, index: i, anchors: map[string]ui.Element{}}
+			if nav != nil {
+				childBC.navMenu = nav
+				childBC.active = i == nav.activeIndex
+				nav.itemBCs[i] = bindContext{item: item, hasItem: true, index: i}
+			}
 			childPath := fmt.Sprintf("%s[%d]", path, i)
 			r.renderChildren(c, node.Children, childBC, childPath)
 		}
@@ -336,16 +403,27 @@ func (r *Renderer) renderButton(c *ui.Context, cc *ui.Context, node uidesc.DescN
 		el = ui.Button(cc, label)
 	}
 	el = r.applyStyle(el, node, bc)
+	props := r.resolvedProps(node, bc)
 	hovered := false
 	if plain || hoverable {
 		hovered = el.Hovered()
 	}
-	if plain && hovered && !r.hasResolvedBackground(node, bc) {
-		if hover := propString(node.Props, "hoverBg"); hover != "" {
+	if plain && bc.active {
+		if activeBg := propString(props, "activeBg"); activeBg != "" {
+			if color, ok := safeHex(activeBg); ok {
+				el = el.Background(color)
+			}
+		}
+	} else if plain && hovered && !r.hasBoundBackground(node, bc) {
+		if hover := propString(props, "hoverBg"); hover != "" {
 			if color, ok := safeHex(hover); ok {
 				el = el.Background(color)
 			}
 		}
+	}
+	if bc.active && bc.navMenu != nil && bc.navMenu.scrollDirty {
+		el.ScrollIntoView()
+		bc.navMenu.scrollDirty = false
 	}
 	childBC := bc
 	if hoverable {
@@ -356,7 +434,6 @@ func (r *Renderer) renderButton(c *ui.Context, cc *ui.Context, node uidesc.DescN
 			r.renderChildren(c, node.Children, childBC, path)
 		})
 	} else if plain && label != "" {
-		props := r.resolvedProps(node, bc)
 		el.Children(func() {
 			txt := ui.Text(c.Key(nodeKey(node, path)+":label"), label)
 			if v, ok := propNumber(props, "fontSize"); ok {
@@ -395,6 +472,29 @@ func (r *Renderer) renderOverlayColumn(c *ui.Context, node uidesc.DescNode, bc b
 	if bc.anchors != nil {
 		anchor = bc.anchors[anchorKey]
 	}
+	childBC := bc
+	if navGroup := propString(node.Props, "navGroup"); navGroup != "" {
+		nav := r.navMenu(navGroup)
+		wasOpen := nav.open
+		nav.seenThisFrame = true
+		nav.open = true
+		nav.selectRef = node.On["select"]
+		nav.clearOnSelect, _ = node.Props["clearInputOnSelect"].(bool)
+		nav.items = nav.items[:0]
+		nav.itemBCs = nav.itemBCs[:0]
+		query := ""
+		if qExpr, ok := node.Bind["navQuery"]; ok {
+			if qv, qok := r.resolveBinding(qExpr, bc); qok {
+				query = stringify(qv)
+			}
+		}
+		if !wasOpen || nav.query != query {
+			nav.query = query
+			nav.activeIndex = 0
+			nav.scrollDirty = true
+		}
+		childBC.navMenu = nav
+	}
 	ui.Overlay(c, func() {
 		cc := c
 		if key := nodeKey(node, path); key != "" {
@@ -412,7 +512,7 @@ func (r *Renderer) renderOverlayColumn(c *ui.Context, node uidesc.DescNode, bc b
 			el = el.AttachTo(anchor, at, self)
 		}
 		el.Children(func() {
-			r.renderChildren(c, node.Children, bc, path)
+			r.renderChildren(c, node.Children, childBC, path)
 		})
 		if ref, ok := node.On["dismiss"]; ok {
 			if el.PressedOutside() || el.OverlayShortcut(0, ui.KeyEscape) {
@@ -455,13 +555,13 @@ func parseAnchor(s string, fallback ui.Anchor) ui.Anchor {
 	}
 }
 
-func (r *Renderer) hasResolvedBackground(node uidesc.DescNode, bc bindContext) bool {
+func (r *Renderer) hasBoundBackground(node uidesc.DescNode, bc bindContext) bool {
 	if expr, ok := node.Bind["bg"]; ok {
 		if v, found := r.resolveBinding(expr, bc); found && strings.TrimSpace(stringify(v)) != "" {
 			return true
 		}
 	}
-	return strings.TrimSpace(propString(node.Props, "bg")) != ""
+	return false
 }
 
 func (r *Renderer) renderIcon(c *ui.Context, node uidesc.DescNode, bc bindContext) {
@@ -500,13 +600,19 @@ func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindC
 			}
 		}
 	}
-	el := r.applyStyle(ui.TextInput(c, buf), node, bc)
+	plain, _ := node.Props["plain"].(bool)
+	var base ui.Element
+	if plain {
+		base = ui.TextInputBase(c, buf).FocusRing(false)
+	} else {
+		base = ui.TextInput(c, buf)
+	}
+	el := r.applyStyle(base, node, bc)
 	if autoFocus, _ := node.Props["autoFocus"].(bool); autoFocus {
 		el = el.AutoFocus()
 	}
-	if placeholder := propString(node.Props, "placeholder"); placeholder != "" {
-		el.Placeholder(placeholder)
-	}
+	props := r.resolvedProps(node, bc)
+	el.Placeholder(propString(props, "placeholder"))
 	if r.host != nil && signalName != "" {
 		current, ok := r.host.SignalValue(signalName)
 		curString := ""
@@ -545,10 +651,16 @@ func (r *Renderer) renderTextArea(c *ui.Context, node uidesc.DescNode, bc bindCo
 			}
 		}
 	}
-	el := r.applyStyle(ui.TextArea(c, buf), node, bc)
-	if placeholder := propString(node.Props, "placeholder"); placeholder != "" {
-		el.Placeholder(placeholder)
+	plain, _ := node.Props["plain"].(bool)
+	var base ui.Element
+	if plain {
+		base = ui.TextAreaBase(c, buf).FocusRing(false)
+	} else {
+		base = ui.TextArea(c, buf)
 	}
+	el := r.applyStyle(base, node, bc)
+	props := r.resolvedProps(node, bc)
+	el.Placeholder(propString(props, "placeholder"))
 	minLines, maxLines := 1, 8
 	if nums, ok := propNumbers(node.Props, "lines"); ok && len(nums) == 2 {
 		minLines, maxLines = int(nums[0]), int(nums[1])
@@ -573,10 +685,64 @@ func (r *Renderer) renderTextArea(c *ui.Context, node uidesc.DescNode, bc bindCo
 			_ = r.host.SetSignalValue(signalName, *buf)
 		}
 	}
-	if ref, ok := node.On["submit"]; ok {
+	navGroup := propString(node.Props, "navGroup")
+	submitRef, hasSubmit := node.On["submit"]
+	bsRef, hasBS := node.On["backspaceEmpty"]
+	bsWhenExpr := node.Bind["backspaceEmptyWhen"]
+	if navGroup != "" || hasSubmit || hasBS {
+		keyBC := bindContext{item: bc.item, hasItem: bc.hasItem, index: bc.index}
 		el = el.OnTextKey(func(k ui.TextKey) bool {
-			if k.Key == ui.KeyEnter && k.Mods == 0 {
-				r.runCommandDetached(ref, bc)
+			if navGroup != "" && k.Mods == 0 {
+				if nav := r.navMenus[navGroup]; nav != nil && nav.open && len(nav.itemBCs) > 0 {
+					switch k.Key {
+					case ui.KeyDown:
+						nav.activeIndex = (nav.activeIndex + 1) % len(nav.itemBCs)
+						nav.scrollDirty = true
+						return true
+					case ui.KeyUp:
+						nav.activeIndex = (nav.activeIndex - 1 + len(nav.itemBCs)) % len(nav.itemBCs)
+						nav.scrollDirty = true
+						return true
+					case ui.KeyEnter, ui.KeyTab:
+						idx := nav.activeIndex
+						if idx < 0 {
+							idx = 0
+						} else if idx >= len(nav.itemBCs) {
+							idx = len(nav.itemBCs) - 1
+						}
+						chosenBC := nav.itemBCs[idx]
+						selectRef := nav.selectRef
+						clearInput := nav.clearOnSelect
+						nav.open = false
+						if clearInput {
+							k.SetText("")
+							if r.host != nil && signalName != "" {
+								_ = r.host.SetSignalValue(signalName, "")
+							}
+						}
+						if strings.TrimSpace(selectRef.Command) != "" {
+							r.runCommandDetached(selectRef, chosenBC)
+						}
+						return true
+					}
+				}
+			}
+			if hasBS && k.Key == ui.KeyBackspace && k.Mods == 0 && k.Text() == "" {
+				allowed := true
+				if bsWhenExpr != "" {
+					v, ok := r.resolveBinding(bsWhenExpr, keyBC)
+					allowed = ok && truthy(v)
+				}
+				if allowed {
+					r.runCommandDetached(bsRef, keyBC)
+					return true
+				}
+			}
+			if hasSubmit && k.Key == ui.KeyEnter && k.Mods == 0 {
+				if r.host != nil && signalName != "" {
+					_ = r.host.SetSignalValue(signalName, k.Text())
+				}
+				r.runCommandDetached(submitRef, keyBC)
 				return true
 			}
 			return false
@@ -737,7 +903,7 @@ func toAnySlice(value any) []any {
 
 func isBindingExpr(expr string) bool {
 	trimmed := strings.TrimSpace(expr)
-	return trimmed == "item" || trimmed == "index" || trimmed == "hover" ||
+	return trimmed == "item" || trimmed == "index" || trimmed == "hover" || trimmed == "active" ||
 		strings.HasPrefix(trimmed, "item:") ||
 		strings.HasPrefix(trimmed, "item.") ||
 		strings.HasPrefix(trimmed, "signal:") ||
@@ -782,6 +948,9 @@ func (r *Renderer) resolveBinding(expr string, bc bindContext) (any, bool) {
 			return bc.hovered, true
 		}
 		return false, false
+	}
+	if expr == "active" {
+		return bc.active, true
 	}
 	if strings.HasPrefix(expr, "eq:") {
 		spec := strings.TrimPrefix(expr, "eq:")
@@ -1345,6 +1514,9 @@ func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContex
 	}
 	if v, ok := props["clipX"].(bool); ok && v {
 		el = el.ClipX()
+	}
+	if v, ok := props["keepFocus"].(bool); ok && v {
+		el = el.KeepFocus()
 	}
 	if s, ok := props["label"].(string); ok && s != "" {
 		el = el.Label(s)

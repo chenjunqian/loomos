@@ -1624,14 +1624,20 @@ func TestSlashCommandPopupAboveComposerMatchesWidthAndScrolls(t *testing.T) {
 		t.Fatalf("narrowed slash popup overlaps composer: popup=%+v composer=%+v", narrowRect, composerRect)
 	}
 
-	// Clicking a command inserts it and closes the popup.
+	// Clicking a command attaches a chip, clears draft, closes popup, and keeps focus.
 	if err := tt.Click("/skill:cloudflare"); err != nil {
 		t.Fatalf("click /skill:cloudflare: %v", err)
 	}
 	waitFor(t, tt, func() bool {
-		got, _ := h.SignalValue("agent.draft")
-		return got == "/skill:cloudflare " && !tt.HasText("Slash commands")
+		draft, _ := h.SignalValue("agent.draft")
+		cmd, _ := h.SignalValue("agent.selected_command")
+		label, _ := h.SignalValue("agent.selected_command_label")
+		return draft == "" && cmd == "/skill:cloudflare" && label == "/cloudflare" &&
+			tt.HasText("/cloudflare") && !tt.HasText("Slash commands")
 	})
+	if !tt.Focused("Agent input") {
+		t.Fatalf("expected Agent input to keep focus after clicking slash command")
+	}
 }
 
 func TestSlashCommandFuzzyMatchingLikePi(t *testing.T) {
@@ -1700,5 +1706,178 @@ func TestSlashCommandFuzzyMatchingLikePi(t *testing.T) {
 	tt.Type("/zzzznomatch")
 	waitFor(t, tt, func() bool {
 		return !tt.HasText("Slash commands")
+	})
+}
+
+func TestSlashCommandKeyboardNavigationAndCommandChip(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	h.Navigate("agent")
+	cmds := []any{
+		map[string]any{"trigger": "/clear", "label": "/clear", "description": "Clear transcript"},
+		map[string]any{"trigger": "/mcp", "label": "/mcp", "description": "Manage MCP servers"},
+		map[string]any{"trigger": "/skill:movtrak-marketing", "search_name": "movtrak-marketing", "label": "/skill:movtrak-marketing", "description": "MovTrak marketing"},
+		map[string]any{"trigger": "/skill:cloudflare", "search_name": "cloudflare", "label": "/skill:cloudflare", "description": "Cloudflare platform"},
+	}
+	if err := h.SetSignalValue("agent.slash_commands", cmds); err != nil {
+		t.Fatal(err)
+	}
+
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1100, 720)
+	tt.Frame()
+
+	// 1. Focus input, type "/", navigate with Down/Up (including wrap-around),
+	// confirm with Enter -> attaches chip inline without submitting.
+	if err := tt.Click("Agent input"); err != nil {
+		t.Fatalf("focus agent input: %v", err)
+	}
+	tt.Type("/")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Slash commands") && tt.HasText("/skill:cloudflare")
+	})
+	// Active starts at 0 (/clear); Up wraps to last item (/skill:cloudflare).
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		label, _ := h.SignalValue("agent.selected_command_label")
+		draft, _ := h.SignalValue("agent.draft")
+		return cmd == "/skill:cloudflare" && label == "/cloudflare" && draft == "" &&
+			tt.HasText("/cloudflare") && !tt.HasText("Slash commands")
+	})
+	if !tt.Focused("Agent input") {
+		t.Fatalf("expected Agent input to retain focus after Enter selects slash command")
+	}
+	chipRect, ok := tt.Find("Selected command")
+	if !ok {
+		t.Fatalf("Selected command chip not found; texts=%q", tt.Texts())
+	}
+	inputRect, ok := tt.Find("Agent input")
+	if !ok {
+		t.Fatalf("Agent input not found; texts=%q", tt.Texts())
+	}
+	if chipRect.X >= inputRect.X {
+		t.Fatalf("expected chip left of input: chip=%+v input=%+v", chipRect, inputRect)
+	}
+	if inputRect.H >= 48 {
+		t.Fatalf("expected compact single-line input height < 48, got %v (input=%+v)", inputRect.H, inputRect)
+	}
+	if math.Abs(float64(chipRect.Y-inputRect.Y)) > 4 {
+		t.Fatalf("expected chip aligned on same top line as input within 4 DIPs: chip=%+v input=%+v", chipRect, inputRect)
+	}
+	if ph, _ := h.SignalValue("agent.draft_placeholder"); ph != "Add instructions..." {
+		t.Fatalf("agent.draft_placeholder with chip = %#v, want %q", ph, "Add instructions...")
+	}
+
+	// Verify Down/Up movement: Backspace clears chip first.
+	tt.Key(0, ui.KeyBackspace)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		ph, _ := h.SignalValue("agent.draft_placeholder")
+		return cmd == "" && ph == "Message or create a task, / commands, @ files or conversations" && !tt.HasText("Selected command")
+	})
+	if !tt.Focused("Agent input") {
+		t.Fatalf("expected Agent input to retain focus after Backspace clears chip")
+	}
+
+	// Down moves from /clear (0) -> /mcp (1); Up returns to /clear (0); Down goes back to /mcp (1).
+	tt.Type("/")
+	waitFor(t, tt, func() bool { return tt.HasText("Slash commands") })
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyUp)
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		label, _ := h.SignalValue("agent.selected_command_label")
+		return cmd == "/mcp" && label == "/mcp" && !tt.HasText("Slash commands")
+	})
+
+	// 2. Clicking the chip clears it and keeps focus in Agent input.
+	if err := tt.Click("Selected command"); err != nil {
+		t.Fatalf("click selected command chip: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		return cmd == "" && !tt.HasText("Selected command")
+	})
+	if !tt.Focused("Agent input") {
+		t.Fatalf("expected Agent input to retain focus after clicking chip")
+	}
+
+	// 3. Fuzzy filter /mov resets active index to 0 (/skill:movtrak-marketing);
+	// Enter selects chip, typing text and pressing Enter sends combined prompt.
+	tt.Type("/mov")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Slash commands") && tt.HasText("/skill:movtrak-marketing")
+	})
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		label, _ := h.SignalValue("agent.selected_command_label")
+		draft, _ := h.SignalValue("agent.draft")
+		return cmd == "/skill:movtrak-marketing" && label == "/movtrak-marketing" && draft == "" &&
+			!tt.HasText("Slash commands")
+	})
+	tt.Type("this is a skill showing case")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		draft, _ := h.SignalValue("agent.draft")
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["is_user"] == true && m["text"] == "/skill:movtrak-marketing this is a skill showing case" {
+				return cmd == "" && draft == ""
+			}
+		}
+		return false
+	})
+
+	// 4. Selecting /mcp via keyboard and immediately pressing Enter with empty draft sends "/mcp".
+	tt.Type("/mcp")
+	waitFor(t, tt, func() bool { return tt.HasText("Slash commands") && tt.HasText("/mcp") })
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		return cmd == "/mcp" && !tt.HasText("Slash commands")
+	})
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["is_user"] == true && m["text"] == "/mcp" {
+				return cmd == ""
+			}
+		}
+		return false
+	})
+
+	// 5. Selecting /clear via keyboard executes immediately without attaching a chip.
+	tt.Type("/clear")
+	waitFor(t, tt, func() bool { return tt.HasText("Slash commands") && tt.HasText("/clear") })
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		draft, _ := h.SignalValue("agent.draft")
+		empty, _ := h.SignalValue("agent.empty")
+		return cmd == "" && draft == "" && empty == true && !tt.HasText("Selected command")
+	})
+
+	// 6. Escape dismisses the popup without selecting a chip.
+	tt.Type("/mov")
+	waitFor(t, tt, func() bool { return tt.HasText("Slash commands") && tt.HasText("/skill:movtrak-marketing") })
+	tt.Key(0, ui.KeyEscape)
+	waitFor(t, tt, func() bool {
+		cmd, _ := h.SignalValue("agent.selected_command")
+		draft, _ := h.SignalValue("agent.draft")
+		return cmd == "" && draft == "/mov" && !tt.HasText("Slash commands")
 	})
 }
