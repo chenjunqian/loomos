@@ -89,6 +89,10 @@ type HostAPI interface {
 	AgentMiddleware(priority int, middleware AgentMiddleware) Disposer
 	WrapCommand(name string, priority int, middleware CommandMiddleware) Disposer
 	KV() (KVStore, error)
+
+	// Logger returns a plugin-scoped logger writing into the host log file
+	// (~/.loomos/logs/). Records are tagged with the plugin ID.
+	Logger() Logger
 }
 
 // AgentCapabilities declares optional features supported by an adapter.
@@ -361,6 +365,30 @@ type CommandAfterFunc func(ctx context.Context, call CommandCall, result any, er
 type CommandMiddleware struct {
 	Before CommandBeforeFunc
 	After  CommandAfterFunc
+}
+
+// LogLevel selects the severity of a log record.
+type LogLevel string
+
+// Log severity levels.
+const (
+	LogDebug LogLevel = "debug"
+	LogInfo  LogLevel = "info"
+	LogWarn  LogLevel = "warn"
+	LogError LogLevel = "error"
+)
+
+// Logger writes structured log records into the host log file. Implementations
+// are safe for concurrent use from plugin goroutines. The standard library log
+// package's package-level functions and log.Default() are also captured into
+// the same file and tagged with the plugin ID; loggers created explicitly with
+// log.New write to the writer the plugin chooses.
+type Logger interface {
+	Log(level LogLevel, message string, fields map[string]any)
+	Debug(message string, fields map[string]any)
+	Info(message string, fields map[string]any)
+	Warn(message string, fields map[string]any)
+	Error(message string, fields map[string]any)
 }
 
 // KVStore is a scoped, persistent per-plugin JSON key-value store.

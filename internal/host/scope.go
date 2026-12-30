@@ -700,3 +700,8 @@ func (s *pluginScope) KV() (pluginapi.KVStore, error) {
 	}
 	return s.host.newScopedKV(s.plugin), nil
 }
+
+// Logger returns a plugin-scoped logger that writes into the host log file.
+func (s *pluginScope) Logger() pluginapi.Logger {
+	return s.host.PluginLogger(s.plugin)
+}

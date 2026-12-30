@@ -14,6 +14,10 @@ import (
 func init() {
 	Symbols["loomos/internal/pluginapi/pluginapi"] = map[string]reflect.Value{
 		// function, constant and variable definitions
+		"LogDebug":    reflect.ValueOf(pluginapi.LogDebug),
+		"LogError":    reflect.ValueOf(pluginapi.LogError),
+		"LogInfo":     reflect.ValueOf(pluginapi.LogInfo),
+		"LogWarn":     reflect.ValueOf(pluginapi.LogWarn),
 		"SlotAppend":  reflect.ValueOf(pluginapi.SlotAppend),
 		"SlotReplace": reflect.ValueOf(pluginapi.SlotReplace),
 		"SlotWrap":    reflect.ValueOf(pluginapi.SlotWrap),
@@ -44,6 +48,8 @@ func init() {
 		"InteractionOption":      reflect.ValueOf((*pluginapi.InteractionOption)(nil)),
 		"InteractionRequest":     reflect.ValueOf((*pluginapi.InteractionRequest)(nil)),
 		"KVStore":                reflect.ValueOf((*pluginapi.KVStore)(nil)),
+		"LogLevel":               reflect.ValueOf((*pluginapi.LogLevel)(nil)),
+		"Logger":                 reflect.ValueOf((*pluginapi.Logger)(nil)),
 		"ManagedProcess":         reflect.ValueOf((*pluginapi.ManagedProcess)(nil)),
 		"OnDiscreteEventFunc":    reflect.ValueOf((*pluginapi.OnDiscreteEventFunc)(nil)),
 		"OnInteractionFunc":      reflect.ValueOf((*pluginapi.OnInteractionFunc)(nil)),
@@ -69,6 +75,7 @@ func init() {
 		"_AgentStreamSink":       reflect.ValueOf((*_loomos_internal_pluginapi_AgentStreamSink)(nil)),
 		"_HostAPI":               reflect.ValueOf((*_loomos_internal_pluginapi_HostAPI)(nil)),
 		"_KVStore":               reflect.ValueOf((*_loomos_internal_pluginapi_KVStore)(nil)),
+		"_Logger":                reflect.ValueOf((*_loomos_internal_pluginapi_Logger)(nil)),
 		"_ManagedProcess":        reflect.ValueOf((*_loomos_internal_pluginapi_ManagedProcess)(nil)),
 		"_SessionSearchProvider": reflect.ValueOf((*_loomos_internal_pluginapi_SessionSearchProvider)(nil)),
 		"_SessionStoreProvider":  reflect.ValueOf((*_loomos_internal_pluginapi_SessionStoreProvider)(nil)),
@@ -156,6 +163,7 @@ type _loomos_internal_pluginapi_HostAPI struct {
 	WEmit                  func(event string, payload any)
 	WExecCommand           func(ctx context.Context, name string, args []any) (any, error)
 	WKV                    func() (pluginapi.KVStore, error)
+	WLogger                func() pluginapi.Logger
 	WNavigate              func(pageID string)
 	WOn                    func(event string, handler func(payload any)) pluginapi.Disposer
 	WPage                  func(id string, provider pluginapi.PageProvider) pluginapi.Disposer
@@ -185,6 +193,7 @@ func (W _loomos_internal_pluginapi_HostAPI) ExecCommand(ctx context.Context, nam
 	return W.WExecCommand(ctx, name, args)
 }
 func (W _loomos_internal_pluginapi_HostAPI) KV() (pluginapi.KVStore, error) { return W.WKV() }
+func (W _loomos_internal_pluginapi_HostAPI) Logger() pluginapi.Logger       { return W.WLogger() }
 func (W _loomos_internal_pluginapi_HostAPI) Navigate(pageID string)         { W.WNavigate(pageID) }
 func (W _loomos_internal_pluginapi_HostAPI) On(event string, handler func(payload any)) pluginapi.Disposer {
 	return W.WOn(event, handler)
@@ -228,6 +237,32 @@ func (W _loomos_internal_pluginapi_KVStore) Get(key string) (any, bool) { return
 func (W _loomos_internal_pluginapi_KVStore) List() map[string]any       { return W.WList() }
 func (W _loomos_internal_pluginapi_KVStore) Set(key string, value any) error {
 	return W.WSet(key, value)
+}
+
+// _loomos_internal_pluginapi_Logger is an interface wrapper for Logger type
+type _loomos_internal_pluginapi_Logger struct {
+	IValue interface{}
+	WDebug func(message string, fields map[string]any)
+	WError func(message string, fields map[string]any)
+	WInfo  func(message string, fields map[string]any)
+	WLog   func(level pluginapi.LogLevel, message string, fields map[string]any)
+	WWarn  func(message string, fields map[string]any)
+}
+
+func (W _loomos_internal_pluginapi_Logger) Debug(message string, fields map[string]any) {
+	W.WDebug(message, fields)
+}
+func (W _loomos_internal_pluginapi_Logger) Error(message string, fields map[string]any) {
+	W.WError(message, fields)
+}
+func (W _loomos_internal_pluginapi_Logger) Info(message string, fields map[string]any) {
+	W.WInfo(message, fields)
+}
+func (W _loomos_internal_pluginapi_Logger) Log(level pluginapi.LogLevel, message string, fields map[string]any) {
+	W.WLog(level, message, fields)
+}
+func (W _loomos_internal_pluginapi_Logger) Warn(message string, fields map[string]any) {
+	W.WWarn(message, fields)
 }
 
 // _loomos_internal_pluginapi_ManagedProcess is an interface wrapper for ManagedProcess type

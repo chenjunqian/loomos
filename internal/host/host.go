@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"loomos/internal/logging"
 	"loomos/internal/pluginapi"
 	"loomos/internal/uidesc"
 )
@@ -44,6 +45,7 @@ type Host struct {
 	onChange         func()
 	debugDispose     func(string)
 	stateRoot        string
+	logger           *logging.Logger
 	folderPicker     FolderPicker
 	clipboardWriter  func(string) error
 }

@@ -24,6 +24,7 @@ import (
 	"loomos/internal/agentrt"
 	"loomos/internal/host"
 	loader "loomos/internal/loader/yaegi"
+	"loomos/internal/logging"
 	"loomos/internal/pluginmgr"
 	renderer "loomos/internal/renderer/mygo"
 	"loomos/internal/sessionstore"
@@ -41,15 +42,36 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	root := cordis.New(cordis.WithBaseContext(ctx))
-	defer root.Fiber().Dispose()
-
 	home, err := pluginmgr.DefaultRoot()
 	if err != nil {
 		log.Fatalf("loomos: resolve loomos home: %v", err)
 	}
+	logger, err := logging.New(logging.Options{
+		Dir:      logging.DefaultRoot(home),
+		Console:  os.Stderr,
+		MinLevel: logging.LevelFromEnv(),
+	})
+	if err != nil {
+		logger = logging.NewConsole(os.Stderr)
+		logger.Warn("host", "file logging disabled", map[string]any{"error": err.Error()})
+	}
+	defer func() {
+		logger.Info("host", "loomos stopped", nil)
+		_ = logger.Close()
+	}()
+	restoreStdLog := logger.RedirectStandard()
+	defer restoreStdLog()
+	logger.Info("host", "loomos starting", map[string]any{
+		"home": home,
+		"logs": logging.DefaultRoot(home),
+		"pid":  os.Getpid(),
+	})
+
+	root := cordis.New(cordis.WithBaseContext(ctx))
+	defer root.Fiber().Dispose()
 	h := host.New()
 	h.SetStateRoot(home)
+	h.SetLogger(logger)
 
 	var winMu sync.Mutex
 	var win *gom.Window
@@ -83,9 +105,11 @@ func main() {
 	})
 	l := loader.New(root, h)
 
-	if _, err := l.LoadCorePlugins(coreplugins.Core); err != nil {
-		log.Fatalf("loomos: load core plugins: %v", err)
+	coreLoaded, err := l.LoadCorePlugins(coreplugins.Core)
+	if err != nil {
+		fatal(logger, "load core plugins failed", err)
 	}
+	logger.Info("host", "core plugins loaded", map[string]any{"count": len(coreLoaded)})
 
 	storeDir := *userPluginsDir
 	if storeDir == "" {
@@ -93,13 +117,18 @@ func main() {
 	} else if abs, err := filepath.Abs(storeDir); err == nil {
 		storeDir = abs
 	}
-	if _, err := l.LoadUserPluginsDir(storeDir); err != nil {
-		log.Fatalf("loomos: load user plugins from %s: %v", storeDir, err)
+	userLoaded, err := l.LoadUserPluginsDir(storeDir)
+	if err != nil {
+		fatal(logger, "load user plugins failed", err)
 	}
+	logger.Info("host", "user plugins loaded", map[string]any{
+		"count": len(userLoaded),
+		"dir":   storeDir,
+	})
 
 	store, err := sessionstore.New(sessionstore.DefaultRoot(home))
 	if err != nil {
-		log.Fatalf("loomos: open session store: %v", err)
+		fatal(logger, "open session store failed", err)
 	}
 	rt := agentrt.New(h, store)
 	defer rt.Close()
@@ -149,7 +178,10 @@ func main() {
 		}
 		go func() {
 			if err := l.Unload(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("loomos: unload plugin %s: %v", name, err)
+				logger.Warn("host", "unload plugin failed", map[string]any{
+					"plugin": name,
+					"error":  err.Error(),
+				})
 			}
 		}()
 	})
@@ -199,8 +231,18 @@ func main() {
 		winMu.Unlock()
 	})
 	if err := gom.App.Run(); err != nil {
-		log.Fatal(err)
+		fatal(logger, "mygo application failed", err)
 	}
+}
+
+func fatal(logger *logging.Logger, message string, err error) {
+	fields := map[string]any{}
+	if err != nil {
+		fields["error"] = err.Error()
+	}
+	logger.Error("host", message, fields)
+	_ = logger.Close()
+	os.Exit(1)
 }
 
 func publishPlugins(h *host.Host, l *loader.Loader) {

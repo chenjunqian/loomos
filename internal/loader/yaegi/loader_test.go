@@ -2,11 +2,14 @@ package yaegi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	cordis "github.com/chenjunqian/cordis-go"
 
 	"loomos/internal/host"
+	"loomos/internal/logging"
 )
 
 func newTestLoader(t *testing.T) (*Loader, *host.Host) {
@@ -46,6 +50,103 @@ func writePlugin(t *testing.T, name, source string) string {
 		t.Fatal(err)
 	}
 	return dir
+}
+
+func readLogRecords(t *testing.T, path string) []map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	var records []map[string]any
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("parse log line %q: %v", line, err)
+		}
+		records = append(records, rec)
+	}
+	return records
+}
+
+func TestThirdPartyPluginLoggingWritesToHostLogFile(t *testing.T) {
+	l, h := newTestLoader(t)
+	logDir := t.TempDir()
+	logger, err := logging.New(logging.Options{Dir: logDir})
+	if err != nil {
+		t.Fatalf("logging.New() = %v", err)
+	}
+	h.SetLogger(logger)
+	restore := logger.RedirectStandard()
+	defer restore()
+	defer func() { _ = logger.Close() }()
+
+	const pluginID = "github.com/acme/loggerdemo"
+	root := t.TempDir()
+	dir := filepath.Join(root, "github.com", "acme", "loggerdemo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"name":"loggerdemo","version":"0.1.0","entry":"main.go"}`
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	source := `package main
+
+import (
+	"log"
+
+	"loomos/internal/pluginapi"
+)
+
+func Init(api pluginapi.HostAPI) error {
+	logger := api.Logger()
+	logger.Info("plugin info", map[string]any{"k": "v"})
+	logger.Error("plugin error", nil)
+	log.Printf("plugin stdlib log")
+	log.Default().Printf("plugin default log")
+	return nil
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.LoadUserPluginsDir(root); err != nil {
+		t.Fatalf("LoadUserPluginsDir() = %v", err)
+	}
+
+	path := filepath.Join(logDir, "loomos-"+time.Now().Format("2006-01-02")+".log")
+	records := readLogRecords(t, path)
+	find := func(substr string) map[string]any {
+		for _, rec := range records {
+			if msg, _ := rec["msg"].(string); strings.Contains(msg, substr) {
+				return rec
+			}
+		}
+		t.Fatalf("log file missing record containing %q: %#v", substr, records)
+		return nil
+	}
+	info := find("plugin info")
+	if info["plugin"] != pluginID || info["level"] != "info" {
+		t.Fatalf("plugin info record = %#v", info)
+	}
+	fields, _ := info["fields"].(map[string]any)
+	if fields["k"] != "v" {
+		t.Fatalf("plugin info fields = %#v", info["fields"])
+	}
+	if rec := find("plugin error"); rec["plugin"] != pluginID || rec["level"] != "error" {
+		t.Fatalf("plugin error record = %#v", rec)
+	}
+	for _, substr := range []string{"plugin stdlib log", "plugin default log"} {
+		rec := find(substr)
+		if rec["plugin"] != pluginID || rec["component"] != "stdlib" {
+			t.Fatalf("%s record = %#v", substr, rec)
+		}
+	}
 }
 
 func TestLoadBuiltinPluginsAndUnloadAgent(t *testing.T) {
@@ -286,6 +387,7 @@ func TestYaegiPluginExtensionsAndManagedProcessUnload(t *testing.T) {
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -441,4 +543,153 @@ func Init(api pluginapi.HostAPI) error {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("managed process child %d still alive after plugin unload", pid)
+}
+
+func TestPluginStdlibLogIsolationInCallbacks(t *testing.T) {
+	l, h := newTestLoader(t)
+	logDir := t.TempDir()
+	logger, err := logging.New(logging.Options{Dir: logDir})
+	if err != nil {
+		t.Fatalf("logging.New() = %v", err)
+	}
+	h.SetLogger(logger)
+	restore := logger.RedirectStandard()
+	defer restore()
+	defer func() { _ = logger.Close() }()
+
+	srcA := `package main
+
+import (
+	"context"
+	"io"
+	"log"
+
+	"loomos/internal/pluginapi"
+)
+
+func Init(api pluginapi.HostAPI) error {
+	api.Command("a.log", func(ctx context.Context, args []any) (any, error) {
+		log.SetPrefix("A:")
+		log.SetFlags(0)
+		log.Printf("a pkg callback")
+		log.Default().Printf("a default callback")
+		return nil, nil
+	})
+	api.Command("a.mute", func(ctx context.Context, args []any) (any, error) {
+		log.SetOutput(io.Discard)
+		log.Printf("a muted")
+		return nil, nil
+	})
+	api.Command("a.fatal", func(ctx context.Context, args []any) (any, error) {
+		log.Fatalf("a fatal boom")
+		return nil, nil
+	})
+	return nil
+}
+`
+	srcB := `package main
+
+import (
+	"context"
+	"log"
+
+	"loomos/internal/pluginapi"
+)
+
+func Init(api pluginapi.HostAPI) error {
+	api.Command("b.log", func(ctx context.Context, args []any) (any, error) {
+		log.SetPrefix("B:")
+		log.SetFlags(0)
+		log.Printf("b pkg callback")
+		log.Default().Printf("b default callback")
+		return nil, nil
+	})
+	return nil
+}
+`
+	if _, err := l.LoadDir(writePlugin(t, "plugina", srcA)); err != nil {
+		t.Fatalf("LoadDir(plugina) = %v", err)
+	}
+	if _, err := l.LoadDir(writePlugin(t, "pluginb", srcB)); err != nil {
+		t.Fatalf("LoadDir(pluginb) = %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		for _, cmd := range []string{"a.log", "b.log"} {
+			wg.Add(1)
+			go func(cmd string) {
+				defer wg.Done()
+				if _, err := h.ExecCommand(context.Background(), cmd, nil); err != nil {
+					t.Errorf("ExecCommand(%s) = %v", cmd, err)
+				}
+			}(cmd)
+		}
+	}
+	wg.Wait()
+
+	if _, err := h.ExecCommand(context.Background(), "a.fatal", nil); err == nil {
+		t.Fatal("a.fatal should panic and be recovered")
+	}
+	if _, err := h.ExecCommand(context.Background(), "b.log", nil); err != nil {
+		t.Fatalf("b.log after a.fatal = %v", err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "a.mute", nil); err != nil {
+		t.Fatalf("a.mute = %v", err)
+	}
+	log.Printf("host stdlib log")
+
+	path := filepath.Join(logDir, "loomos-"+time.Now().Format("2006-01-02")+".log")
+	records := readLogRecords(t, path)
+	var aCount, bCount int
+	var sawHost bool
+	for _, rec := range records {
+		msg, _ := rec["msg"].(string)
+		plugin, _ := rec["plugin"].(string)
+		component, _ := rec["component"].(string)
+		if strings.Contains(msg, "a muted") {
+			t.Fatalf("muted plugin log was written: %#v", rec)
+		}
+		switch plugin {
+		case "local/plugina":
+			if strings.Contains(msg, "b ") {
+				t.Fatalf("plugin A record contains plugin B message: %#v", rec)
+			}
+			if strings.Contains(msg, "a pkg callback") {
+				if !strings.Contains(msg, "A:") {
+					t.Fatalf("A prefix missing: %#v", rec)
+				}
+				aCount++
+			}
+			if strings.Contains(msg, "a default callback") {
+				aCount++
+			}
+		case "local/pluginb":
+			if strings.Contains(msg, "a ") {
+				t.Fatalf("plugin B record contains plugin A message: %#v", rec)
+			}
+			if strings.Contains(msg, "b pkg callback") {
+				if !strings.Contains(msg, "B:") {
+					t.Fatalf("B prefix missing: %#v", rec)
+				}
+				bCount++
+			}
+			if strings.Contains(msg, "b default callback") {
+				bCount++
+			}
+		case "":
+			if component == "stdlib" && strings.Contains(msg, "host stdlib log") {
+				sawHost = true
+			}
+		}
+	}
+	if aCount < 10 {
+		t.Fatalf("plugin A callback records = %d, want >= 10", aCount)
+	}
+	if bCount < 12 {
+		t.Fatalf("plugin B callback records = %d, want >= 12", bCount)
+	}
+	if !sawHost {
+		t.Fatal("host stdlib log record not found")
+	}
 }

@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log"
 	"os"
 	pathpkg "path"
 	"path/filepath"
@@ -262,9 +264,26 @@ func (l *Loader) loadPlugin(id pluginid.ID, sourceLabel, dir string, manifest Ma
 		return nil, err
 	}
 
-	interpreter := interp.New(interp.Options{Env: os.Environ()})
+	interpOpts := interp.Options{Env: os.Environ()}
+	var pluginLogWriter io.Writer
+	if l.host != nil {
+		pluginLogWriter = l.host.PluginStandardWriter(canonical)
+		interpOpts.Stderr = pluginLogWriter
+	}
+	interpreter := interp.New(interpOpts)
 	if err := interpreter.Use(stdlib.Symbols); err != nil {
 		return nil, fmt.Errorf("plugin %s: inject stdlib symbols: %w", canonical, err)
+	}
+	if pluginLogWriter != nil {
+		// Yaegi gives each interpreter a dedicated log.Logger for package-level
+		// calls, but leaves log.Default pointing at the host logger. Override
+		// Default so log.Default() records are tagged with this plugin too.
+		pluginDefault := log.New(pluginLogWriter, "", log.LstdFlags)
+		if err := interpreter.Use(map[string]map[string]reflect.Value{
+			"log/log": {"Default": reflect.ValueOf(func() *log.Logger { return pluginDefault })},
+		}); err != nil {
+			return nil, fmt.Errorf("plugin %s: inject log symbols: %w", canonical, err)
+		}
 	}
 	if err := interpreter.Use(symbols.Symbols); err != nil {
 		return nil, fmt.Errorf("plugin %s: inject loomos symbols: %w", canonical, err)
@@ -326,6 +345,11 @@ func (l *Loader) loadPlugin(id pluginid.ID, sourceLabel, dir string, manifest Ma
 			"display_name": manifest.DisplayName,
 		})
 	}
+	l.log(pluginapi.LogInfo, "plugin loaded", map[string]any{
+		"plugin":  canonical,
+		"version": manifest.Version,
+		"source":  sourceLabel,
+	})
 	return lp, nil
 }
 
@@ -392,6 +416,7 @@ func (l *Loader) Unload(name string) error {
 			"name": lp.Manifest.Name,
 		})
 	}
+	l.log(pluginapi.LogInfo, "plugin unloaded", map[string]any{"plugin": canonical})
 	return nil
 }
 
@@ -416,7 +441,21 @@ func (l *Loader) Reload(name string) error {
 		l.host.Emit("loomos:plugin.unloaded", map[string]any{"id": canonical, "name": lp.Manifest.Name})
 	}
 	_, err = l.loadPlugin(lp.ID, lp.sourceLabel, lp.Dir, lp.Manifest, lp.source)
-	return err
+	if err != nil {
+		l.log(pluginapi.LogError, "plugin reload failed", map[string]any{
+			"plugin": canonical,
+			"error":  err.Error(),
+		})
+		return err
+	}
+	return nil
+}
+
+func (l *Loader) log(level pluginapi.LogLevel, message string, fields map[string]any) {
+	if l == nil || l.host == nil {
+		return
+	}
+	l.host.Log(level, "loader", message, fields)
 }
 
 func (l *Loader) resolveLoadedID(name string) (string, error) {

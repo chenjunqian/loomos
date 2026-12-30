@@ -117,6 +117,9 @@ tools and agent capabilities should follow the plugin model.
 - `internal/pluginmanifest/` — `plugin.json` schema/parser.
 - `internal/pluginmgr/` — user store manager, registry `installed.json`, git
   clone/ref checkout, atomic installs, local installs, update/uninstall/list.
+- `internal/logging/` — daily JSONL host/plugin log writer under
+  `~/.loomos/logs/`; `HostAPI.Logger()` tags plugin records, and plugin
+  `log` package output is captured into the same file.
 - `plugins/embed.go` — embeds core plugin source directories via `//go:embed`.
 - `plugins/shell/` — layout and default header/sidebar/content slots.
 - `plugins/agent/` — AI agent chat page, signals, commands and slot entries.
