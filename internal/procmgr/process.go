@@ -56,7 +56,7 @@ func Start(spec pluginapi.ProcessSpec) (*Process, error) {
 	if len(spec.Env) > 0 {
 		cmd.Env = append(os.Environ(), spec.Env...)
 	}
-	setProcessGroup(cmd)
+	setProcessGroup(cmd, spec.DetachTerminal)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

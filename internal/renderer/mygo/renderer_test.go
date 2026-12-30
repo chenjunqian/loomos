@@ -1881,3 +1881,36 @@ func TestSlashCommandKeyboardNavigationAndCommandChip(t *testing.T) {
 		return cmd == "" && draft == "/mov" && !tt.HasText("Slash commands")
 	})
 }
+
+func TestPiInstallBannerAppearsWhenPiMissing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("LOOMOS_PI_COMMAND", "")
+	h, _ := setup(t, "shell", "agent", "adapter-pi")
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	if !tt.HasText("Pi Coding Agent is not installed.") {
+		t.Fatalf("install banner not rendered; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Install Pi Coding Agent"); err != nil {
+		t.Fatalf("install button not rendered: %v", err)
+	}
+	// The click started the installer (which fails here because sh is not in
+	// PATH); the banner detail should update without re-running providers.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		tt.Frame()
+		if tt.HasText("installation failed") || tt.HasText("was not found") || tt.HasText("start sh") || tt.HasText("Cannot install") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("install failure not rendered; texts=%q", tt.Texts())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

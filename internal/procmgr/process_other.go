@@ -7,7 +7,7 @@ import (
 	"os/exec"
 )
 
-func setProcessGroup(cmd *exec.Cmd) {}
+func setProcessGroup(cmd *exec.Cmd, detach bool) {}
 
 func terminateProcessGroup(pid int, kill bool) error {
 	if pid <= 0 {

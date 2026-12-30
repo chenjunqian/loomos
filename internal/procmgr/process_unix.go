@@ -7,7 +7,14 @@ import (
 	"syscall"
 )
 
-func setProcessGroup(cmd *exec.Cmd) {
+func setProcessGroup(cmd *exec.Cmd, detach bool) {
+	if detach {
+		// Setsid makes the child a session and process-group leader with no
+		// controlling terminal, so prompts that read /dev/tty fail instead of
+		// blocking an unattended subprocess.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		return
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 

@@ -184,3 +184,52 @@ func TestAgentMiddlewarePriorityOrder(t *testing.T) {
 		t.Fatalf("middleware order = %v, want [5 10]", order)
 	}
 }
+
+type stubAdapter struct{}
+
+func (s *stubAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
+	return pluginapi.AgentProbeResult{Available: true}, nil
+}
+func (s *stubAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	return pluginapi.AgentOpenResult{}, nil
+}
+func (s *stubAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error {
+	return nil
+}
+func (s *stubAdapter) Cancel(ctx context.Context, sessionID string, turnID string) error {
+	return nil
+}
+func (s *stubAdapter) ReplyInteraction(ctx context.Context, reply pluginapi.AgentInteractionReply) error {
+	return nil
+}
+func (s *stubAdapter) SetOption(ctx context.Context, sessionID string, optionID string, value string) error {
+	return nil
+}
+func (s *stubAdapter) CloseSession(ctx context.Context, sessionID string) error { return nil }
+
+func TestAgentAdapterChangeEvents(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	var events []string
+	disposeListener := h.OnListener("loomos:adapters.changed", func(payload any) {
+		id, _ := payload.(string)
+		events = append(events, id)
+	})
+	defer disposeListener()
+	scope := h.Scope(root, "adapters")
+	dispose := scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "pi", DisplayName: "Pi"}, &stubAdapter{})
+	if len(events) != 1 || events[0] != "pi" {
+		t.Fatalf("events after register = %v, want [pi]", events)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); !ok {
+		t.Fatal("adapter not registered")
+	}
+	dispose()
+	if len(events) != 2 || events[1] != "pi" {
+		t.Fatalf("events after dispose = %v, want [pi pi]", events)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); ok {
+		t.Fatal("adapter still registered after dispose")
+	}
+}

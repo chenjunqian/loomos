@@ -1202,3 +1202,36 @@ func TestHistoryStructuredParsingAndTurnFolding(t *testing.T) {
 	}
 	checkTimeline("replayed-collapsed", h2, false)
 }
+
+func TestAdapterRegistrationRefreshesProjection(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	scope := h.Scope(root, "adapter.registry")
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "loomos/model-echo", DisplayName: "Echo"}, &mockAdapter{})
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store)
+	defer rt.Close()
+	adapterIDs := func() []string {
+		raw, _ := h.SignalValue("agent.adapters")
+		var out []string
+		for _, item := range raw.([]any) {
+			m, _ := item.(map[string]any)
+			id, _ := m["id"].(string)
+			out = append(out, id)
+		}
+		return out
+	}
+	if got := adapterIDs(); len(got) != 1 || got[0] != "loomos/model-echo" {
+		t.Fatalf("initial adapters = %v", got)
+	}
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "pi", DisplayName: "Pi"}, &mockAdapter{})
+	if got := adapterIDs(); len(got) != 2 || got[1] != "pi" {
+		t.Fatalf("adapters after registration = %v", got)
+	}
+}

@@ -304,9 +304,11 @@ func (s *pluginScope) AgentAdapter(desc pluginapi.AgentAdapterDescriptor, adapte
 		return noopDisposer
 	}
 	h.notifyChange()
+	h.Emit("loomos:adapters.changed", desc.ID)
 	return s.bindDispose(func() {
 		if h.removeAdapter(desc.ID, entry) {
 			h.notifyChange()
+			h.Emit("loomos:adapters.changed", desc.ID)
 		}
 	})
 }

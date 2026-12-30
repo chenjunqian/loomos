@@ -142,3 +142,43 @@ func TestWriteLineAndExitCallback(t *testing.T) {
 	}
 	_ = fmt.Sprintf
 }
+
+func TestCloseTerminatesDetachedProcessGroup(t *testing.T) {
+	childPIDCh := make(chan int, 1)
+	proc, err := procmgr.Start(pluginapi.ProcessSpec{
+		Command:        "sh",
+		Args:           []string{"-c", "sleep 30 & echo $!; wait"},
+		DetachTerminal: true,
+		OnLines: func(lines []string) {
+			for _, line := range lines {
+				line = strings.TrimSpace(line)
+				if pid, err := strconv.Atoi(line); err == nil {
+					select {
+					case childPIDCh <- pid:
+					default:
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childPID int
+	select {
+	case childPID = <-childPIDCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not receive grandchild pid")
+	}
+	if err := proc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(childPID, 0); err != nil {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("grandchild pid %d still alive after detached process group teardown", childPID)
+}

@@ -3,9 +3,12 @@ package yaegi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -308,6 +311,9 @@ func TestCorePiAdapterRPCProtocol(t *testing.T) {
 func TestPiAdapterHiddenWhenPiMissing(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
 	t.Setenv("LOOMOS_PI_COMMAND", "")
 	l, h := newTestLoader(t)
 	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-pi")); err != nil {
@@ -316,4 +322,260 @@ func TestPiAdapterHiddenWhenPiMissing(t *testing.T) {
 	if _, ok := h.AgentAdapterByID("pi"); ok {
 		t.Fatal("pi adapter registered although pi is not installed")
 	}
+	assertSignal(t, h, "pi.install.active", true)
+	assertSignal(t, h, "pi.install.busy", false)
+	assertSignal(t, h, "pi.install.can_install", true)
+	if msg, _ := h.SignalValue("pi.install.message"); !strings.Contains(msgString(msg), "not installed") {
+		t.Fatalf("install message = %#v", msg)
+	}
+	if _, err := h.ExecCommand(context.Background(), "pi.install", nil); err != nil {
+		t.Fatalf("pi.install: %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); ok {
+		t.Fatal("pi adapter registered without prerequisites")
+	}
+	if msg, _ := h.SignalValue("pi.install.message"); !strings.Contains(msgString(msg), "Cannot install") {
+		t.Fatalf("install message without prerequisites = %#v", msg)
+	}
+	// A failed prerequisite check must leave a safe retry state.
+	assertSignal(t, h, "pi.install.active", true)
+	assertSignal(t, h, "pi.install.busy", false)
+	assertSignal(t, h, "pi.install.can_install", true)
+}
+
+func TestPiAdapterConfiguredCommandMissingIsAuthoritative(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("LOOMOS_PI_COMMAND", filepath.Join(dir, "missing-pi"))
+	l, h := newTestLoader(t)
+	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-pi")); err != nil {
+		t.Fatalf("LoadDir(adapter-pi) = %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); ok {
+		t.Fatal("pi adapter registered although configured command is missing")
+	}
+	assertSignal(t, h, "pi.install.active", true)
+	assertSignal(t, h, "pi.install.can_install", false)
+	if _, err := h.ExecCommand(context.Background(), "pi.install", nil); err != nil {
+		t.Fatalf("pi.install: %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); ok {
+		t.Fatal("pi adapter registered despite missing override")
+	}
+}
+
+func TestPiAdapterInstallOnDemand(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	countFile := filepath.Join(dir, "curl-count")
+	fakeCurl := fmt.Sprintf(`#!/bin/sh
+printf 'run\n' >> '%s'
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+cat > "$out" <<'INSTALLER'
+#!/bin/sh
+printf 'Installing fake pi\n'
+mkdir -p "$HOME/.pi/agent/bin"
+printf '#!/bin/sh\necho fake\n' > "$HOME/.pi/agent/bin/pi"
+chmod +x "$HOME/.pi/agent/bin/pi"
+INSTALLER
+`, countFile)
+	if err := os.WriteFile(filepath.Join(fakeBin, "curl"), []byte(fakeCurl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"node", "npm"} {
+		if err := os.WriteFile(filepath.Join(fakeBin, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", fakeBin+":/usr/bin:/bin")
+	t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("LOOMOS_PI_COMMAND", "")
+	t.Setenv("LOOMOS_HOME", dir)
+	l, h := newTestLoader(t)
+	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-pi")); err != nil {
+		t.Fatalf("LoadDir(adapter-pi) = %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); ok {
+		t.Fatal("pi adapter registered before install")
+	}
+	assertSignal(t, h, "pi.install.active", true)
+	assertSignal(t, h, "pi.install.can_install", true)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	defer rt.Close()
+
+	// Double-clicking install must single-flight the installer process.
+	if _, err := h.ExecCommand(context.Background(), "pi.install", nil); err != nil {
+		t.Fatalf("pi.install: %v", err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "pi.install", nil); err != nil {
+		t.Fatalf("second pi.install: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		_, ok := h.AgentAdapterByID("pi")
+		return ok
+	}, "pi adapter registration after install")
+	assertSignal(t, h, "pi.install.active", false)
+	assertSignal(t, h, "pi.install.busy", false)
+	// The running app must expose the newly installed adapter without a restart,
+	// even though ~/.pi/agent/bin is not on the inherited PATH.
+	waitFor(t, 5*time.Second, func() bool {
+		v, _ := h.SignalValue("agent.adapters")
+		list, _ := v.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["id"] == "pi" {
+				return true
+			}
+		}
+		return false
+	}, "agent.adapters refreshed after install")
+	data, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read installer count: %v", err)
+	}
+	if got := strings.Count(string(data), "run"); got != 1 {
+		t.Fatalf("installer ran %d times, want 1", got)
+	}
+	if err := l.Unload("adapter-pi"); err != nil {
+		t.Fatalf("Unload(adapter-pi) = %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); ok {
+		t.Fatal("pi adapter still registered after unload")
+	}
+}
+
+func assertSignal(t *testing.T, h interface {
+	SignalValue(string) (any, bool)
+}, name string, want any) {
+	t.Helper()
+	got, ok := h.SignalValue(name)
+	if !ok {
+		t.Fatalf("signal %s is not registered", name)
+	}
+	if got != want {
+		t.Fatalf("signal %s = %#v, want %#v", name, got, want)
+	}
+}
+
+func msgString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func TestPiAdapterUnloadCancelsInstall(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(dir, "curl-pid")
+	fakeCurl := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$$\" > '%s'\nsleep 30\n", pidFile)
+	if err := os.WriteFile(filepath.Join(fakeBin, "curl"), []byte(fakeCurl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"node", "npm"} {
+		if err := os.WriteFile(filepath.Join(fakeBin, tool), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", fakeBin+":/usr/bin:/bin")
+	t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("LOOMOS_PI_COMMAND", "")
+	l, h := newTestLoader(t)
+	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-pi")); err != nil {
+		t.Fatalf("LoadDir(adapter-pi) = %v", err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "pi.install", nil); err != nil {
+		t.Fatalf("pi.install: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		_, err := os.Stat(pidFile)
+		return err == nil
+	}, "fake installer start")
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("parse installer pid %q: %v", data, err)
+	}
+	if err := l.Unload("adapter-pi"); err != nil {
+		t.Fatalf("Unload(adapter-pi) = %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); err != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := syscall.Kill(pid, 0); err == nil {
+		t.Fatalf("installer pid %d still alive after plugin unload", pid)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); ok {
+		t.Fatal("pi adapter registered after unload cancelled install")
+	}
+	if _, ok := h.SignalValue("pi.install.active"); ok {
+		t.Fatal("pi install signals left behind after unload")
+	}
+}
+
+func TestPiAdapterFindsManagedInstallMarker(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	installRoot := filepath.Join(home, ".pi", "agent", "install")
+	if err := os.MkdirAll(installRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(dir, "custom-bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	piPath := filepath.Join(binDir, "pi")
+	if err := os.WriteFile(piPath, []byte("#!/bin/sh\necho fake\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := fmt.Sprintf(`{"kind":"pi-managed-install","schemaVersion":1,"layout":"releases-v1","entrypoint":{"type":"script","path":%q}}`, piPath)
+	if err := os.WriteFile(filepath.Join(installRoot, "managed-install.json"), []byte(marker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", dir)
+	t.Setenv("PI_MANAGED_INSTALL_ROOT", "")
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("LOOMOS_PI_COMMAND", "")
+	l, h := newTestLoader(t)
+	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-pi")); err != nil {
+		t.Fatalf("LoadDir(adapter-pi) = %v", err)
+	}
+	if _, ok := h.AgentAdapterByID("pi"); !ok {
+		t.Fatal("pi adapter not registered from managed-install marker")
+	}
+	assertSignal(t, h, "pi.install.active", false)
 }

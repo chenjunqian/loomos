@@ -26,7 +26,11 @@ func (s *streamSink) sessionFor(sessionID string) *sessionState {
 }
 
 func (s *streamSink) Emit(events []pluginapi.AgentEvent) {
-	if len(events) == 0 || s.rt.isClosed() {
+	if len(events) == 0 || !s.rt.beginEmit() {
+		return
+	}
+	defer s.rt.endEmit()
+	if s.rt.isClosed() {
 		return
 	}
 	immediateIDs := map[string]bool{}
@@ -115,6 +119,10 @@ func (s *streamSink) EmitThoughtDelta(sessionID, turnID, blockID, delta string) 
 }
 
 func (s *streamSink) UpdateBackendRef(sessionID string, ref map[string]any) {
+	if !s.rt.beginEmit() {
+		return
+	}
+	defer s.rt.endEmit()
 	if s.rt.isClosed() {
 		return
 	}
@@ -137,6 +145,10 @@ func (s *streamSink) UpdateBackendRef(sessionID string, ref map[string]any) {
 }
 
 func (s *streamSink) UpdateOptions(sessionID string, options []pluginapi.AgentOption) {
+	if !s.rt.beginEmit() {
+		return
+	}
+	defer s.rt.endEmit()
 	if s.rt.isClosed() {
 		return
 	}

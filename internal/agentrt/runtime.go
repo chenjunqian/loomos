@@ -43,6 +43,8 @@ type Runtime struct {
 	store *sessionstore.Store
 
 	mu                sync.Mutex
+	emitCount         int
+	emitWait          chan struct{}
 	sessions          map[string]*sessionState
 	activeID          string
 	preferredAdapter  string
@@ -128,6 +130,12 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 	if h != nil {
 		r.registerSignals()
 		r.registerCommands()
+		// Adapters can appear or disappear while loomos runs (for example
+		// after an on-demand Pi Coding Agent install registers its plugin).
+		// Re-project the adapter list so the selector reflects the registry.
+		r.disposers = append(r.disposers, h.OnListener("loomos:adapters.changed", func(any) {
+			r.flushActiveMeta()
+		}))
 	}
 	r.loadIndex()
 	if h != nil {
@@ -349,6 +357,9 @@ func (r *Runtime) Close() {
 		sessions = append(sessions, st)
 	}
 	r.mu.Unlock()
+	// Wait for in-flight stream callbacks to finish before tearing down
+	// state. Callbacks that arrive later observe closed=true and return.
+	r.waitForEmits()
 	for i := len(disposers) - 1; i >= 0; i-- {
 		disposers[i]()
 	}
@@ -376,6 +387,47 @@ func (r *Runtime) isClosed() bool {
 	closed := r.closed
 	r.mu.Unlock()
 	return closed
+}
+
+// beginEmit admits one stream callback unless the runtime is closing.
+func (r *Runtime) beginEmit() bool {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return false
+	}
+	r.emitCount++
+	r.mu.Unlock()
+	return true
+}
+
+// endEmit releases one admitted stream callback and wakes Close when the
+// last in-flight callback has finished.
+func (r *Runtime) endEmit() {
+	r.mu.Lock()
+	r.emitCount--
+	if r.emitCount == 0 && r.emitWait != nil {
+		close(r.emitWait)
+		r.emitWait = nil
+	}
+	r.mu.Unlock()
+}
+
+// waitForEmits blocks until every admitted stream callback has returned.
+func (r *Runtime) waitForEmits() {
+	for {
+		r.mu.Lock()
+		if r.emitCount == 0 {
+			r.mu.Unlock()
+			return
+		}
+		if r.emitWait == nil {
+			r.emitWait = make(chan struct{})
+		}
+		ch := r.emitWait
+		r.mu.Unlock()
+		<-ch
+	}
 }
 
 func (r *Runtime) nextID(prefix string) string {

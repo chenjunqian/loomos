@@ -5,12 +5,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"loomos/internal/pluginapi"
+	"loomos/internal/uidesc"
+)
+
+const (
+	piInstallActiveSignal  = "pi.install.active"
+	piInstallBusySignal    = "pi.install.busy"
+	piInstallCanSignal     = "pi.install.can_install"
+	piInstallMessageSignal = "pi.install.message"
+	piInstallDetailSignal  = "pi.install.detail"
 )
 
 // Init registers the native Pi Coding Agent adapter. It speaks pi --mode rpc
@@ -25,16 +35,59 @@ import (
 // are written immediately and responses are correlated by request id inside
 // handleMessage.
 func Init(api pluginapi.HostAPI) error {
+	active, _, err := api.Signal(piInstallActiveSignal, false)
+	if err != nil {
+		return err
+	}
+	busy, _, err := api.Signal(piInstallBusySignal, false)
+	if err != nil {
+		return err
+	}
+	canInstall, _, err := api.Signal(piInstallCanSignal, true)
+	if err != nil {
+		return err
+	}
+	message, _, err := api.Signal(piInstallMessageSignal, "")
+	if err != nil {
+		return err
+	}
+	detail, _, err := api.Signal(piInstallDetailSignal, "")
+	if err != nil {
+		return err
+	}
+	state := &piInstallState{
+		api:        api,
+		active:     active,
+		busy:       busy,
+		canInstall: canInstall,
+		message:    message,
+		detail:     detail,
+		adapter: &piAdapter{
+			api:      api,
+			sessions: map[string]*piSession{},
+		},
+	}
+	api.Command("pi.install", func(ctx context.Context, args []any) (any, error) {
+		return state.install()
+	})
+	api.Slot("chat.empty", pluginapi.SlotAppend, 10, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
+		return []uidesc.DescNode{piInstallBanner()}, nil
+	})
 	// Only expose the adapter when the pi CLI is actually installed; otherwise
-	// the agent selector would show an unusable backend.
-	if lookPath(piCommand()) == "" {
-		return nil
+	// show an install banner that can install the latest pi on demand.
+	state.detect()
+	return nil
+}
+
+func piCommand() string {
+	if cmd := strings.TrimSpace(os.Getenv("LOOMOS_PI_COMMAND")); cmd != "" {
+		return cmd
 	}
-	adapter := &piAdapter{
-		api:      api,
-		sessions: map[string]*piSession{},
-	}
-	api.AgentAdapter(pluginapi.AgentAdapterDescriptor{
+	return "pi"
+}
+
+func piAdapterDescriptor() pluginapi.AgentAdapterDescriptor {
+	return pluginapi.AgentAdapterDescriptor{
 		ID:          "pi",
 		DisplayName: "Pi Coding Agent",
 		Description: "Native Pi Coding Agent adapter using pi --mode rpc.",
@@ -48,16 +101,303 @@ func Init(api pluginapi.HostAPI) error {
 			Fork:         true,
 		},
 		Options: defaultOptions(),
-	}, adapter)
-	api.AgentControl("pi", adapter)
-	return nil
+	}
 }
 
-func piCommand() string {
-	if cmd := strings.TrimSpace(os.Getenv("LOOMOS_PI_COMMAND")); cmd != "" {
-		return cmd
+// piInstallState tracks on-demand installation of the latest Pi Coding Agent.
+type piInstallState struct {
+	api        pluginapi.HostAPI
+	active     pluginapi.Signal
+	busy       pluginapi.Signal
+	canInstall pluginapi.Signal
+	message    pluginapi.Signal
+	detail     pluginapi.Signal
+	adapter    *piAdapter
+	registered bool
+	installing bool
+	output     []string
+
+	// proc and timer are touched by a timeout goroutine, so they are
+	// protected separately from the guarded plugin callbacks.
+	mu    sync.Mutex
+	proc  pluginapi.ManagedProcess
+	timer *time.Timer
+}
+
+func (s *piInstallState) detect() {
+	if resolvePiPath() != "" {
+		s.activateAdapter()
+		s.active.Set(false)
+		s.busy.Set(false)
+		s.message.Set("")
+		s.detail.Set("")
+		return
 	}
-	return "pi"
+	if strings.TrimSpace(os.Getenv("LOOMOS_PI_COMMAND")) != "" {
+		// An explicit command override is authoritative; installing a
+		// different pi build would not satisfy it.
+		s.canInstall.Set(false)
+		s.message.Set("Configured LOOMOS_PI_COMMAND was not found.")
+		s.detail.Set("Point LOOMOS_PI_COMMAND at an existing pi executable, or unset it to install the latest Pi Coding Agent. Configured: " + piCommand())
+	} else {
+		s.canInstall.Set(true)
+		s.message.Set("Pi Coding Agent is not installed.")
+		s.detail.Set("Install the latest Pi Coding Agent to enable the Pi backend.")
+	}
+	s.active.Set(true)
+	s.busy.Set(false)
+}
+
+func (s *piInstallState) activateAdapter() {
+	if s.registered || resolvePiPath() == "" {
+		return
+	}
+	s.registered = true
+	s.api.AgentAdapter(piAdapterDescriptor(), s.adapter)
+	s.api.AgentControl("pi", s.adapter)
+}
+
+func (s *piInstallState) install() (any, error) {
+	if resolvePiPath() != "" {
+		s.detect()
+		return "ready", nil
+	}
+	if strings.TrimSpace(os.Getenv("LOOMOS_PI_COMMAND")) != "" {
+		s.detect()
+		return "unavailable", nil
+	}
+	if s.installing {
+		return "installing", nil
+	}
+	if missing := missingPiPrerequisite(); missing != "" {
+		s.active.Set(true)
+		s.busy.Set(false)
+		s.canInstall.Set(true)
+		s.message.Set("Cannot install Pi Coding Agent: " + missing + " not found.")
+		s.detail.Set("Install Node.js 22.19 or newer and npm, then click Install Pi Coding Agent again.")
+		return "prerequisite_missing", nil
+	}
+	s.installing = true
+	s.output = nil
+	s.active.Set(true)
+	s.busy.Set(true)
+	s.canInstall.Set(true)
+	s.message.Set("Installing Pi Coding Agent (latest)...")
+	s.detail.Set("")
+	command, args := piInstallCommand()
+	proc, err := s.api.SpawnProcess(pluginapi.ProcessSpec{
+		Command:         command,
+		Args:            args,
+		DetachTerminal:  true,
+		FlushIntervalMS: 100,
+		MaxBatchLines:   32,
+		MaxBatchBytes:   8 * 1024,
+		MaxLineBytes:    1024 * 1024,
+		OnLines: func(lines []string) {
+			s.appendOutput(lines)
+		},
+		OnStderrLines: func(lines []string) {
+			s.appendOutput(lines)
+		},
+		OnExit: func(code int, err error) {
+			s.finishInstall(code, err)
+		},
+	})
+	if err != nil {
+		s.finishInstall(1, err)
+		return nil, err
+	}
+	s.mu.Lock()
+	s.proc = proc
+	s.timer = time.AfterFunc(20*time.Minute, func() {
+		s.mu.Lock()
+		p := s.proc
+		s.mu.Unlock()
+		if p != nil {
+			_ = p.Close()
+		}
+	})
+	s.mu.Unlock()
+	return "installing", nil
+}
+
+func (s *piInstallState) appendOutput(lines []string) {
+	last := ""
+	for _, raw := range lines {
+		line := cleanInstallerLine(raw)
+		if line == "" {
+			continue
+		}
+		s.output = append(s.output, line)
+		if len(s.output) > 24 {
+			s.output = s.output[len(s.output)-24:]
+		}
+		last = line
+	}
+	if last != "" {
+		s.detail.Set(shortenText(last, 240))
+	}
+}
+
+func (s *piInstallState) finishInstall(code int, cause error) {
+	s.installing = false
+	s.mu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.proc = nil
+	s.mu.Unlock()
+	if code == 0 && resolvePiPath() != "" {
+		s.activateAdapter()
+		s.active.Set(false)
+		s.busy.Set(false)
+		s.message.Set("Pi Coding Agent installed.")
+		s.detail.Set("")
+		s.api.Logger().Info("pi coding agent installed", map[string]any{"path": resolvePiPath()})
+		return
+	}
+	s.active.Set(true)
+	s.busy.Set(false)
+	s.canInstall.Set(true)
+	if code == 0 {
+		s.message.Set("Pi Coding Agent installed but was not found.")
+	} else {
+		s.message.Set("Pi Coding Agent installation failed.")
+	}
+	detail := strings.Join(s.output, "\n")
+	if cause != nil {
+		if detail != "" {
+			detail = detail + "\n" + cause.Error()
+		} else {
+			detail = cause.Error()
+		}
+	}
+	if strings.TrimSpace(detail) == "" {
+		detail = "The installer exited with code " + strconv.Itoa(code) + "."
+	}
+	s.detail.Set(shortenText(detail, 1200))
+	fields := map[string]any{"exit_code": code}
+	if cause != nil {
+		fields["error"] = cause.Error()
+	}
+	s.api.Logger().Warn("pi coding agent install failed", fields)
+}
+
+func missingPiPrerequisite() string {
+	if lookPath("node") == "" {
+		return "Node.js"
+	}
+	if lookPath("npm") == "" {
+		return "npm"
+	}
+	return ""
+}
+
+// piInstallCommand downloads the official installer to a temporary file and
+// runs it, so a failed download is never masked by a successful empty shell.
+func piInstallCommand() (string, []string) {
+	if runtime.GOOS == "windows" {
+		ps := `$ErrorActionPreference='Stop'; ` +
+			`try { $src = (Invoke-WebRequest -UseBasicParsing -Uri 'https://pi.dev/install.ps1' -TimeoutSec 120).Content; Invoke-Expression $src } ` +
+			`catch { Write-Error $_; exit 1 }`
+		return "powershell", []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps}
+	}
+	script := `tmp="$(mktemp 2>/dev/null || printf '/tmp/pi-install.%s' "$$")"; ` +
+		`if command -v curl >/dev/null 2>&1; then curl -fsSL --connect-timeout 30 --max-time 600 -o "$tmp" https://pi.dev/install.sh || { rm -f "$tmp"; exit 1; }; ` +
+		`elif command -v wget >/dev/null 2>&1; then wget -T 30 -t 2 -qO "$tmp" https://pi.dev/install.sh || { rm -f "$tmp"; exit 1; }; ` +
+		`else printf 'curl or wget is required to install Pi Coding Agent\n' >&2; exit 1; fi; ` +
+		`sh "$tmp"; rc=$?; rm -f "$tmp"; exit $rc`
+	return "sh", []string{"-c", script}
+}
+
+func piInstallBanner() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeShow,
+		ID:   "pi-install-banner-show",
+		Bind: map[string]string{"when": "signal:pi.install.active"},
+		Children: []uidesc.DescNode{
+			{
+				Type: uidesc.TypeColumn,
+				ID:   "pi-install-banner",
+				Props: map[string]any{
+					"gap": 6, "padding": []int{10, 12}, "radius": 10, "border": 1,
+					"bg": "#2a2a2a", "borderColor": "#3a3a3a",
+				},
+				Children: []uidesc.DescNode{
+					{
+						Type:  uidesc.TypeText,
+						ID:    "pi-install-banner-message",
+						Props: map[string]any{"text": "", "fontSize": 13, "color": "#e5e5e5"},
+						Bind:  map[string]string{"text": "signal:pi.install.message"},
+					},
+					{
+						Type:  uidesc.TypeText,
+						ID:    "pi-install-banner-detail",
+						Props: map[string]any{"text": "", "fontSize": 11, "color": "#8a8a8a"},
+						Bind:  map[string]string{"text": "signal:pi.install.detail"},
+					},
+					{
+						Type: uidesc.TypeShow,
+						ID:   "pi-install-banner-action-show",
+						Bind: map[string]string{"when": "and:signal:pi.install.can_install|not:signal:pi.install.busy"},
+						Children: []uidesc.DescNode{
+							{
+								Type: uidesc.TypeButton,
+								ID:   "pi-install-banner-install",
+								Props: map[string]any{
+									"text": "Install Pi Coding Agent", "label": "Install Pi Coding Agent",
+									"bg": "#4d6bfe", "color": "#ffffff", "hoverBg": "#5a78ff",
+									"padding": []int{7, 12}, "radius": 8, "fontSize": 12, "align": "start",
+								},
+								On: map[string]uidesc.CommandRef{
+									"click": {Command: "pi.install"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func cleanInstallerLine(line string) string {
+	line = strings.ReplaceAll(line, "\r", "\n")
+	if idx := strings.LastIndex(line, "\n"); idx >= 0 {
+		line = line[idx+1:]
+	}
+	line = strings.TrimSpace(line)
+	if !strings.Contains(line, "\x1b") {
+		return line
+	}
+	var b strings.Builder
+	esc := false
+	for _, r := range line {
+		if esc {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+				esc = false
+			}
+			continue
+		}
+		if r == 0x1b {
+			esc = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func shortenText(text string, max int) string {
+	text = strings.TrimSpace(text)
+	if len(text) <= max {
+		return text
+	}
+	if max <= 3 {
+		return text[:max]
+	}
+	return text[:max-3] + "..."
 }
 
 func defaultOptions() []pluginapi.AgentOption {
@@ -118,7 +458,7 @@ func newPiSession(id, cwd, path string, sink pluginapi.AgentStreamSink, opts map
 
 func (a *piAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
 	command := piCommand()
-	path := lookPath(command)
+	path := resolvePiPath()
 	if path == "" {
 		return pluginapi.AgentProbeResult{Available: false, Detail: command + " not found in PATH"}, nil
 	}
@@ -188,7 +528,7 @@ func (a *piAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequ
 
 	sess := newPiSession(req.SessionID, req.CWD, sessionPath, req.Sink, req.Options)
 	proc, err := a.api.SpawnProcess(pluginapi.ProcessSpec{
-		Command:         piCommand(),
+		Command:         piExecutablePath(),
 		Args:            args,
 		CWD:             req.CWD,
 		FlushIntervalMS: 10,
@@ -1719,7 +2059,7 @@ func lookPath(command string) string {
 		return ""
 	}
 	if strings.Contains(command, "/") {
-		if st, err := os.Stat(command); err == nil && !st.IsDir() {
+		if isExecutableFile(command) {
 			return command
 		}
 		return ""
@@ -1729,11 +2069,111 @@ func lookPath(command string) string {
 			dir = "."
 		}
 		candidate := strings.TrimRight(dir, "/") + "/" + command
-		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+		if isExecutableFile(candidate) {
 			return candidate
 		}
 	}
 	return ""
+}
+
+func isExecutableFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return st.Mode()&0o111 != 0
+}
+
+// piCandidatePaths lists user-local install locations so a pi installed by
+// the official installer is still found when a GUI launch inherits a PATH
+// that does not include the user's shell profile additions.
+func piCandidatePaths() []string {
+	var out []string
+	// Managed installs record their real entrypoint in managed-install.json,
+	// which may live outside the default bin directory (for example in a
+	// user-writable Homebrew bin).
+	var roots []string
+	if root := strings.TrimSpace(os.Getenv("PI_MANAGED_INSTALL_ROOT")); root != "" {
+		roots = append(roots, root)
+	}
+	if dir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); dir != "" {
+		dir = strings.TrimRight(dir, "/")
+		roots = append(roots, dir+"/install")
+		out = append(out, dir+"/bin/pi")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home = strings.TrimRight(home, "/")
+		roots = append(roots, home+"/.pi/agent/install")
+		out = append(out,
+			home+"/.pi/agent/bin/pi",
+			home+"/.local/bin/pi",
+			home+"/bin/pi",
+			home+"/.bin/pi",
+			home+"/local/bin/pi",
+		)
+	}
+	for _, root := range roots {
+		if path := managedInstallEntrypoint(root); path != "" {
+			out = append(out, path)
+		}
+	}
+	out = append(out, "/usr/local/bin/pi", "/opt/homebrew/bin/pi")
+	return out
+}
+
+// managedInstallEntrypoint reads the entrypoint path recorded by the official
+// managed installer. Invalid or missing markers are ignored.
+func managedInstallEntrypoint(root string) string {
+	root = strings.TrimRight(strings.TrimSpace(root), "/")
+	if root == "" {
+		return ""
+	}
+	data, err := os.ReadFile(root + "/managed-install.json")
+	if err != nil {
+		return ""
+	}
+	var marker map[string]any
+	if err := json.Unmarshal(data, &marker); err != nil {
+		return ""
+	}
+	if kind, _ := marker["kind"].(string); kind != "pi-managed-install" {
+		return ""
+	}
+	entry, _ := marker["entrypoint"].(map[string]any)
+	path, _ := entry["path"].(string)
+	path = strings.TrimSpace(path)
+	if path == "" || !isExecutableFile(path) {
+		return ""
+	}
+	return path
+}
+
+func resolvePiPath() string {
+	if override := strings.TrimSpace(os.Getenv("LOOMOS_PI_COMMAND")); override != "" {
+		return lookPath(override)
+	}
+	if path := lookPath("pi"); path != "" {
+		return path
+	}
+	for _, candidate := range piCandidatePaths() {
+		if isExecutableFile(candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func piExecutablePath() string {
+	if path := resolvePiPath(); path != "" {
+		return path
+	}
+	return piCommand()
 }
 
 func copyStringMap(src map[string]string) map[string]string {

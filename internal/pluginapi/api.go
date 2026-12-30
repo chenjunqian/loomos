@@ -213,10 +213,16 @@ type AgentAdapter interface {
 
 // ProcessSpec configures a host-managed line-oriented subprocess.
 type ProcessSpec struct {
-	Command         string
-	Args            []string
-	CWD             string
-	Env             []string
+	Command string
+	Args    []string
+	CWD     string
+	Env     []string
+	// DetachTerminal starts the process in a new session without a controlling
+	// terminal on Unix, so interactive /dev/tty prompts cannot block it. The
+	// process remains its own process-group leader and is still terminated by
+	// ManagedProcess.Close and plugin unload. Ignored on platforms without
+	// sessions.
+	DetachTerminal  bool
 	FlushIntervalMS int // default 20ms (bounded 5..100ms)
 	MaxBatchLines   int // default 64
 	MaxBatchBytes   int // default 32768
