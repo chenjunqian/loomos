@@ -988,7 +988,7 @@ func workspaceViewRow() uidesc.DescNode {
 		Type: uidesc.TypeButton,
 		ID:   "shell-workspace-row-button",
 		Props: map[string]any{
-			"text": "", "label": "", "color": shellText, "plain": true, "hoverBg": shellHoverBg,
+			"text": "", "label": "", "color": shellText, "plain": true, "hoverable": true, "hoverBg": shellHoverBg,
 			"padding": []int{5, 6}, "radius": 6, "width": shellContentWidth, "fontSize": 12,
 			"gap": 6, "align": "center", "justify": "start",
 		},
@@ -1004,6 +1004,29 @@ func workspaceViewRow() uidesc.DescNode {
 				ID:    "shell-workspace-row-title",
 				Props: map[string]any{"text": "", "color": "#c2c2c2", "fontSize": 12, "flex": 1, "minWidth": 0, "singleLine": true},
 				Bind:  map[string]string{"text": "item:title", "color": "item:color"},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-workspace-add-session-show",
+				Bind: map[string]string{"when": "hover"},
+				Children: []uidesc.DescNode{
+					{
+						Type: uidesc.TypeButton,
+						ID:   "shell-workspace-add-session-button",
+						Props: map[string]any{
+							"text": "", "label": "New session in workspace", "color": shellTextMuted, "plain": true, "hoverBg": shellSelectedBg,
+							"shrink":  0,
+							"padding": []int{2, 4}, "radius": 4, "fontSize": 12, "gap": 0, "align": "center", "justify": "center",
+						},
+						Bind: map[string]string{"color": "signal:theme.muted"},
+						On: map[string]uidesc.CommandRef{
+							"click": {Command: "workspace.new_session", Args: []any{"item:path"}},
+						},
+						Children: []uidesc.DescNode{
+							iconNode("shell-workspace-add-session-icon", "plus", 14, shellTextMuted, "signal:theme.muted"),
+						},
+					},
+				},
 			},
 		},
 	}

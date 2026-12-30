@@ -161,6 +161,295 @@ func TestSessionNewPromptsForWorkspaceOnce(t *testing.T) {
 	}
 }
 
+func TestSessionNewReusesActiveSessionWorkspaceAfterRestart(t *testing.T) {
+	rt, _, store, _ := setupRuntime(t, &mockAdapter{})
+	dir := t.TempDir()
+	rec, err := rt.NewSession("Existing", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Close()
+
+	h2 := host.New()
+	pickerCalls := 0
+	h2.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		pickerCalls++
+		return "", false, nil
+	})
+	rt2 := agentrt.New(h2, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt2.Close)
+
+	if got := rt2.ActiveSessionID(); got != rec.ID {
+		t.Fatalf("restored active session = %q, want %q", got, rec.ID)
+	}
+	if got := rt2.ActiveWorkspace(); got != dir {
+		t.Fatalf("restored active workspace = %q, want %q", got, dir)
+	}
+	result, err := h2.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new: %v", err)
+	}
+	id, _ := result.(string)
+	if id == "" {
+		t.Fatal("session.new returned no session id")
+	}
+	if pickerCalls != 0 {
+		t.Fatalf("folder picker calls = %d, want 0", pickerCalls)
+	}
+	found := false
+	for _, r := range rt2.ListSessions() {
+		if r.ID == id {
+			found = true
+			if r.CWD != dir {
+				t.Fatalf("new session cwd = %q, want %q", r.CWD, dir)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("new session %q missing from list", id)
+	}
+}
+
+func TestSessionNewPrefersActiveSessionWorkspace(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	if _, err := rt.NewSession("In A", dirA, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		t.Fatalf("folder picker should not be called")
+		return "", false, nil
+	})
+	if _, err := h.ExecCommand(context.Background(), "workspace.select", []any{dirB}); err != nil {
+		t.Fatalf("workspace.select: %v", err)
+	}
+	result, err := h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new: %v", err)
+	}
+	id, _ := result.(string)
+	if id == "" {
+		t.Fatal("session.new returned no session id")
+	}
+	for _, r := range rt.ListSessions() {
+		if r.ID == id && r.CWD != dirA {
+			t.Fatalf("new session cwd = %q, want active session workspace %q", r.CWD, dirA)
+		}
+	}
+	if got := rt.ActiveWorkspace(); got != dirA {
+		t.Fatalf("active workspace = %q, want %q", got, dirA)
+	}
+}
+
+func TestWorkspaceNewSessionCreatesSessionInWorkspace(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	if _, err := rt.NewSession("A task", dirA, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.NewSession("B task", dirB, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
+		t.Fatalf("folder picker should not be called")
+		return "", false, nil
+	})
+	result, err := h.ExecCommand(context.Background(), "workspace.new_session", []any{dirA})
+	if err != nil {
+		t.Fatalf("workspace.new_session: %v", err)
+	}
+	id, _ := result.(string)
+	if id == "" {
+		t.Fatal("workspace.new_session returned no session id")
+	}
+	if got := rt.ActiveSessionID(); got != id {
+		t.Fatalf("active session = %q, want %q", got, id)
+	}
+	if got := rt.ActiveWorkspace(); got != dirA {
+		t.Fatalf("active workspace = %q, want %q", got, dirA)
+	}
+	if _, err := rt.SendPrompt(context.Background(), id, "keep this session", nil); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	before := len(rt.ListSessions())
+	fallbackResult, err := h.ExecCommand(context.Background(), "workspace.new_session", nil)
+	if err != nil {
+		t.Fatalf("workspace.new_session without path: %v", err)
+	}
+	fallbackID, _ := fallbackResult.(string)
+	if fallbackID == "" {
+		t.Fatal("workspace.new_session without path returned no session id")
+	}
+	after := len(rt.ListSessions())
+	if after != before+1 {
+		t.Fatalf("sessions after workspace.new_session = %d, want %d", after, before+1)
+	}
+	foundID, foundFallback := false, false
+	for _, r := range rt.ListSessions() {
+		if r.ID == id {
+			foundID = true
+			if r.CWD != dirA {
+				t.Fatalf("workspace session cwd = %q, want %q", r.CWD, dirA)
+			}
+		}
+		if r.ID == fallbackID {
+			foundFallback = true
+			if r.CWD != dirA {
+				t.Fatalf("fallback session cwd = %q, want %q", r.CWD, dirA)
+			}
+		}
+	}
+	if !foundID || !foundFallback {
+		t.Fatalf("created sessions missing: id=%v fallback=%v", foundID, foundFallback)
+	}
+}
+
+func TestUnusedNewSessionDiscardedWhenSwitchingAway(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	dir := t.TempDir()
+	existing, err := rt.NewSession("Existing task", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new: %v", err)
+	}
+	newID, _ := result.(string)
+	if newID == "" {
+		t.Fatal("session.new returned no session id")
+	}
+	if len(rt.ListSessions()) != 2 {
+		t.Fatalf("sessions after new = %d, want 2", len(rt.ListSessions()))
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{existing.ID}); err != nil {
+		t.Fatalf("session.switch: %v", err)
+	}
+	records := rt.ListSessions()
+	if len(records) != 1 || records[0].ID != existing.ID {
+		t.Fatalf("sessions after switching away from unused new session = %+v, want only %s", records, existing.ID)
+	}
+	if got := rt.ActiveSessionID(); got != existing.ID {
+		t.Fatalf("active session = %q, want %q", got, existing.ID)
+	}
+	v, _ := h.SignalValue("sessions.view")
+	rows, ok := v.([]any)
+	if !ok {
+		t.Fatalf("sessions.view = %#v, want []any", v)
+	}
+	for _, row := range rows {
+		m, _ := row.(map[string]any)
+		if m["id"] == newID {
+			t.Fatalf("unused new session still in sidebar view: %#v", row)
+		}
+	}
+
+	// Replacing an unused new session with another new session also discards
+	// the first one instead of accumulating empty sessions.
+	firstResult, err := h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new: %v", err)
+	}
+	firstID, _ := firstResult.(string)
+	secondResult, err := h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("second session.new: %v", err)
+	}
+	secondID, _ := secondResult.(string)
+	if firstID == secondID || secondID == "" {
+		t.Fatalf("new session ids = %q, %q", firstID, secondID)
+	}
+	if got := len(rt.ListSessions()); got != 2 {
+		t.Fatalf("sessions after replacing unused new session = %d, want 2", got)
+	}
+	for _, r := range rt.ListSessions() {
+		if r.ID == firstID {
+			t.Fatalf("previous unused new session %q was not discarded", firstID)
+		}
+	}
+
+	// A new session with user input is kept when switching away.
+	if _, err := rt.SendPrompt(context.Background(), secondID, "hello", nil); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{existing.ID}); err != nil {
+		t.Fatalf("session.switch after input: %v", err)
+	}
+	foundUsed := false
+	for _, r := range rt.ListSessions() {
+		if r.ID == secondID {
+			foundUsed = true
+		}
+	}
+	if !foundUsed {
+		t.Fatalf("session with user input %q was discarded", secondID)
+	}
+}
+
+func TestInvalidSwitchKeepsUnusedNewSession(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	dir := t.TempDir()
+	if _, err := rt.NewSession("Existing task", dir, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new: %v", err)
+	}
+	newID, _ := result.(string)
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{"missing-session"}); err == nil {
+		t.Fatal("session.switch with missing id succeeded")
+	}
+	found := false
+	for _, rec := range rt.ListSessions() {
+		if rec.ID == newID {
+			found = true
+		}
+	}
+	if !found || rt.ActiveSessionID() != newID {
+		t.Fatalf("invalid switch changed unused new session: sessions=%+v active=%q", rt.ListSessions(), rt.ActiveSessionID())
+	}
+}
+
+func TestDiscardedUnusedNewSessionStaysDeletedAcrossRestart(t *testing.T) {
+	rt, h, store, _ := setupRuntime(t, &mockAdapter{})
+	dir := t.TempDir()
+	existing, err := rt.NewSession("Existing task", dir, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := h.ExecCommand(context.Background(), "session.new", nil)
+	if err != nil {
+		t.Fatalf("session.new: %v", err)
+	}
+	newID, _ := result.(string)
+	if newID == "" {
+		t.Fatal("session.new returned no session id")
+	}
+	rt.Close()
+
+	h2 := host.New()
+	rt2 := agentrt.New(h2, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt2.Close)
+	if got := rt2.ActiveSessionID(); got != newID {
+		t.Fatalf("restored active session = %q, want pristine %q", got, newID)
+	}
+	if _, err := h2.ExecCommand(context.Background(), "session.switch", []any{existing.ID}); err != nil {
+		t.Fatalf("session.switch: %v", err)
+	}
+	rt2.Close()
+
+	h3 := host.New()
+	rt3 := agentrt.New(h3, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt3.Close)
+	records := rt3.ListSessions()
+	if len(records) != 1 || records[0].ID != existing.ID {
+		t.Fatalf("sessions after restart = %+v, want only %s", records, existing.ID)
+	}
+}
+
 func TestSessionViewModesSearchAndWorkspaceAdd(t *testing.T) {
 	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
 	dirA := t.TempDir()

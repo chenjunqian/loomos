@@ -54,6 +54,7 @@ type Runtime struct {
 	workspaceSeq      map[string]uint64
 	workspaceSeqNext  uint64
 	workspaceMu       sync.Mutex
+	activateMu        sync.Mutex
 	dirty             map[string]bool
 	flushTimer        *time.Timer
 	closed            bool
@@ -82,6 +83,8 @@ type sessionState struct {
 	blockByID     map[string]*block
 	pending       []pluginapi.AgentEvent
 	loaded        bool
+	pristine      bool
+	discarding    bool
 	lastUsed      time.Time
 	window        int
 	planSteps     []any
@@ -139,7 +142,14 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 	}
 	r.loadIndex()
 	if h != nil {
+		// Restore the active workspace from the restored active session so the
+		// sidebar highlight and "new session" target match the open session.
 		if activeID := r.ActiveSessionID(); activeID != "" {
+			if cwd := r.sessionCWD(activeID); cwd != "" {
+				r.mu.Lock()
+				r.workspace = cwd
+				r.mu.Unlock()
+			}
 			if st, err := r.getSession(activeID); err == nil {
 				if err := r.ensureLoaded(st); err == nil {
 					r.flushSession(activeID)
@@ -221,6 +231,7 @@ func (r *Runtime) registerCommands() {
 		{"session.load_earlier", r.cmdLoadEarlier},
 		{"workspace.add", r.cmdAddWorkspace},
 		{"workspace.select", r.cmdSelectWorkspace},
+		{"workspace.new_session", r.cmdNewSessionInWorkspace},
 		{"interaction.reply", r.cmdInteractionReply},
 		{"tool.expand", r.cmdToolExpand},
 		{"tool.toggle", r.cmdToolToggle},
@@ -284,12 +295,14 @@ func (r *Runtime) loadIndex() {
 			r.addWorkspaceLocked(rec.CWD)
 		}
 		recCopy := cloneRecord(rec)
+		pristine, _ := rec.Meta["pristine"].(bool)
 		st := &sessionState{
 			rec:          recCopy,
 			status:       status,
 			adapterID:    rec.AdapterID,
 			options:      r.hydrateOptions(recCopy),
 			blockByID:    map[string]*block{},
+			pristine:     pristine,
 			window:       r.windowBlocks,
 			turnSeen:     map[string]bool{},
 			turnExpanded: map[string]bool{},
@@ -464,6 +477,30 @@ func (r *Runtime) ActiveSessionID() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.activeID
+}
+
+// activeSessionCWD returns the working directory of the currently active
+// session, or the empty string when there is no active session or it has no
+// working directory recorded.
+func (r *Runtime) activeSessionCWD() string {
+	r.mu.Lock()
+	activeID := r.activeID
+	r.mu.Unlock()
+	return r.sessionCWD(activeID)
+}
+
+func (r *Runtime) sessionCWD(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	st, err := r.getSession(sessionID)
+	if err != nil {
+		return ""
+	}
+	st.mu.Lock()
+	cwd := strings.TrimSpace(st.rec.CWD)
+	st.mu.Unlock()
+	return normalizeWorkspacePath(cwd)
 }
 
 func (r *Runtime) defaultAdapterID() string {
@@ -662,6 +699,13 @@ func (r *Runtime) pickWorkspace(ctx context.Context) (string, error) {
 
 // NewSession creates a new local session record and makes it active.
 func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRecord, error) {
+	return r.newSession(title, cwd, adapterID, false)
+}
+
+// newSession creates a session record. pristine marks a session created from
+// the "New Session" action that should be discarded when it is left without
+// any user input.
+func (r *Runtime) newSession(title, cwd, adapterID string, pristine bool) (pluginapi.SessionRecord, error) {
 	if adapterID == "" {
 		adapterID = r.defaultAdapterID()
 	}
@@ -673,6 +717,10 @@ func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRec
 	if workspace == "" {
 		workspace = "Default workspace"
 	}
+	meta := map[string]any{}
+	if pristine {
+		meta["pristine"] = true
+	}
 	rec := pluginapi.SessionRecord{
 		ID:        r.nextID("ls_"),
 		Title:     title,
@@ -682,7 +730,7 @@ func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRec
 		Status:    "idle",
 		CreatedAt: now,
 		UpdatedAt: now,
-		Meta:      map[string]any{},
+		Meta:      meta,
 	}
 	st := &sessionState{
 		rec:          rec,
@@ -690,6 +738,7 @@ func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRec
 		adapterID:    adapterID,
 		blockByID:    map[string]*block{},
 		loaded:       true,
+		pristine:     pristine,
 		lastUsed:     now,
 		window:       r.windowBlocks,
 		turnSeen:     map[string]bool{},
@@ -808,11 +857,13 @@ func (r *Runtime) ArchiveSession(sessionID string) error {
 	st.rec.Meta["archived"] = true
 	delete(st.rec.Meta, "active")
 	st.mu.Unlock()
+	r.activateMu.Lock()
 	r.mu.Lock()
 	if r.activeID == sessionID {
 		r.activeID = ""
 	}
 	r.mu.Unlock()
+	r.activateMu.Unlock()
 	st.openMu.Lock()
 	st.mu.Lock()
 	adapter := st.adapter
@@ -834,6 +885,8 @@ func (r *Runtime) ArchiveSession(sessionID string) error {
 
 // DeleteSession removes a session from memory and storage.
 func (r *Runtime) DeleteSession(sessionID string) error {
+	r.activateMu.Lock()
+	defer r.activateMu.Unlock()
 	r.mu.Lock()
 	st, ok := r.sessions[sessionID]
 	if !ok {
@@ -881,7 +934,7 @@ func (r *Runtime) DeleteSession(sessionID string) error {
 	}
 	if wasActive {
 		if nextActive != "" {
-			r.activateSession(nextActive)
+			r.activateSessionLocked(nextActive)
 			if nextSt, err := r.getSession(nextActive); err == nil {
 				_ = r.ensureLoaded(nextSt)
 			}
@@ -898,16 +951,86 @@ func (r *Runtime) DeleteSession(sessionID string) error {
 	return nil
 }
 
+func (r *Runtime) finalizeDiscardedSession(st *sessionState) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	sessionID := st.rec.ID
+	st.mu.Unlock()
+	st.openMu.Lock()
+	st.mu.Lock()
+	adapter := st.adapter
+	open := st.open
+	st.open = false
+	st.adapter = nil
+	st.mu.Unlock()
+	if open && adapter != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := adapter.CloseSession(ctx, sessionID)
+		cancel()
+		if err != nil && r.host != nil {
+			r.host.Logger().Warn("agentrt", "close discarded session failed", map[string]any{
+				"session": sessionID,
+				"error":   err.Error(),
+			})
+		}
+	}
+	st.openMu.Unlock()
+	r.syncProviders()
+	if r.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := r.store.DeleteSession(ctx, sessionID)
+		cancel()
+		if err != nil && r.host != nil {
+			r.host.Logger().Warn("agentrt", "delete discarded session failed", map[string]any{
+				"session": sessionID,
+				"error":   err.Error(),
+			})
+		}
+	}
+	if r.host != nil {
+		r.host.Emit("session.deleted", map[string]any{"session_id": sessionID})
+	}
+}
+
 // activateSession focuses sessionID and persists an "active" marker so the
-// next startup restores focus to the session that was open on exit.
+// next startup restores focus to the session that was open on exit. A
+// pristine active session that is left without user input is atomically
+// claimed for disposal before the switch.
 func (r *Runtime) activateSession(sessionID string) {
+	r.activateMu.Lock()
+	defer r.activateMu.Unlock()
+	r.activateSessionLocked(sessionID)
+}
+
+func (r *Runtime) activateSessionLocked(sessionID string) {
+	var discard *sessionState
 	r.mu.Lock()
+	if _, ok := r.sessions[sessionID]; !ok {
+		r.mu.Unlock()
+		return
+	}
+	if activeID := r.activeID; activeID != "" && activeID != sessionID {
+		if old := r.sessions[activeID]; old != nil {
+			old.mu.Lock()
+			if old.pristine && !old.discarding {
+				old.pristine = false
+				old.discarding = true
+				delete(r.sessions, activeID)
+				delete(r.dirty, activeID)
+				discard = old
+			}
+			old.mu.Unlock()
+		}
+	}
 	states := make([]*sessionState, 0, len(r.sessions))
 	for _, st := range r.sessions {
 		states = append(states, st)
 	}
 	r.activeID = sessionID
 	r.mu.Unlock()
+	activeCWD := ""
 	for _, st := range states {
 		st.mu.Lock()
 		id := st.rec.ID
@@ -916,12 +1039,20 @@ func (r *Runtime) activateSession(sessionID string) {
 				st.rec.Meta = map[string]any{}
 			}
 			st.rec.Meta["active"] = true
+			activeCWD = normalizeWorkspacePath(st.rec.CWD)
 		} else if st.rec.Meta != nil {
 			delete(st.rec.Meta, "active")
 		}
 		st.mu.Unlock()
 	}
+	if activeCWD != "" {
+		r.mu.Lock()
+		r.workspace = activeCWD
+		r.mu.Unlock()
+		r.projectWorkspace()
+	}
 	r.persistIndex()
+	r.finalizeDiscardedSession(discard)
 }
 
 func (r *Runtime) persistIndex() {
@@ -1007,6 +1138,29 @@ func (r *Runtime) SendPromptMode(ctx context.Context, sessionID string, text str
 		if err != nil {
 			return "", err
 		}
+	}
+	st.mu.Lock()
+	if st.discarding {
+		sid := st.rec.ID
+		st.mu.Unlock()
+		return "", fmt.Errorf("session %q is being closed", sid)
+	}
+	clearedPristine := false
+	if strings.TrimSpace(text) != "" {
+		if st.pristine {
+			clearedPristine = true
+		}
+		st.pristine = false
+		if st.rec.Meta != nil {
+			if _, ok := st.rec.Meta["pristine"]; ok {
+				delete(st.rec.Meta, "pristine")
+				clearedPristine = true
+			}
+		}
+	}
+	st.mu.Unlock()
+	if clearedPristine {
+		r.persistIndex()
 	}
 	if err := r.ensureLoaded(st); err != nil {
 		return "", err
@@ -1138,6 +1292,11 @@ func (st *sessionState) currentAdapterID() string {
 
 func (r *Runtime) ensureLoaded(st *sessionState) error {
 	st.mu.Lock()
+	if st.discarding {
+		sid := st.rec.ID
+		st.mu.Unlock()
+		return fmt.Errorf("session %q is being closed", sid)
+	}
 	if st.loaded {
 		st.mu.Unlock()
 		return nil
@@ -1153,6 +1312,10 @@ func (r *Runtime) ensureLoaded(st *sessionState) error {
 			return err
 		}
 		st.mu.Lock()
+		if st.discarding {
+			st.mu.Unlock()
+			return fmt.Errorf("session %q is being closed", sid)
+		}
 		for _, ev := range events {
 			r.replayEventLocked(st, ev)
 		}
@@ -1160,6 +1323,10 @@ func (r *Runtime) ensureLoaded(st *sessionState) error {
 		st.mu.Unlock()
 	} else {
 		st.mu.Lock()
+		if st.discarding {
+			st.mu.Unlock()
+			return fmt.Errorf("session %q is being closed", sid)
+		}
 		st.loaded = true
 		st.mu.Unlock()
 	}
@@ -1767,6 +1934,12 @@ func (r *Runtime) cmdNewSession(ctx context.Context, args []any) (any, error) {
 			}
 		}
 	}
+	cwd = normalizeWorkspacePath(cwd)
+	if cwd == "" {
+		// Prefer the workspace of the session that is currently open so new
+		// sessions stay in the same folder without re-prompting.
+		cwd = r.activeSessionCWD()
+	}
 	if cwd == "" {
 		ws, err := r.EnsureWorkspace(ctx)
 		if err != nil {
@@ -1778,7 +1951,7 @@ func (r *Runtime) cmdNewSession(ctx context.Context, args []any) (any, error) {
 		}
 		cwd = ws
 	}
-	rec, err := r.NewSession(title, cwd, adapterID)
+	rec, err := r.newSession(title, cwd, adapterID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1976,6 +2149,31 @@ func (r *Runtime) cmdSelectWorkspace(ctx context.Context, args []any) (any, erro
 	r.AddWorkspace(path)
 	r.SetWorkspace(path)
 	return path, nil
+}
+
+func (r *Runtime) cmdNewSessionInWorkspace(ctx context.Context, args []any) (any, error) {
+	path := ""
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if path == "" {
+				path = v
+			}
+		case map[string]any:
+			if s, ok := v["path"].(string); ok && s != "" {
+				path = s
+			}
+			if s, ok := v["cwd"].(string); ok && s != "" && path == "" {
+				path = s
+			}
+		}
+	}
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return r.cmdNewSession(ctx, nil)
+	}
+	r.AddWorkspace(path)
+	return r.cmdNewSession(ctx, []any{"", path})
 }
 
 func (r *Runtime) cmdLoadEarlier(ctx context.Context, args []any) (any, error) {

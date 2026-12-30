@@ -958,6 +958,140 @@ func TestSidebarSessionOptionsHoverAndActions(t *testing.T) {
 	waitFor(t, tt, func() bool { return !tt.HasText("Renamed inline") && tt.HasText("Second row") })
 }
 
+func TestSidebarWorkspaceAddSessionButton(t *testing.T) {
+	h, _ := setup(t, "shell")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	recA, err := rt.NewSession("Alpha task", dirA, "loomos/model-echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	recB, err := rt.NewSession("Beta task", dirB, "loomos/model-echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+	h.Navigate("shell")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	if tt.HasText("New session in workspace") {
+		t.Fatalf("workspace add button visible before hover; texts=%q", tt.Texts())
+	}
+	titleA := filepath.Base(dirA)
+	rect, ok := tt.Find(titleA)
+	if !ok {
+		t.Fatalf("workspace title %q missing; texts=%q", titleA, tt.Texts())
+	}
+	tt.Move(rect.X+min(rect.W/2, 40), rect.Y+rect.H/2)
+	tt.Frame()
+	if !tt.HasText("New session in workspace") {
+		t.Fatalf("workspace add button not shown on hover; texts=%q", tt.Texts())
+	}
+	beforeCount := len(rt.ListSessions())
+	if err := tt.Click("New session in workspace"); err != nil {
+		t.Fatalf("click workspace add session: %v", err)
+	}
+	var created string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		for _, rec := range rt.ListSessions() {
+			if rec.ID != recA.ID && rec.ID != recB.ID {
+				created = rec.ID
+			}
+		}
+		if created != "" && rt.ActiveSessionID() == created {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if created == "" {
+		t.Fatalf("workspace add button created no session; sessions=%+v", rt.ListSessions())
+	}
+	if got := len(rt.ListSessions()); got != beforeCount+1 {
+		t.Fatalf("session count after workspace add click = %d, want %d", got, beforeCount+1)
+	}
+	if rt.ActiveSessionID() != created {
+		t.Fatalf("active session = %q, want new session %q", rt.ActiveSessionID(), created)
+	}
+	for _, rec := range rt.ListSessions() {
+		if rec.ID == created && rec.CWD != dirA {
+			t.Fatalf("new session cwd = %q, want workspace %q", rec.CWD, dirA)
+		}
+	}
+	if got := rt.ActiveWorkspace(); got != dirA {
+		t.Fatalf("active workspace = %q, want %q", got, dirA)
+	}
+}
+
+func TestSidebarUnusedNewSessionRemovedWhenClickingOtherSession(t *testing.T) {
+	h, _ := setup(t, "shell")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	existing, err := rt.NewSession("Existing task", dir, "loomos/model-echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+	h.Navigate("shell")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	if err := tt.Click("New Session"); err != nil {
+		t.Fatalf("click New Session: %v", err)
+	}
+	var newID string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		for _, rec := range rt.ListSessions() {
+			if rec.ID != existing.ID {
+				newID = rec.ID
+			}
+		}
+		if newID != "" && rt.ActiveSessionID() == newID {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if newID == "" || rt.ActiveSessionID() != newID {
+		t.Fatalf("new session not active; sessions=%+v active=%q", rt.ListSessions(), rt.ActiveSessionID())
+	}
+	if err := tt.Click("Existing task"); err != nil {
+		t.Fatalf("click existing session: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if rt.ActiveSessionID() == existing.ID && len(rt.ListSessions()) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if rt.ActiveSessionID() != existing.ID {
+		t.Fatalf("active session = %q, want %q", rt.ActiveSessionID(), existing.ID)
+	}
+	if got := rt.ListSessions(); len(got) != 1 || got[0].ID != existing.ID {
+		t.Fatalf("sessions after clicking existing = %+v, want only %s", got, existing.ID)
+	}
+}
+
 func hoverSession(t *testing.T, tt *ui.Tester, title string) {
 	t.Helper()
 	rect, ok := tt.Find(title)
