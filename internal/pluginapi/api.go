@@ -90,9 +90,50 @@ type HostAPI interface {
 	WrapCommand(name string, priority int, middleware CommandMiddleware) Disposer
 	KV() (KVStore, error)
 
+	// Secrets returns a plugin-scoped persistent secret store backed by the
+	// host credential store. Secrets are namespaced per plugin and must not be
+	// persisted in KV, signals, logs or rendered texts. Namespacing prevents
+	// accidental cross-plugin access; plugins are still trusted code, not a
+	// sandbox against a malicious plugin using the standard library directly.
+	Secrets() (SecretStore, error)
+
+	// OpenWindow opens a new host-rendered window showing a registered page.
+	// The window is owned by the calling plugin and closes automatically when
+	// the plugin unloads. Opening an already-open window with the same ID
+	// focuses the existing window.
+	OpenWindow(spec WindowSpec) error
+	// CloseWindow closes a window opened by the calling plugin.
+	CloseWindow(id string) error
+	// OpenExternalURL opens an http(s) URL with the host's default browser.
+	OpenExternalURL(url string) error
+
 	// Logger returns a plugin-scoped logger writing into the host log file
 	// (~/.loomos/logs/). Records are tagged with the plugin ID.
 	Logger() Logger
+}
+
+// SecretStore is a scoped, persistent secret store for credentials such as
+// API keys and access tokens. Keys are namespaced per plugin by the host.
+type SecretStore interface {
+	// Get returns the stored secret, or ("", false, nil) when it is missing.
+	Get(key string) (string, bool, error)
+	Set(key string, value string) error
+	Delete(key string) error
+}
+
+// WindowSpec describes a plugin-owned window that renders a registered loomos
+// page. The host validates and clamps all fields before creating native UI.
+type WindowSpec struct {
+	ID         string
+	Title      string
+	Page       string
+	Width      int
+	Height     int
+	MinWidth   int
+	MinHeight  int
+	Resizable  bool
+	Modal      bool
+	Background string
 }
 
 // AgentCapabilities declares optional features supported by an adapter.
@@ -121,9 +162,14 @@ type AgentOption struct {
 
 // AgentAdapterDescriptor identifies an adapter registered by a plugin.
 type AgentAdapterDescriptor struct {
-	ID           string
-	DisplayName  string
-	Description  string
+	ID          string
+	DisplayName string
+	Description string
+	// Priority marks a core adapter as the default choice for new sessions
+	// when higher than other available core adapters (zero is the normal
+	// priority). The runtime only honors priority for core plugins
+	// (loomos/*); an explicit user adapter selection still wins.
+	Priority     int
 	Capabilities AgentCapabilities
 	Options      []AgentOption
 }

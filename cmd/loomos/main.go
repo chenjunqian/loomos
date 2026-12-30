@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -73,15 +72,15 @@ func main() {
 	h.SetStateRoot(home)
 	h.SetLogger(logger)
 
-	var winMu sync.Mutex
-	var win *gom.Window
+	winCtl := newAppWindowController(h)
+	h.SetWindowController(winCtl)
+	h.SetURLOpener(func(raw string) error { return gom.Shell.OpenExternal(raw) })
+	h.SetSecretBackend(newHostSecretBackend(home, logger))
 	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
 		if title == "" {
 			title = "Select workspace folder"
 		}
-		winMu.Lock()
-		parent := win
-		winMu.Unlock()
+		parent := winCtl.MainWindow()
 		paths, err := gom.Dialog.Open(gom.OpenDialogOptions{
 			Parent:            parent,
 			Title:             title,
@@ -204,12 +203,7 @@ func main() {
 			case <-invalidateCh:
 			default:
 			}
-			winMu.Lock()
-			w := win
-			winMu.Unlock()
-			if w != nil {
-				w.Invalidate()
-			}
+			winCtl.InvalidateAll()
 		}
 	}()
 	h.OnChange(func() {
@@ -226,9 +220,7 @@ func main() {
 			Height:  640,
 			Content: r.Content(),
 		})
-		winMu.Lock()
-		win = w
-		winMu.Unlock()
+		winCtl.SetMain(w)
 	})
 	if err := gom.App.Run(); err != nil {
 		fatal(logger, "mygo application failed", err)

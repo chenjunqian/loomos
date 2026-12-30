@@ -519,6 +519,22 @@ func (r *Runtime) defaultAdapterID() string {
 			return preferred
 		}
 	}
+	bestID := ""
+	bestPriority := 0
+	for _, reg := range adapters {
+		// Only core adapters may claim default precedence; third-party
+		// adapters need explicit user selection.
+		if !strings.HasPrefix(reg.Plugin, "loomos/") {
+			continue
+		}
+		if reg.Desc.Priority > bestPriority {
+			bestPriority = reg.Desc.Priority
+			bestID = reg.Desc.ID
+		}
+	}
+	if bestID != "" {
+		return bestID
+	}
 	for _, reg := range adapters {
 		if reg.Desc.ID == "pi" {
 			return reg.Desc.ID

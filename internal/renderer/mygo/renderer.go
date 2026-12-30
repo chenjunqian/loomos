@@ -28,6 +28,10 @@ import (
 type Renderer struct {
 	host       *host.Host
 	staticTree *uidesc.DescNode
+	// pageID, when set, renders one registered page directly instead of the
+	// host's current page and shell wrapper. Plugin windows use this so a
+	// settings or tool window is independent from main navigation.
+	pageID string
 
 	cachedVersion uint64
 	cachedTree    uidesc.DescNode
@@ -53,6 +57,18 @@ type navMenuState struct {
 func New(h *host.Host) *Renderer {
 	return &Renderer{
 		host:     h,
+		inputs:   map[string]*string{},
+		navMenus: map[string]*navMenuState{},
+	}
+}
+
+// NewPage creates a renderer bound to one registered page ID. The page is
+// rendered directly without the shell frame, which is how plugin windows show
+// their own settings or tool pages.
+func NewPage(h *host.Host, pageID string) *Renderer {
+	return &Renderer{
+		host:     h,
+		pageID:   pageID,
 		inputs:   map[string]*string{},
 		navMenus: map[string]*navMenuState{},
 	}
@@ -139,6 +155,17 @@ func (r *Renderer) resolveTree() uidesc.DescNode {
 
 func (r *Renderer) buildTree() uidesc.DescNode {
 	h := r.host
+	if r.pageID != "" {
+		node, err := h.PageNode(r.pageID)
+		if err != nil {
+			return uidesc.ErrorNode(err.Error())
+		}
+		tree := r.resolveSlots(node, nil)
+		if err := uidesc.Validate(tree); err != nil {
+			return uidesc.ErrorNode(err.Error())
+		}
+		return tree
+	}
 	current := h.CurrentPage()
 	if current == "" {
 		return uidesc.ErrorNode("no pages registered")
@@ -613,6 +640,9 @@ func (r *Renderer) renderTextInput(c *ui.Context, node uidesc.DescNode, bc bindC
 	}
 	props := r.resolvedProps(node, bc)
 	el.Placeholder(propString(props, "placeholder"))
+	if password, _ := props["password"].(bool); password {
+		el = el.Password()
+	}
 	if r.host != nil && signalName != "" {
 		current, ok := r.host.SignalValue(signalName)
 		curString := ""

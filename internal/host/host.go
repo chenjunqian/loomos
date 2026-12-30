@@ -48,6 +48,10 @@ type Host struct {
 	logger           *logging.Logger
 	folderPicker     FolderPicker
 	clipboardWriter  func(string) error
+	windowCtl        WindowController
+	windows          map[windowKey]*windowEntry
+	secretBackend    SecretBackend
+	urlOpener        func(string) error
 }
 
 // New creates an empty Host.
@@ -62,6 +66,7 @@ func New() *Host {
 		controllers:     map[string]*controllerEntry{},
 		storeProviders:  []*storeProviderEntry{},
 		searchProviders: []*searchProviderEntry{},
+		windows:         map[windowKey]*windowEntry{},
 		callTimeout:     5 * time.Second,
 	}
 }

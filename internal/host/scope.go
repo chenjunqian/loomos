@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -706,4 +707,45 @@ func (s *pluginScope) KV() (pluginapi.KVStore, error) {
 // Logger returns a plugin-scoped logger that writes into the host log file.
 func (s *pluginScope) Logger() pluginapi.Logger {
 	return s.host.PluginLogger(s.plugin)
+}
+
+// Secrets returns a scoped persistent secret store for credentials.
+func (s *pluginScope) Secrets() (pluginapi.SecretStore, error) {
+	if !s.active.Load() {
+		return nil, fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	return &scopedSecrets{host: s.host, plugin: s.plugin}, nil
+}
+
+// OpenWindow opens a plugin-owned window rendering a registered page.
+func (s *pluginScope) OpenWindow(spec pluginapi.WindowSpec) error {
+	if !s.active.Load() {
+		return fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	dispose, err := s.host.openPluginWindow(s.plugin, spec)
+	if err != nil {
+		return err
+	}
+	s.bindDispose(dispose)
+	return nil
+}
+
+// CloseWindow closes a window owned by this plugin.
+func (s *pluginScope) CloseWindow(id string) error {
+	if !s.active.Load() {
+		return fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	id = strings.TrimSpace(id)
+	if !validWindowID(id) {
+		return fmt.Errorf("window id %q is invalid", id)
+	}
+	return s.host.closePluginWindow(s.plugin, id)
+}
+
+// OpenExternalURL opens an http(s) URL with the host's default browser.
+func (s *pluginScope) OpenExternalURL(raw string) error {
+	if !s.active.Load() {
+		return fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	return s.host.OpenExternalURL(raw)
 }

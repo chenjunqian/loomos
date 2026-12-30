@@ -1,0 +1,6 @@
+{
+  "name": "settings",
+  "version": "0.1.0",
+  "description": "Settings window plugin: general preferences and model provider configuration with secure credential storage.",
+  "entry": "main.go"
+}

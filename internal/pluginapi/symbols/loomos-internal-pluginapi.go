@@ -59,6 +59,7 @@ func init() {
 		"PromptRequest":          reflect.ValueOf((*pluginapi.PromptRequest)(nil)),
 		"RuntimePolicy":          reflect.ValueOf((*pluginapi.RuntimePolicy)(nil)),
 		"RuntimePolicyFunc":      reflect.ValueOf((*pluginapi.RuntimePolicyFunc)(nil)),
+		"SecretStore":            reflect.ValueOf((*pluginapi.SecretStore)(nil)),
 		"SessionMetrics":         reflect.ValueOf((*pluginapi.SessionMetrics)(nil)),
 		"SessionRecord":          reflect.ValueOf((*pluginapi.SessionRecord)(nil)),
 		"SessionSearchHit":       reflect.ValueOf((*pluginapi.SessionSearchHit)(nil)),
@@ -68,6 +69,7 @@ func init() {
 		"SlotContext":            reflect.ValueOf((*pluginapi.SlotContext)(nil)),
 		"SlotMode":               reflect.ValueOf((*pluginapi.SlotMode)(nil)),
 		"SlotProvider":           reflect.ValueOf((*pluginapi.SlotProvider)(nil)),
+		"WindowSpec":             reflect.ValueOf((*pluginapi.WindowSpec)(nil)),
 
 		// interface wrapper definitions
 		"_AgentAdapter":          reflect.ValueOf((*_loomos_internal_pluginapi_AgentAdapter)(nil)),
@@ -77,6 +79,7 @@ func init() {
 		"_KVStore":               reflect.ValueOf((*_loomos_internal_pluginapi_KVStore)(nil)),
 		"_Logger":                reflect.ValueOf((*_loomos_internal_pluginapi_Logger)(nil)),
 		"_ManagedProcess":        reflect.ValueOf((*_loomos_internal_pluginapi_ManagedProcess)(nil)),
+		"_SecretStore":           reflect.ValueOf((*_loomos_internal_pluginapi_SecretStore)(nil)),
 		"_SessionSearchProvider": reflect.ValueOf((*_loomos_internal_pluginapi_SessionSearchProvider)(nil)),
 		"_SessionStoreProvider":  reflect.ValueOf((*_loomos_internal_pluginapi_SessionStoreProvider)(nil)),
 		"_Signal":                reflect.ValueOf((*_loomos_internal_pluginapi_Signal)(nil)),
@@ -159,6 +162,7 @@ type _loomos_internal_pluginapi_HostAPI struct {
 	WAgentAdapter          func(desc pluginapi.AgentAdapterDescriptor, adapter pluginapi.AgentAdapter) pluginapi.Disposer
 	WAgentControl          func(adapterID string, controller pluginapi.AgentController) pluginapi.Disposer
 	WAgentMiddleware       func(priority int, middleware pluginapi.AgentMiddleware) pluginapi.Disposer
+	WCloseWindow           func(id string) error
 	WCommand               func(name string, handler pluginapi.CommandHandler) pluginapi.Disposer
 	WEmit                  func(event string, payload any)
 	WExecCommand           func(ctx context.Context, name string, args []any) (any, error)
@@ -166,8 +170,11 @@ type _loomos_internal_pluginapi_HostAPI struct {
 	WLogger                func() pluginapi.Logger
 	WNavigate              func(pageID string)
 	WOn                    func(event string, handler func(payload any)) pluginapi.Disposer
+	WOpenExternalURL       func(url string) error
+	WOpenWindow            func(spec pluginapi.WindowSpec) error
 	WPage                  func(id string, provider pluginapi.PageProvider) pluginapi.Disposer
 	WPickFolder            func(ctx context.Context, title string, defaultPath string) (string, bool, error)
+	WSecrets               func() (pluginapi.SecretStore, error)
 	WSessionSearchProvider func(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer
 	WSessionStoreProvider  func(priority int, provider pluginapi.SessionStoreProvider) pluginapi.Disposer
 	WSignal                func(name string, initial any) (pluginapi.Signal, pluginapi.Disposer, error)
@@ -185,6 +192,7 @@ func (W _loomos_internal_pluginapi_HostAPI) AgentControl(adapterID string, contr
 func (W _loomos_internal_pluginapi_HostAPI) AgentMiddleware(priority int, middleware pluginapi.AgentMiddleware) pluginapi.Disposer {
 	return W.WAgentMiddleware(priority, middleware)
 }
+func (W _loomos_internal_pluginapi_HostAPI) CloseWindow(id string) error { return W.WCloseWindow(id) }
 func (W _loomos_internal_pluginapi_HostAPI) Command(name string, handler pluginapi.CommandHandler) pluginapi.Disposer {
 	return W.WCommand(name, handler)
 }
@@ -198,11 +206,20 @@ func (W _loomos_internal_pluginapi_HostAPI) Navigate(pageID string)         { W.
 func (W _loomos_internal_pluginapi_HostAPI) On(event string, handler func(payload any)) pluginapi.Disposer {
 	return W.WOn(event, handler)
 }
+func (W _loomos_internal_pluginapi_HostAPI) OpenExternalURL(url string) error {
+	return W.WOpenExternalURL(url)
+}
+func (W _loomos_internal_pluginapi_HostAPI) OpenWindow(spec pluginapi.WindowSpec) error {
+	return W.WOpenWindow(spec)
+}
 func (W _loomos_internal_pluginapi_HostAPI) Page(id string, provider pluginapi.PageProvider) pluginapi.Disposer {
 	return W.WPage(id, provider)
 }
 func (W _loomos_internal_pluginapi_HostAPI) PickFolder(ctx context.Context, title string, defaultPath string) (string, bool, error) {
 	return W.WPickFolder(ctx, title, defaultPath)
+}
+func (W _loomos_internal_pluginapi_HostAPI) Secrets() (pluginapi.SecretStore, error) {
+	return W.WSecrets()
 }
 func (W _loomos_internal_pluginapi_HostAPI) SessionSearchProvider(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer {
 	return W.WSessionSearchProvider(priority, provider)
@@ -277,6 +294,22 @@ func (W _loomos_internal_pluginapi_ManagedProcess) Close() error { return W.WClo
 func (W _loomos_internal_pluginapi_ManagedProcess) PID() int     { return W.WPID() }
 func (W _loomos_internal_pluginapi_ManagedProcess) WriteLine(line string) error {
 	return W.WWriteLine(line)
+}
+
+// _loomos_internal_pluginapi_SecretStore is an interface wrapper for SecretStore type
+type _loomos_internal_pluginapi_SecretStore struct {
+	IValue  interface{}
+	WDelete func(key string) error
+	WGet    func(key string) (string, bool, error)
+	WSet    func(key string, value string) error
+}
+
+func (W _loomos_internal_pluginapi_SecretStore) Delete(key string) error { return W.WDelete(key) }
+func (W _loomos_internal_pluginapi_SecretStore) Get(key string) (string, bool, error) {
+	return W.WGet(key)
+}
+func (W _loomos_internal_pluginapi_SecretStore) Set(key string, value string) error {
+	return W.WSet(key, value)
 }
 
 // _loomos_internal_pluginapi_SessionSearchProvider is an interface wrapper for SessionSearchProvider type

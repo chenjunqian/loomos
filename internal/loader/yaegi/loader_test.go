@@ -155,12 +155,15 @@ func TestLoadBuiltinPluginsAndUnloadAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCorePlugins() = %v", err)
 	}
-	if len(loaded) != 5 {
-		t.Fatalf("loaded %d plugins, want 5", len(loaded))
+	if len(loaded) != 6 {
+		t.Fatalf("loaded %d plugins, want 6", len(loaded))
 	}
-	if !h.HasPage("shell") || !h.HasPage("agent") {
-		t.Fatalf("expected shell and agent pages, got shell=%v agent=%v",
-			h.HasPage("shell"), h.HasPage("agent"))
+	if !h.HasPage("shell") || !h.HasPage("agent") || !h.HasPage("settings") {
+		t.Fatalf("expected shell, agent and settings pages, got shell=%v agent=%v settings=%v",
+			h.HasPage("shell"), h.HasPage("agent"), h.HasPage("settings"))
+	}
+	if len(h.SlotContributions("sidebar.footer")) != 1 {
+		t.Fatalf("settings footer slot contribution missing")
 	}
 	if _, ok := h.SignalValue("agent.draft"); !ok {
 		t.Fatal("agent.draft signal was not registered")
