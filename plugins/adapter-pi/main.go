@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -55,6 +56,20 @@ func Init(api pluginapi.HostAPI) error {
 	if err != nil {
 		return err
 	}
+	settingsRows, _, err := api.Signal(piSettingsRowsSignal, []any{})
+	if err != nil {
+		return err
+	}
+	settingsMessage, _, err := api.Signal(piSettingsMessageSignal, "")
+	if err != nil {
+		return err
+	}
+	adapter := &piAdapter{
+		api:      api,
+		sessions: map[string]*piSession{},
+		settings: newPiSettingsState(settingsRows, settingsMessage),
+	}
+	adapter.refreshPiSettings()
 	state := &piInstallState{
 		api:        api,
 		active:     active,
@@ -62,10 +77,7 @@ func Init(api pluginapi.HostAPI) error {
 		canInstall: canInstall,
 		message:    message,
 		detail:     detail,
-		adapter: &piAdapter{
-			api:      api,
-			sessions: map[string]*piSession{},
-		},
+		adapter:    adapter,
 	}
 	api.Command("pi.install", func(ctx context.Context, args []any) (any, error) {
 		return state.install()
@@ -74,13 +86,40 @@ func Init(api pluginapi.HostAPI) error {
 		state.adapter.refreshSettingsEnv()
 		return nil, nil
 	})
+	// Common Pi settings are exposed to the settings UI and to third-party
+	// plugins through commands. A plugin can customize the Agent settings tab
+	// with the settings.agent slot, intercept writes with WrapCommand, or react
+	// to pi.settings.changed events.
+	api.Command("pi.settings.get", func(ctx context.Context, args []any) (any, error) {
+		return state.adapter.refreshPiSettings(), nil
+	})
+	api.Command("pi.settings.set", func(ctx context.Context, args []any) (any, error) {
+		return state.adapter.setPiSettingArgs(args)
+	})
+	api.Command("pi.settings.refresh", func(ctx context.Context, args []any) (any, error) {
+		return state.adapter.refreshPiSettings(), nil
+	})
+	api.Command("pi.settings.schema", func(ctx context.Context, args []any) (any, error) {
+		return state.adapter.piSettingsSchema(), nil
+	})
 	api.On("settings.providers.changed", func(payload any) {
 		// Dispatch asynchronously so querying settings.runtime.env never
 		// deadlocks against the settings plugin's callGuard lock.
 		state.adapter.scheduleSettingsRefresh()
 	})
+	api.On("settings.opened", func(payload any) {
+		state.adapter.refreshPiSettings()
+	})
+	api.On("settings.tab.changed", func(payload any) {
+		if tab, _ := payload.(string); tab == "agent" {
+			state.adapter.refreshPiSettings()
+		}
+	})
 	api.Slot("chat.empty", pluginapi.SlotAppend, 10, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
 		return []uidesc.DescNode{piInstallBanner()}, nil
+	})
+	api.Slot("settings.agent", pluginapi.SlotAppend, 10, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
+		return []uidesc.DescNode{state.adapter.settingsCard()}, nil
 	})
 	// Only expose the adapter when the pi CLI is actually installed; otherwise
 	// show an install banner that can install the latest pi on demand.
@@ -95,7 +134,7 @@ func piCommand() string {
 	return "pi"
 }
 
-func piAdapterDescriptor() pluginapi.AgentAdapterDescriptor {
+func piAdapterDescriptor(values map[string]string) pluginapi.AgentAdapterDescriptor {
 	return pluginapi.AgentAdapterDescriptor{
 		ID:          "pi",
 		DisplayName: "Pi Coding Agent",
@@ -162,7 +201,7 @@ func (s *piInstallState) activateAdapter() {
 		return
 	}
 	s.registered = true
-	s.api.AgentAdapter(piAdapterDescriptor(), s.adapter)
+	s.api.AgentAdapter(piAdapterDescriptor(s.adapter.settingValues()), s.adapter)
 	s.api.AgentControl("pi", s.adapter)
 }
 
@@ -320,6 +359,88 @@ func piInstallCommand() (string, []string) {
 	return "sh", []string{"-c", script}
 }
 
+const (
+	piSettingsPanelBg = "#242424"
+	piSettingsCardBg  = "#262626"
+	piSettingsBorder  = "#383838"
+	piSettingsText    = "#ececec"
+	piSettingsMuted   = "#8f8f8f"
+	piSettingsHoverBg = "#2d2d2d"
+)
+
+func (a *piAdapter) settingsCard() uidesc.DescNode {
+	if a != nil {
+		a.refreshPiSettings()
+	}
+	desc := "Common Pi settings shared by every Pi session. Changes are saved to Pi's settings.json and applied to running sessions."
+	if path := piSettingsFilePath(); path != "" {
+		desc += " File: " + path
+	}
+	return uidesc.DescNode{
+		Type:  uidesc.TypeColumn,
+		ID:    "pi-agent-settings",
+		Props: map[string]any{"gap": 10},
+		Children: []uidesc.DescNode{
+			{
+				Type:  uidesc.TypeColumn,
+				ID:    "pi-agent-settings-header",
+				Props: map[string]any{"bg": piSettingsPanelBg, "padding": 14, "gap": 4, "radius": 12, "border": 1, "borderColor": piSettingsBorder},
+				Children: []uidesc.DescNode{
+					{Type: uidesc.TypeText, ID: "pi-agent-settings-title", Props: map[string]any{"text": "Pi Coding Agent", "color": piSettingsText, "fontSize": 14, "bold": true}},
+					{Type: uidesc.TypeText, ID: "pi-agent-settings-desc", Props: map[string]any{"text": desc, "color": piSettingsMuted, "fontSize": 11}},
+					{
+						Type: uidesc.TypeShow,
+						ID:   "pi-agent-settings-message-show",
+						Bind: map[string]string{"when": "signal:" + piSettingsMessageSignal},
+						Children: []uidesc.DescNode{
+							{Type: uidesc.TypeText, ID: "pi-agent-settings-message", Props: map[string]any{"text": "", "color": piSettingsMuted, "fontSize": 11}, Bind: map[string]string{"text": "signal:" + piSettingsMessageSignal}},
+						},
+					},
+				},
+			},
+			{
+				Type: uidesc.TypeFor,
+				ID:   "pi-agent-settings-rows",
+				Bind: map[string]string{"items": "signal:" + piSettingsRowsSignal},
+				Children: []uidesc.DescNode{
+					{
+						Type:  uidesc.TypeColumn,
+						ID:    "pi-agent-setting-row",
+						Props: map[string]any{"bg": piSettingsCardBg, "padding": []int{10, 12}, "gap": 8, "radius": 10, "border": 1, "borderColor": piSettingsBorder},
+						Children: []uidesc.DescNode{
+							{Type: uidesc.TypeText, ID: "pi-agent-setting-label", Props: map[string]any{"text": "", "color": piSettingsText, "fontSize": 13, "bold": true}, Bind: map[string]string{"text": "item:label"}},
+							{Type: uidesc.TypeText, ID: "pi-agent-setting-description", Props: map[string]any{"text": "", "color": piSettingsMuted, "fontSize": 11}, Bind: map[string]string{"text": "item:description"}},
+							{
+								Type:  uidesc.TypeRow,
+								ID:    "pi-agent-setting-choices",
+								Props: map[string]any{"gap": 6, "align": "center"},
+								Children: []uidesc.DescNode{
+									{
+										Type: uidesc.TypeFor,
+										ID:   "pi-agent-setting-choice-list",
+										Bind: map[string]string{"items": "item:choices"},
+										Children: []uidesc.DescNode{
+											{
+												Type:  uidesc.TypeButton,
+												ID:    "pi-agent-setting-choice",
+												Props: map[string]any{"text": "", "label": "", "plain": true, "hoverBg": piSettingsHoverBg, "padding": []int{6, 9}, "radius": 7, "fontSize": 12, "gap": 0, "align": "center", "justify": "center"},
+												Bind:  map[string]string{"text": "item:label", "label": "item:label", "bg": "item:bg", "color": "item:color"},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "pi.settings.set", Args: []any{"item:key", "item:value"}},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 func piInstallBanner() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type: uidesc.TypeShow,
@@ -409,20 +530,575 @@ func shortenText(text string, max int) string {
 	return text[:max-3] + "..."
 }
 
-func defaultOptions() []pluginapi.AgentOption {
+func defaultOptionsFor(values map[string]string) []pluginapi.AgentOption {
+	get := func(id string) string {
+		if v := strings.TrimSpace(values[id]); v != "" {
+			return v
+		}
+		for _, spec := range piSettingSpecs {
+			if spec.ID == id {
+				return spec.Default
+			}
+		}
+		return ""
+	}
 	return []pluginapi.AgentOption{
 		{ID: "model", Label: "Model", Value: "default", Category: "model"},
 		{ID: "thinking", Label: "Thinking", Value: "medium", Choices: []string{"off", "minimal", "low", "medium", "high"}, Category: "thinking"},
-		{ID: "steering_mode", Label: "Steering mode", Value: "one-at-a-time", Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
-		{ID: "follow_up_mode", Label: "Follow-up mode", Value: "one-at-a-time", Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
-		{ID: "auto_compaction", Label: "Auto compact", Value: "true", Choices: []string{"true", "false"}, Category: "mode"},
+		{ID: piSettingSteering, Label: "Steering mode", Value: get(piSettingSteering), Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
+		{ID: piSettingFollowUp, Label: "Follow-up mode", Value: get(piSettingFollowUp), Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
+		{ID: piSettingAutoCompact, Label: "Auto compact", Value: get(piSettingAutoCompact), Choices: []string{"true", "false"}, Category: "mode"},
+		{ID: piSettingAutoRetry, Label: "Auto retry", Value: get(piSettingAutoRetry), Choices: []string{"true", "false"}, Category: "mode"},
 	}
+}
+
+func defaultOptions() []pluginapi.AgentOption {
+	return defaultOptionsFor(nil)
+}
+
+const (
+	piSettingSteering    = "steering_mode"
+	piSettingFollowUp    = "follow_up_mode"
+	piSettingAutoCompact = "auto_compaction"
+	piSettingAutoRetry   = "auto_retry"
+
+	piSettingsRowsSignal    = "pi.settings.rows"
+	piSettingsMessageSignal = "pi.settings.message"
+)
+
+type piSettingChoice struct {
+	Value string
+	Label string
+}
+
+type piSettingSpec struct {
+	ID          string
+	Key         string
+	Aliases     []string
+	Label       string
+	Description string
+	Default     string
+	Boolean     bool
+	Choices     []piSettingChoice
+}
+
+var piSettingSpecs = []piSettingSpec{
+	{
+		ID: piSettingSteering, Key: "steeringMode", Aliases: []string{"steering", "steeringMode"},
+		Label: "Steering mode", Description: "How queued steering messages are delivered.",
+		Default: "one-at-a-time",
+		Choices: []piSettingChoice{{Value: "one-at-a-time", Label: "One at a time"}, {Value: "all", Label: "All"}},
+	},
+	{
+		ID: piSettingFollowUp, Key: "followUpMode", Aliases: []string{"followUp", "followUpMode"},
+		Label: "Follow-up mode", Description: "How queued follow-up messages are delivered.",
+		Default: "one-at-a-time",
+		Choices: []piSettingChoice{{Value: "one-at-a-time", Label: "One at a time"}, {Value: "all", Label: "All"}},
+	},
+	{
+		ID: piSettingAutoCompact, Key: "compaction.enabled", Aliases: []string{"autoCompaction", "autoCompactionEnabled"},
+		Label: "Auto compact", Description: "Automatically compact context when it approaches the limit.",
+		Default: "true", Boolean: true,
+		Choices: []piSettingChoice{{Value: "true", Label: "Enabled"}, {Value: "false", Label: "Disabled"}},
+	},
+	{
+		ID: piSettingAutoRetry, Key: "retry.enabled", Aliases: []string{"autoRetry", "autoRetryEnabled"},
+		Label: "Auto retry", Description: "Automatically retry transient model failures.",
+		Default: "true", Boolean: true,
+		Choices: []piSettingChoice{{Value: "true", Label: "Enabled"}, {Value: "false", Label: "Disabled"}},
+	},
+}
+
+type piSettingsState struct {
+	mu       sync.Mutex
+	values   map[string]string
+	lastRows string
+	rows     pluginapi.Signal
+	message  pluginapi.Signal
+}
+
+func newPiSettingsState(rows, message pluginapi.Signal) *piSettingsState {
+	values := map[string]string{}
+	for _, spec := range piSettingSpecs {
+		values[spec.ID] = spec.Default
+	}
+	return &piSettingsState{values: values, rows: rows, message: message}
+}
+
+func findPiSettingSpec(name string) (piSettingSpec, bool) {
+	name = strings.TrimSpace(name)
+	for _, spec := range piSettingSpecs {
+		if spec.ID == name || spec.Key == name {
+			return spec, true
+		}
+		for _, alias := range spec.Aliases {
+			if alias == name {
+				return spec, true
+			}
+		}
+	}
+	return piSettingSpec{}, false
+}
+
+func normalizePiSettingValue(spec piSettingSpec, raw any) (string, bool) {
+	if raw == nil {
+		return "", false
+	}
+	var s string
+	switch v := raw.(type) {
+	case bool:
+		s = strconv.FormatBool(v)
+	case string:
+		s = strings.TrimSpace(v)
+	case float64:
+		s = strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		s = strings.TrimSpace(fmt.Sprint(v))
+	}
+	if spec.Boolean {
+		switch strings.ToLower(s) {
+		case "true", "1", "yes", "on", "enabled":
+			s = "true"
+		case "false", "0", "no", "off", "disabled":
+			s = "false"
+		}
+	}
+	for _, choice := range spec.Choices {
+		if choice.Value == s {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func piSettingsNestedValue(root map[string]any, key string) (any, bool) {
+	if root == nil {
+		return nil, false
+	}
+	parts := strings.Split(strings.TrimSpace(key), ".")
+	if len(parts) == 0 {
+		return nil, false
+	}
+	var cur any = root
+	for _, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		cur, ok = m[part]
+		if !ok {
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func piSettingsSetNestedValue(root map[string]any, key string, value any) {
+	parts := strings.Split(strings.TrimSpace(key), ".")
+	if len(parts) == 0 {
+		return
+	}
+	cur := root
+	for i := 0; i < len(parts)-1; i++ {
+		part := parts[i]
+		child, ok := cur[part].(map[string]any)
+		if !ok {
+			child = map[string]any{}
+			cur[part] = child
+		}
+		cur = child
+	}
+	cur[parts[len(parts)-1]] = value
+}
+
+func piAgentDirPath() string {
+	if dir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); dir != "" {
+		return filepath.Clean(dir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".pi", "agent")
+	}
+	return ""
+}
+
+func piSettingsFilePath() string {
+	dir := piAgentDirPath()
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "settings.json")
+}
+
+func readPiSettingsRoot(path string) (map[string]any, error) {
+	root := map[string]any{}
+	if path == "" {
+		return root, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return root, nil
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		return root, nil
+	}
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("parse Pi settings: %w", err)
+	}
+	if root == nil {
+		root = map[string]any{}
+	}
+	return root, nil
+}
+
+func writePiSettingsRoot(path string, root map[string]any) error {
+	if path == "" {
+		return fmt.Errorf("could not resolve Pi settings path")
+	}
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != "" {
+		target = resolved
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	mode := os.FileMode(0o600)
+	if st, statErr := os.Stat(target); statErr == nil {
+		mode = st.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(dir, ".settings-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+func (s *piSettingsState) snapshotValues() map[string]string {
+	if s == nil {
+		return map[string]string{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.values))
+	for k, v := range s.values {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *piSettingsState) publish(message string, force bool) {
+	if s == nil {
+		return
+	}
+	values := s.snapshotValues()
+	rows := make([]any, 0, len(piSettingSpecs))
+	for _, spec := range piSettingSpecs {
+		value := values[spec.ID]
+		valueLabel := value
+		for _, choice := range spec.Choices {
+			if choice.Value == value {
+				valueLabel = choice.Label
+				break
+			}
+		}
+		choices := make([]any, 0, len(spec.Choices))
+		for _, choice := range spec.Choices {
+			selected := choice.Value == value
+			bg := "#262626"
+			color := "#c9c9c9"
+			if selected {
+				bg = "#333333"
+				color = "#ffffff"
+			}
+			choices = append(choices, map[string]any{
+				"id":        spec.ID + "=" + choice.Value,
+				"key":       spec.ID,
+				"option_id": spec.ID,
+				"value":     choice.Value,
+				"label":     choice.Label,
+				"selected":  selected,
+				"bg":        bg,
+				"color":     color,
+			})
+		}
+		rows = append(rows, map[string]any{
+			"id":          spec.ID,
+			"key":         spec.ID,
+			"label":       spec.Label,
+			"description": spec.Description,
+			"value":       value,
+			"value_label": valueLabel,
+			"choices":     choices,
+		})
+	}
+	rowBytes, _ := json.Marshal(rows)
+	rowKey := string(rowBytes)
+	s.mu.Lock()
+	changed := force || rowKey != s.lastRows
+	if changed {
+		s.lastRows = rowKey
+	}
+	s.mu.Unlock()
+	if changed && s.rows != nil {
+		s.rows.Set(rows)
+	}
+	if s.message != nil {
+		s.message.Set(message)
+	}
+}
+
+func (s *piSettingsState) load() string {
+	values := map[string]string{}
+	for _, spec := range piSettingSpecs {
+		values[spec.ID] = spec.Default
+	}
+	message := ""
+	root, err := readPiSettingsRoot(piSettingsFilePath())
+	if err != nil {
+		message = "Could not load Pi settings: " + err.Error()
+	} else {
+		for _, spec := range piSettingSpecs {
+			if raw, ok := piSettingsNestedValue(root, spec.Key); ok {
+				if v, valid := normalizePiSettingValue(spec, raw); valid {
+					values[spec.ID] = v
+				}
+			}
+		}
+	}
+	s.mu.Lock()
+	s.values = values
+	s.mu.Unlock()
+	s.publish(message, true)
+	return message
 }
 
 type piAdapter struct {
 	api      pluginapi.HostAPI
+	settings *piSettingsState
 	mu       sync.Mutex
 	sessions map[string]*piSession
+}
+
+func (a *piAdapter) settingValues() map[string]string {
+	if a == nil || a.settings == nil {
+		return map[string]string{}
+	}
+	return a.settings.snapshotValues()
+}
+
+func (a *piAdapter) piSettingsSnapshot() map[string]any {
+	out := map[string]any{}
+	for k, v := range a.settingValues() {
+		out[k] = v
+	}
+	out["settings_path"] = piSettingsFilePath()
+	return out
+}
+
+func (a *piAdapter) refreshPiSettings() map[string]any {
+	if a != nil && a.settings != nil {
+		a.settings.load()
+	}
+	return a.piSettingsSnapshot()
+}
+
+func (a *piAdapter) piSettingsSchema() []any {
+	values := a.settingValues()
+	out := make([]any, 0, len(piSettingSpecs))
+	for _, spec := range piSettingSpecs {
+		choices := make([]any, 0, len(spec.Choices))
+		for _, choice := range spec.Choices {
+			choices = append(choices, map[string]any{"value": choice.Value, "label": choice.Label})
+		}
+		out = append(out, map[string]any{
+			"id":          spec.ID,
+			"key":         spec.Key,
+			"label":       spec.Label,
+			"description": spec.Description,
+			"default":     spec.Default,
+			"value":       values[spec.ID],
+			"choices":     choices,
+		})
+	}
+	return out
+}
+
+func (a *piAdapter) persistPiSetting(spec piSettingSpec, value string) error {
+	path := piSettingsFilePath()
+	root, err := readPiSettingsRoot(path)
+	if err != nil {
+		return err
+	}
+	var stored any = value
+	if spec.Boolean {
+		stored = value == "true"
+	}
+	piSettingsSetNestedValue(root, spec.Key, stored)
+	if err := writePiSettingsRoot(path, root); err != nil {
+		return err
+	}
+	if a.settings != nil {
+		a.settings.mu.Lock()
+		if a.settings.values == nil {
+			a.settings.values = map[string]string{}
+		}
+		a.settings.values[spec.ID] = value
+		a.settings.mu.Unlock()
+		a.settings.publish("Saved "+spec.Label, false)
+	}
+	if a.api != nil {
+		a.api.Emit("pi.settings.changed", map[string]any{
+			"id":     spec.ID,
+			"key":    spec.ID,
+			"value":  value,
+			"values": a.piSettingsSnapshot(),
+		})
+	}
+	return nil
+}
+
+func (a *piAdapter) persistPiSettingByID(id, rawValue string) {
+	spec, ok := findPiSettingSpec(id)
+	if !ok {
+		return
+	}
+	value, valid := normalizePiSettingValue(spec, rawValue)
+	if !valid {
+		return
+	}
+	if err := a.persistPiSetting(spec, value); err != nil && a.api != nil {
+		a.api.Logger().Warn("persist Pi setting failed", map[string]any{
+			"setting": id,
+			"error":   err.Error(),
+		})
+	}
+}
+
+func (a *piAdapter) setPiSetting(key string, rawValue any) (string, error) {
+	spec, ok := findPiSettingSpec(key)
+	if !ok {
+		return "", fmt.Errorf("pi: unknown setting %q", key)
+	}
+	value, valid := normalizePiSettingValue(spec, rawValue)
+	if !valid {
+		return "", fmt.Errorf("pi: invalid value for %s", spec.ID)
+	}
+	if err := a.persistPiSetting(spec, value); err != nil {
+		if a.settings != nil {
+			a.settings.publish("Could not save Pi settings: "+err.Error(), true)
+		}
+		return "", err
+	}
+	a.applyPiSettingToSessions(spec.ID, value)
+	return value, nil
+}
+
+func (a *piAdapter) setPiSettingArgs(args []any) (any, error) {
+	key := ""
+	var value any
+	if len(args) > 0 {
+		if m, ok := args[0].(map[string]any); ok {
+			key = firstString(m, "key", "id", "option_id", "setting")
+			if v, ok := m["value"]; ok {
+				value = v
+			}
+		} else {
+			key, _ = args[0].(string)
+			if len(args) > 1 {
+				value = args[1]
+			}
+		}
+	}
+	if strings.TrimSpace(key) == "" {
+		return nil, fmt.Errorf("pi.settings.set requires [key, value]")
+	}
+	valueResult, err := a.setPiSetting(key, value)
+	if err != nil {
+		return nil, err
+	}
+	return valueResult, nil
+}
+
+func (a *piAdapter) applyPiSettingToSessions(optionID, value string) {
+	a.mu.Lock()
+	sessions := make([]*piSession, 0, len(a.sessions))
+	for _, sess := range a.sessions {
+		sessions = append(sessions, sess)
+	}
+	a.mu.Unlock()
+	for _, sess := range sessions {
+		sess.mu.Lock()
+		if sess.opts == nil {
+			sess.opts = map[string]string{}
+		}
+		sess.opts[optionID] = value
+		closed := sess.closed
+		hasProc := sess.proc != nil
+		options := sess.optionsLocked()
+		sink := sess.sink
+		sess.mu.Unlock()
+		if closed {
+			continue
+		}
+		if hasProc {
+			switch optionID {
+			case piSettingSteering:
+				_ = a.request(sess, "set_steering_mode", map[string]any{"type": "set_steering_mode", "mode": value})
+			case piSettingFollowUp:
+				_ = a.request(sess, "set_follow_up_mode", map[string]any{"type": "set_follow_up_mode", "mode": value})
+			case piSettingAutoCompact:
+				_ = a.request(sess, "set_auto_compaction", map[string]any{"type": "set_auto_compaction", "enabled": value == "true"})
+			case piSettingAutoRetry:
+				_ = a.request(sess, "set_auto_retry", map[string]any{"type": "set_auto_retry", "enabled": value == "true"})
+			}
+		}
+		if sink != nil {
+			sink.UpdateOptions(sess.id, options)
+		}
+	}
+}
+
+func (a *piAdapter) seedSessionOptions(initial map[string]string) map[string]string {
+	out := copyStringMap(initial)
+	values := a.settingValues()
+	for _, spec := range piSettingSpecs {
+		if strings.TrimSpace(out[spec.ID]) == "" {
+			if v := strings.TrimSpace(values[spec.ID]); v != "" {
+				out[spec.ID] = v
+			}
+		}
+	}
+	return out
 }
 
 type piSession struct {
@@ -524,7 +1200,7 @@ func (a *piAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequ
 		}
 	}
 
-	sess := newPiSession(req.SessionID, req.CWD, sessionPath, req.Sink, req.Options)
+	sess := newPiSession(req.SessionID, req.CWD, sessionPath, req.Sink, a.seedSessionOptions(req.Options))
 	a.mu.Lock()
 	a.sessions[req.SessionID] = sess
 	a.mu.Unlock()
@@ -977,14 +1653,30 @@ func (a *piAdapter) SetOption(ctx context.Context, sessionID string, optionID st
 		return a.request(sess, "set_model", payload)
 	case "thinking":
 		return a.request(sess, "set_thinking_level", map[string]any{"type": "set_thinking_level", "level": value})
-	case "steering_mode":
-		return a.request(sess, "set_steering_mode", map[string]any{"type": "set_steering_mode", "mode": value})
-	case "follow_up_mode":
-		return a.request(sess, "set_follow_up_mode", map[string]any{"type": "set_follow_up_mode", "mode": value})
-	case "auto_compaction":
-		return a.request(sess, "set_auto_compaction", map[string]any{"type": "set_auto_compaction", "enabled": value == "true"})
-	case "auto_retry":
-		return a.request(sess, "set_auto_retry", map[string]any{"type": "set_auto_retry", "enabled": value == "true"})
+	case piSettingSteering:
+		err := a.request(sess, "set_steering_mode", map[string]any{"type": "set_steering_mode", "mode": value})
+		if err == nil {
+			a.persistPiSettingByID(optionID, value)
+		}
+		return err
+	case piSettingFollowUp:
+		err := a.request(sess, "set_follow_up_mode", map[string]any{"type": "set_follow_up_mode", "mode": value})
+		if err == nil {
+			a.persistPiSettingByID(optionID, value)
+		}
+		return err
+	case piSettingAutoCompact:
+		err := a.request(sess, "set_auto_compaction", map[string]any{"type": "set_auto_compaction", "enabled": value == "true"})
+		if err == nil {
+			a.persistPiSettingByID(optionID, value)
+		}
+		return err
+	case piSettingAutoRetry:
+		err := a.request(sess, "set_auto_retry", map[string]any{"type": "set_auto_retry", "enabled": value == "true"})
+		if err == nil {
+			a.persistPiSettingByID(optionID, value)
+		}
+		return err
 	case "session_name":
 		return a.request(sess, "set_session_name", map[string]any{"type": "set_session_name", "name": value})
 	default:
@@ -2136,6 +2828,7 @@ func (s *piSession) optionsLocked() []pluginapi.AgentOption {
 	steering := "one-at-a-time"
 	followUp := "one-at-a-time"
 	autoCompact := "true"
+	autoRetry := "true"
 	if s.opts != nil {
 		if v := s.opts["model"]; v != "" {
 			model = v
@@ -2151,6 +2844,9 @@ func (s *piSession) optionsLocked() []pluginapi.AgentOption {
 		}
 		if v := s.opts["auto_compaction"]; v != "" {
 			autoCompact = v
+		}
+		if v := s.opts["auto_retry"]; v != "" {
+			autoRetry = v
 		}
 	}
 	modelChoices := make([]string, 0, len(s.models))
@@ -2179,9 +2875,10 @@ func (s *piSession) optionsLocked() []pluginapi.AgentOption {
 	return []pluginapi.AgentOption{
 		{ID: "model", Label: "Model", Value: model, Choices: modelChoices, ChoiceLabels: modelLabels, Category: "model"},
 		{ID: "thinking", Label: "Thinking", Value: thinking, Choices: levels, Category: "thinking"},
-		{ID: "steering_mode", Label: "Steering mode", Value: steering, Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
-		{ID: "follow_up_mode", Label: "Follow-up mode", Value: followUp, Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
-		{ID: "auto_compaction", Label: "Auto compact", Value: autoCompact, Choices: []string{"true", "false"}, Category: "mode"},
+		{ID: piSettingSteering, Label: "Steering mode", Value: steering, Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
+		{ID: piSettingFollowUp, Label: "Follow-up mode", Value: followUp, Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
+		{ID: piSettingAutoCompact, Label: "Auto compact", Value: autoCompact, Choices: []string{"true", "false"}, Category: "mode"},
+		{ID: piSettingAutoRetry, Label: "Auto retry", Value: autoRetry, Choices: []string{"true", "false"}, Category: "mode"},
 	}
 }
 

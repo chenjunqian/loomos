@@ -1540,6 +1540,7 @@ func TestComposerModelAndThinkingSelection(t *testing.T) {
 	adapter := &composerTestAdapter{options: []pluginapi.AgentOption{
 		{ID: "model", Label: "Model", Value: "acme/alpha", Choices: []string{"acme/alpha", "acme/beta", "vendor/gamma"}, ChoiceLabels: []string{"Alpha Model", "Beta Model", "Gamma Model"}, Category: "model"},
 		{ID: "thinking", Label: "Thinking", Value: "low", Choices: []string{"off", "low", "high"}, Category: "thinking"},
+		{ID: "steering_mode", Label: "Steering mode", Value: "one-at-a-time", Choices: []string{"one-at-a-time", "all"}, Category: "mode"},
 	}}
 	scope := h.Scope(root, "composer.test.plugin")
 	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{
@@ -1584,6 +1585,9 @@ func TestComposerModelAndThinkingSelection(t *testing.T) {
 		t.Fatalf("open model menu: %v", err)
 	}
 	waitFor(t, tt, func() bool { return tt.HasText("Select model") && tt.HasText("Model value") })
+	if tt.HasText("Steering mode") || tt.HasText("Follow-up mode") || tt.HasText("Auto compact") {
+		t.Fatalf("composer popup must only keep model and thinking options; texts=%q", tt.Texts())
+	}
 	if err := tt.Click("Model"); err != nil {
 		t.Fatalf("click model row label: %v", err)
 	}

@@ -22,6 +22,7 @@ import (
 	"loomos/internal/pluginapi"
 	renderer "loomos/internal/renderer/mygo"
 	"loomos/internal/sessionstore"
+	"loomos/internal/uidesc"
 )
 
 type settingsWindowCtl struct {
@@ -2001,5 +2002,104 @@ func TestSettingsPerModelThinkingLevelsAndWireFormats(t *testing.T) {
 	wantUser := []string{"off", "high", "max"}
 	if strings.Join(gotUser, ",") != strings.Join(wantUser, ",") {
 		t.Fatalf("deepseek-flash after models.json = %v, want %v", gotUser, wantUser)
+	}
+}
+
+func TestSettingsAgentTabLoadsPiConfigAndAllowsPluginSlots(t *testing.T) {
+	agentDir := t.TempDir()
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{
+  "steeringMode": "one-at-a-time",
+  "followUpMode": "all",
+  "compaction": {"enabled": false}
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	t.Setenv("LOOMOS_PI_COMMAND", filepath.Join(agentDir, "missing-pi"))
+
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	h.SetStateRoot(t.TempDir())
+	h.SetSecretBackend(&settingsSecrets{})
+	l := loader.New(root, h)
+	plugins, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"settings", "adapter-pi"} {
+		if _, err := l.LoadDir(filepath.Join(plugins, name)); err != nil {
+			t.Fatalf("LoadDir(%s) = %v", name, err)
+		}
+	}
+
+	// A third-party plugin can extend the Agent settings tab through the
+	// settings.agent slot and can modify Pi setting writes through command
+	// middleware.
+	custom := h.Scope(root, "local/agent-settings-demo")
+	custom.Slot("settings.agent", pluginapi.SlotAppend, 20, func(ctx pluginapi.SlotContext) ([]uidesc.DescNode, error) {
+		return []uidesc.DescNode{{
+			Type:  uidesc.TypeText,
+			ID:    "third-party-agent-setting",
+			Props: map[string]any{"text": "Third-party agent settings"},
+		}}, nil
+	})
+	custom.WrapCommand("pi.settings.set", 10, pluginapi.CommandMiddleware{
+		Before: func(ctx context.Context, call pluginapi.CommandCall) (pluginapi.CommandCall, error) {
+			if len(call.Args) >= 2 && call.Args[0] == "auto_retry" && call.Args[1] == "true" {
+				call.Args = []any{"auto_retry", "false"}
+			}
+			return call, nil
+		},
+	})
+
+	if _, err := h.ExecCommand(context.Background(), "settings.tab.set", []any{"agent"}); err != nil {
+		t.Fatalf("settings.tab.set agent = %v", err)
+	}
+	pageRenderer := renderer.NewPage(h, "settings")
+	tt := ui.NewTester(pageRenderer.View, 760, 1100)
+	tt.Frame()
+	for _, want := range []string{"Agent", "Pi Coding Agent", "Steering mode", "Follow-up mode", "Auto compact", "Auto retry", "Third-party agent settings"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Agent settings tab missing %q; texts=%q", want, tt.Texts())
+		}
+	}
+
+	// Changing a Pi setting from the Agent tab persists it to settings.json.
+	if err := tt.Click("All"); err != nil {
+		t.Fatalf("click All on steering mode: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		data, err := os.ReadFile(settingsPath)
+		if err != nil {
+			return false
+		}
+		var root map[string]any
+		if json.Unmarshal(data, &root) != nil {
+			return false
+		}
+		return root["steeringMode"] == "all" && root["followUpMode"] == "all"
+	})
+	tt.Frame()
+	if !tt.HasText("Saved Steering mode") {
+		t.Fatalf("Pi settings save status missing; texts=%q", tt.Texts())
+	}
+
+	// The third-party command middleware can modify a Pi setting write.
+	if _, err := h.ExecCommand(context.Background(), "pi.settings.set", []any{"auto_retry", "true"}); err != nil {
+		t.Fatalf("pi.settings.set auto_retry = %v", err)
+	}
+	data, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted map[string]any
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	retry, _ := persisted["retry"].(map[string]any)
+	if retry["enabled"] != false {
+		t.Fatalf("third-party middleware did not modify setting write: %#v", persisted)
 	}
 }

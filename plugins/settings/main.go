@@ -35,6 +35,7 @@ const (
 
 	settingsTabGeneral = "general"
 	settingsTabModel   = "model"
+	settingsTabAgent   = "agent"
 
 	settingsViewList    = "list"
 	settingsViewAdd     = "add"
@@ -595,12 +596,16 @@ func (s *settingsPlugin) refresh() {
 	tabs := []any{
 		settingsOptionRow("general", "General", "general", s.tab == settingsTabGeneral),
 		settingsOptionRow("model", "Model", "model", s.tab == settingsTabModel),
+		settingsOptionRow("agent", "Agent", "agent", s.tab == settingsTabAgent),
 	}
 	s.tabsSig.Set(tabs)
 	s.tabSig.Set(s.tab)
-	if s.tab == settingsTabModel {
+	switch s.tab {
+	case settingsTabModel:
 		s.tabTitleSig.Set("Model")
-	} else {
+	case settingsTabAgent:
+		s.tabTitleSig.Set("Agent")
+	default:
 		s.tabTitleSig.Set("General")
 	}
 	s.viewSig.Set(s.view)
@@ -887,6 +892,7 @@ func (s *settingsPlugin) registerCommands() {
 		s.setMessage("", settingsMuted)
 		s.resetForm()
 		s.refresh()
+		s.api.Emit("settings.opened", nil)
 		return nil, s.api.OpenWindow(pluginapi.WindowSpec{
 			ID:         "settings",
 			Title:      "Settings",
@@ -912,7 +918,7 @@ func (s *settingsPlugin) registerCommands() {
 		if len(args) > 0 {
 			tab, _ = args[0].(string)
 		}
-		if tab != settingsTabGeneral && tab != settingsTabModel {
+		if tab != settingsTabGeneral && tab != settingsTabModel && tab != settingsTabAgent {
 			return nil, nil
 		}
 		s.tab = tab
@@ -920,6 +926,7 @@ func (s *settingsPlugin) registerCommands() {
 		s.setMessage("", settingsMuted)
 		s.resetForm()
 		s.refresh()
+		s.api.Emit("settings.tab.changed", tab)
 		return tab, nil
 	})
 
@@ -3751,6 +3758,14 @@ func (s *settingsPlugin) page() uidesc.DescNode {
 											s.modelContent(),
 										},
 									},
+									{
+										Type: uidesc.TypeShow,
+										ID:   "settings-agent-show",
+										Bind: map[string]string{"when": "eq:signal:settings.tab=agent"},
+										Children: []uidesc.DescNode{
+											s.agentContent(),
+										},
+									},
 								},
 							},
 						},
@@ -3839,6 +3854,28 @@ func (s *settingsPlugin) header() uidesc.DescNode {
 				Children: []uidesc.DescNode{
 					iconNode("settings-close-icon", "x", 14, settingsMuted, ""),
 				},
+			},
+		},
+	}
+}
+
+func (s *settingsPlugin) agentContent() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeColumn,
+		ID:    "settings-agent-content",
+		Props: map[string]any{"gap": 12},
+		Children: []uidesc.DescNode{
+			{
+				Type:  uidesc.TypeText,
+				ID:    "settings-agent-description",
+				Props: map[string]any{"text": "Configure the active agent backend. Session model and reasoning level stay in the chat composer; other agent settings live here.", "color": settingsMuted, "fontSize": 12},
+			},
+			// Third-party plugins can add, wrap or replace agent settings
+			// sections through the settings.agent slot.
+			{
+				Type:  uidesc.TypeSlot,
+				ID:    "settings-agent-slot",
+				Props: map[string]any{"name": "settings.agent", "gap": 12},
 			},
 		},
 	}

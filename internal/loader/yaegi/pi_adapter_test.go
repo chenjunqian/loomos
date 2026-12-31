@@ -688,6 +688,159 @@ func (s *memSecrets) Delete(key string) error {
 	return nil
 }
 
+func TestPiAdapterCommonSettingsLoadPersistAndApply(t *testing.T) {
+	dir := t.TempDir()
+	agentDir := filepath.Join(dir, "pi-agent")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	initial := `{
+  "theme": "gruvbox",
+  "steeringMode": "all",
+  "followUpMode": "one-at-a-time",
+  "compaction": {"enabled": false, "reserveTokens": 12345},
+  "retry": {"enabled": true, "maxRetries": 5},
+  "unknown": {"keep": true}
+}`
+	if err := os.WriteFile(settingsPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "fake-pi.py")
+	if err := os.WriteFile(script, []byte(fakePiRPC), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_CODING_AGENT_DIR", agentDir)
+	t.Setenv("LOOMOS_PI_COMMAND", script)
+	t.Setenv("LOOMOS_HOME", dir)
+
+	l, h := newTestLoader(t)
+	h.SetStateRoot(dir)
+	if _, err := l.LoadDir(filepath.Join(pluginDir(t), "adapter-pi")); err != nil {
+		t.Fatalf("LoadDir(adapter-pi) = %v", err)
+	}
+
+	raw, err := h.ExecCommand(context.Background(), "pi.settings.get", nil)
+	if err != nil {
+		t.Fatalf("pi.settings.get = %v", err)
+	}
+	values, ok := raw.(map[string]any)
+	if !ok {
+		t.Fatalf("pi.settings.get = %#v", raw)
+	}
+	if values["steering_mode"] != "all" || values["follow_up_mode"] != "one-at-a-time" ||
+		values["auto_compaction"] != "false" || values["auto_retry"] != "true" {
+		t.Fatalf("loaded settings = %#v", values)
+	}
+	if values["settings_path"] != settingsPath {
+		t.Fatalf("settings_path = %#v, want %s", values["settings_path"], settingsPath)
+	}
+
+	rowsRaw, _ := h.SignalValue("pi.settings.rows")
+	rowsText := fmt.Sprint(rowsRaw)
+	for _, want := range []string{"Steering mode", "Follow-up mode", "Auto compact", "Auto retry", "One at a time", "All", "Enabled", "Disabled"} {
+		if !strings.Contains(rowsText, want) {
+			t.Fatalf("pi.settings.rows missing %q: %s", want, rowsText)
+		}
+	}
+	schemaRaw, err := h.ExecCommand(context.Background(), "pi.settings.schema", nil)
+	if err != nil {
+		t.Fatalf("pi.settings.schema = %v", err)
+	}
+	if schema, _ := schemaRaw.([]any); len(schema) != 4 {
+		t.Fatalf("pi.settings.schema = %#v", schemaRaw)
+	}
+
+	changed := make(chan any, 4)
+	h.OnListener("pi.settings.changed", func(payload any) {
+		select {
+		case changed <- payload:
+		default:
+		}
+	})
+
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	defer rt.Close()
+	if _, err := rt.NewSession("Pi settings test", dir, "pi"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "options.refresh", nil); err != nil {
+		t.Fatalf("options.refresh = %v", err)
+	}
+	optionValue := func(id string) string {
+		raw, _ := h.SignalValue("agent.options")
+		list, _ := raw.([]any)
+		for _, item := range list {
+			row, _ := item.(map[string]any)
+			if row["id"] == id {
+				value, _ := row["value"].(string)
+				return value
+			}
+		}
+		return ""
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		return optionValue("steering_mode") == "all" && optionValue("auto_compaction") == "false"
+	}, "initial Pi settings reflected in session options")
+
+	if _, err := h.ExecCommand(context.Background(), "pi.settings.set", []any{"follow_up_mode", "all"}); err != nil {
+		t.Fatalf("pi.settings.set follow_up_mode = %v", err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "pi.settings.set", []any{map[string]any{"key": "auto_compaction", "value": true}}); err != nil {
+		t.Fatalf("pi.settings.set auto_compaction = %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("pi.settings.changed event %d not emitted", i+1)
+		}
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		return optionValue("follow_up_mode") == "all" && optionValue("auto_compaction") == "true"
+	}, "Pi settings applied to running session")
+
+	data, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	if root["steeringMode"] != "all" || root["followUpMode"] != "all" || root["theme"] != "gruvbox" {
+		t.Fatalf("persisted settings = %#v", root)
+	}
+	compaction, _ := root["compaction"].(map[string]any)
+	if compaction["enabled"] != true || compaction["reserveTokens"] != float64(12345) {
+		t.Fatalf("persisted compaction = %#v", root["compaction"])
+	}
+	retry, _ := root["retry"].(map[string]any)
+	if retry["enabled"] != true || retry["maxRetries"] != float64(5) {
+		t.Fatalf("persisted retry = %#v", root["retry"])
+	}
+	if unknown, _ := root["unknown"].(map[string]any); unknown["keep"] != true {
+		t.Fatalf("unknown setting was not preserved: %#v", root["unknown"])
+	}
+
+	if _, err := h.ExecCommand(context.Background(), "pi.settings.set", []any{"steering_mode", "bogus"}); err == nil {
+		t.Fatal("invalid steering_mode value was accepted")
+	}
+	select {
+	case <-changed:
+		t.Fatal("pi.settings.changed emitted for failed write")
+	case <-time.After(50 * time.Millisecond):
+	}
+	rowsAfter, _ := h.SignalValue("pi.settings.rows")
+	if !strings.Contains(fmt.Sprint(rowsAfter), "follow_up_mode") || !strings.Contains(fmt.Sprint(rowsAfter), "auto_compaction") {
+		t.Fatalf("pi.settings.rows after update = %#v", rowsAfter)
+	}
+}
+
 func TestPiAdapterReceivesSettingsEnvAndRefreshesOnChange(t *testing.T) {
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "pi-launches.jsonl")
