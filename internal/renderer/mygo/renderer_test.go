@@ -2481,3 +2481,50 @@ func TestSidebarWorkspaceCollapseClick(t *testing.T) {
 	}
 	waitFor(t, tt, func() bool { return tt.HasText("Alpha task") && tt.HasText("Beta task") })
 }
+
+func TestAgentCommandMenuOverlayFiltersAndDismisses(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1100, 720)
+	tt.Frame()
+
+	if err := h.SetSignalValue("agent.command_menu_kind", "resume"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SetSignalValue("agent.command_menu_title", "Resume session"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SetSignalValue("agent.command_menu_items", []any{
+		map[string]any{"kind": "resume", "id": "s1", "label": "Alpha", "description": "/work", "search_text": "alpha /work"},
+		map[string]any{"kind": "resume", "id": "s2", "label": "Beta", "description": "/other", "search_text": "beta /other"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SetSignalValue("agent.command_menu_open", true); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Resume session") || !tt.HasText("Alpha") || !tt.HasText("Beta") {
+		t.Fatalf("command menu not rendered; texts=%q", tt.Texts())
+	}
+	if !tt.Focused("Command menu search") {
+		t.Fatal("command menu search not focused")
+	}
+	version := h.StructureVersion()
+	tt.Type("alp")
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Alpha") && !tt.HasText("Beta") && tt.HasText("Command options")
+	})
+	if h.StructureVersion() != version {
+		t.Fatal("command menu filtering bumped structure version")
+	}
+	if !tt.Focused("Command menu search") {
+		t.Fatal("command menu search lost focus while filtering")
+	}
+	tt.Key(0, ui.KeyEscape)
+	waitFor(t, tt, func() bool {
+		open, _ := h.SignalValue("agent.command_menu_open")
+		return open == false && !tt.HasText("Resume session")
+	})
+}

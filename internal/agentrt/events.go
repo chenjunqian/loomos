@@ -22,7 +22,7 @@ func isImmediateEvent(t string) bool {
 	switch normalizeEventType(t) {
 	case "interaction", "interaction_request", "interaction_update", "interaction_resolved",
 		"plan", "metrics", "status", "error", "ext", "turn_done", "tool_call", "tool_call_update", "tool_output",
-		"queue", "session_info", "commands", "editor_text", "session_tree":
+		"queue", "session_info", "commands", "editor_text", "session_tree", "fork_messages":
 		return true
 	}
 	return false
@@ -393,6 +393,8 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent, li
 	case "session_tree":
 		st.tree = p["tree"]
 		return nil
+	case "fork_messages":
+		return nil
 	case "ext":
 		extType := payloadString(p, "ext_type", "extType", "type")
 		if extType == "" {
@@ -423,6 +425,12 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent, li
 		b := st.ensureBlockLocked(key, "ext", blockID)
 		b.extType = extType
 		b.payload = payload
+		if pm, ok := payload.(map[string]any); ok {
+			if inline, _ := pm["inline"].(bool); inline {
+				b.inline = true
+				b.collapsed = false
+			}
+		}
 	case "turn_done":
 		st.status = "idle"
 		st.rec.Status = "idle"
@@ -588,8 +596,53 @@ func (r *Runtime) applyIncomingEvent(st *sessionState, ev pluginapi.AgentEvent) 
 	}
 	st.pending = append(st.pending, ev)
 	policy := r.applyEventLocked(st, ev, true)
+	sessionID := st.rec.ID
 	st.mu.Unlock()
+	if normalizeEventType(ev.Type) == "fork_messages" && r.host != nil && sessionID == r.ActiveSessionID() {
+		r.host.Emit("session.fork_messages", map[string]any{
+			"session_id": sessionID,
+			"items":      forkMessageRows(ev.Payload["messages"]),
+		})
+	}
 	return isImmediateEvent(ev.Type), policy
+}
+
+func forkMessageRows(raw any) []any {
+	list, _ := raw.([]any)
+	out := make([]any, 0, len(list))
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		entryID, _ := m["entryId"].(string)
+		if entryID == "" {
+			entryID, _ = m["entry_id"].(string)
+		}
+		if entryID == "" {
+			entryID, _ = m["id"].(string)
+		}
+		text, _ := m["text"].(string)
+		if entryID == "" || strings.TrimSpace(text) == "" {
+			continue
+		}
+		label := strings.TrimSpace(text)
+		if idx := strings.IndexByte(label, '\n'); idx >= 0 {
+			label = label[:idx]
+		}
+		if len(label) > 96 {
+			label = label[:96] + "…"
+		}
+		out = append(out, map[string]any{
+			"kind":        "fork",
+			"id":          entryID,
+			"entry_id":    entryID,
+			"label":       label,
+			"description": strings.TrimSpace(text),
+			"search_text": strings.ToLower(label + " " + text),
+		})
+	}
+	return out
 }
 
 func (r *Runtime) replayEventLocked(st *sessionState, ev pluginapi.AgentEvent) {

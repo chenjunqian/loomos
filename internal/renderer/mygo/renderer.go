@@ -10,7 +10,10 @@ package renderer
 import (
 	"context"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"log"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -39,6 +42,19 @@ type Renderer struct {
 
 	inputs   map[string]*string
 	navMenus map[string]*navMenuState
+	scrolls  map[string]*scrollFollowState
+}
+
+type scrollFollowState struct {
+	view          ui.ScrollState
+	signature     uint64
+	hasSignature  bool
+	key           string
+	hasKey        bool
+	following     bool
+	pendingVerify bool
+	lastY         float32
+	hasLastY      bool
 }
 
 type navMenuState struct {
@@ -59,6 +75,7 @@ func New(h *host.Host) *Renderer {
 		host:     h,
 		inputs:   map[string]*string{},
 		navMenus: map[string]*navMenuState{},
+		scrolls:  map[string]*scrollFollowState{},
 	}
 }
 
@@ -71,6 +88,7 @@ func NewPage(h *host.Host, pageID string) *Renderer {
 		pageID:   pageID,
 		inputs:   map[string]*string{},
 		navMenus: map[string]*navMenuState{},
+		scrolls:  map[string]*scrollFollowState{},
 	}
 }
 
@@ -84,7 +102,20 @@ func NewStatic(tree uidesc.DescNode) *Renderer {
 		staticTree: &tree,
 		inputs:     map[string]*string{},
 		navMenus:   map[string]*navMenuState{},
+		scrolls:    map[string]*scrollFollowState{},
 	}
+}
+
+func (r *Renderer) scrollState(key string) *scrollFollowState {
+	if r.scrolls == nil {
+		r.scrolls = map[string]*scrollFollowState{}
+	}
+	st, ok := r.scrolls[key]
+	if !ok {
+		st = &scrollFollowState{}
+		r.scrolls[key] = st
+	}
+	return st
 }
 
 func (r *Renderer) navMenu(group string) *navMenuState {
@@ -363,6 +394,71 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 		})
 	case uidesc.TypeScroll:
 		el := r.applyStyle(ui.Scroll(cc), node, bc)
+		// followEnd pins the scroll container to its latest content until the
+		// user scrolls away, and follows again once they scroll back down.
+		// followEndKey optionally identifies the viewed content (for example
+		// the active session); changing it resets following to the end.
+		if followEnd, _ := node.Props["followEnd"].(bool); followEnd {
+			st := r.scrollState(key)
+			followKey := r.scrollFollowKey(node, bc)
+			observedY := st.view.Y
+			atBottom := observedY >= st.view.MaxY-0.5
+			// Growth of the content or a parent layout change leaves the
+			// offset where it was, while the user scrolling up lowers it.
+			// Comparing the offset tells the two apart.
+			offsetDidNotDecrease := !st.hasLastY || observedY >= st.lastY-0.5
+			verifying := st.pendingVerify
+			st.pendingVerify = false
+			forced := false
+			switch {
+			case !st.hasKey || followKey != st.key:
+				// First render or a new view identity (for example another
+				// session): start at the latest content regardless of where
+				// the previous identity was scrolled.
+				st.key, st.hasKey = followKey, true
+				st.following = true
+				st.signature, st.hasSignature = r.followScrollSignature(c, node, bc, path), true
+				st.view.Y = math.MaxFloat32
+				forced = true
+			case st.following && atBottom:
+				// At the end: follow content changes by forcing the offset
+				// past the content so layout clamps it to the real end.
+				// Leaving the offset alone while nothing changed avoids
+				// requesting a frame every time.
+				sig := r.followScrollSignature(c, node, bc, path)
+				if st.hasSignature && sig != st.signature {
+					st.view.Y = math.MaxFloat32
+					forced = true
+				}
+				st.signature, st.hasSignature = sig, true
+			case st.following && offsetDidNotDecrease:
+				// The end moved away without the user scrolling up (the
+				// viewport shrank, as when the composer grew): stay pinned.
+				st.signature, st.hasSignature = r.followScrollSignature(c, node, bc, path), true
+				st.view.Y = math.MaxFloat32
+				forced = true
+			case st.following:
+				// The user scrolled up: leave the offset and wait until
+				// they scroll back to the end to follow again.
+				st.following = false
+				st.hasSignature = false
+			case atBottom:
+				// The user scrolled back down to the latest content.
+				st.following = true
+				st.signature, st.hasSignature = r.followScrollSignature(c, node, bc, path), true
+			default:
+				st.hasSignature = false
+			}
+			// A forced offset makes MyGo request the next frame itself.
+			// Otherwise verify the layout once, so a parent layout change
+			// outside this subtree is noticed after layout.
+			if !verifying && !forced && st.following && c != nil {
+				c.AnimationFrame()
+				st.pendingVerify = true
+			}
+			st.lastY, st.hasLastY = observedY, true
+			el = el.TrackScroll(&st.view)
+		}
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
@@ -1196,6 +1292,80 @@ func stringify(v any) string {
 		return s
 	}
 	return fmt.Sprint(v)
+}
+
+func (r *Renderer) scrollFollowKey(node uidesc.DescNode, bc bindContext) string {
+	if expr, ok := node.Bind["followEndKey"]; ok {
+		if v, ok := r.resolveBinding(expr, bc); ok {
+			return stringify(v)
+		}
+		return ""
+	}
+	return propString(node.Props, "followEndKey")
+}
+
+func (r *Renderer) followScrollSignature(c *ui.Context, node uidesc.DescNode, bc bindContext, path string) uint64 {
+	h := fnv.New64a()
+	if c != nil {
+		w, height := c.Size()
+		fmt.Fprintf(h, "size:%gx%g;", w, height)
+	}
+	r.writeSignature(h, node, bc, path)
+	return h.Sum64()
+}
+
+func (r *Renderer) writeSignature(h hash.Hash64, node uidesc.DescNode, bc bindContext, path string) {
+	fmt.Fprintf(h, "%s|%s|%s;", path, node.Type, node.ID)
+	props := r.resolvedProps(node, bc)
+	keys := make([]string, 0, len(props))
+	for key := range props {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		fmt.Fprintf(h, "%s=", key)
+		writeSignatureValue(h, props[key])
+		_, _ = h.Write([]byte{0})
+	}
+	for _, key := range []string{"text", "value", "items"} {
+		if _, ok := node.Bind[key]; !ok {
+			continue
+		}
+		fmt.Fprintf(h, "%s:", key)
+		if key == "items" {
+			fmt.Fprintf(h, "%d", len(r.itemsValue(node, bc)))
+		} else if v, ok := r.resolveBinding(node.Bind[key], bc); ok {
+			writeSignatureValue(h, v)
+		} else {
+			_, _ = h.Write([]byte("<missing>"))
+		}
+		_, _ = h.Write([]byte{0})
+	}
+	if node.Type == uidesc.TypeShow {
+		shown := r.truthyBinding(node, "when", "when", bc)
+		fmt.Fprintf(h, "when:%t;", shown)
+		if !shown {
+			return
+		}
+	}
+	if node.Type == uidesc.TypeFor {
+		items := r.itemsValue(node, bc)
+		for i, item := range items {
+			childBC := bindContext{item: item, hasItem: true, index: i}
+			childPath := fmt.Sprintf("%s[%d]", path, i)
+			for j, child := range node.Children {
+				r.writeSignature(h, child, childBC, fmt.Sprintf("%s/%s[%d]", childPath, child.Type, j))
+			}
+		}
+		return
+	}
+	for i, child := range node.Children {
+		r.writeSignature(h, child, bc, fmt.Sprintf("%s/%s[%d]", path, child.Type, i))
+	}
+}
+
+func writeSignatureValue(h hash.Hash64, v any) {
+	fmt.Fprintf(h, "%T:%v", v, v)
 }
 
 func nodeKey(node uidesc.DescNode, path string) string {

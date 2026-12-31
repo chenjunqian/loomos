@@ -25,7 +25,7 @@ args = sys.argv[1:]
 for i, arg in enumerate(args):
     if arg == "--session" and i + 1 < len(args):
         session_path = args[i + 1]
-state = {"running": False, "thinking": "medium", "model": {"id": "pi-model", "provider": "test", "name": "Pi Model"}}
+state = {"running": False, "thinking": "medium", "name": "Pi session", "model": {"id": "pi-model", "provider": "test", "name": "Pi Model"}}
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -75,11 +75,14 @@ for raw in sys.stdin:
             "followUpMode": "one-at-a-time",
             "sessionFile": session_path,
             "sessionId": "pi-sess",
-            "sessionName": "Pi session",
+            "sessionName": state.get("name", "Pi session"),
             "autoCompactionEnabled": True,
         })
     elif typ == "get_available_models":
-        respond(mid, "get_available_models", {"models": [state["model"]]})
+        respond(mid, "get_available_models", {"models": [
+            state["model"],
+            {"id": "other", "provider": "test", "name": "Other Model"},
+        ]})
     elif typ == "get_available_thinking_levels":
         respond(mid, "get_available_thinking_levels", {"levels": ["off", "low", "medium", "high"]})
     elif typ == "get_commands":
@@ -88,17 +91,22 @@ for raw in sys.stdin:
         ]})
     elif typ == "prompt":
         state["running"] = True
+        message = msg.get("message", "")
         respond(mid, "prompt", {"disposition": "started"})
         send({"type": "agent_start"})
-        emit_assistant_text(1, "Pi says hi")
-        send({"type": "tool_execution_start", "toolCallId": "call-1", "toolName": "read", "args": {"path": "a.go"}})
-        send({"type": "tool_execution_update", "toolCallId": "call-1", "toolName": "read",
-              "partialResult": {"content": [{"type": "text", "text": "partial"}]}})
-        send({"type": "tool_execution_end", "toolCallId": "call-1", "toolName": "read",
-              "result": {"content": [{"type": "text", "text": "file contents"}]}, "isError": False})
-        send({"type": "extension_ui_request", "id": "ui-1", "method": "select",
-              "title": "Allow shell?", "options": ["Allow", "Block"]})
-        send({"type": "queue_update", "steering": ["keep going"], "followUp": []})
+        if message.startswith("/fix-tests"):
+            emit_assistant_text(1, "extension handled: " + message)
+            finish_turn()
+        else:
+            emit_assistant_text(1, "Pi says hi")
+            send({"type": "tool_execution_start", "toolCallId": "call-1", "toolName": "read", "args": {"path": "a.go"}})
+            send({"type": "tool_execution_update", "toolCallId": "call-1", "toolName": "read",
+                  "partialResult": {"content": [{"type": "text", "text": "partial"}]}})
+            send({"type": "tool_execution_end", "toolCallId": "call-1", "toolName": "read",
+                  "result": {"content": [{"type": "text", "text": "file contents"}]}, "isError": False})
+            send({"type": "extension_ui_request", "id": "ui-1", "method": "select",
+                  "title": "Allow shell?", "options": ["Allow", "Block"]})
+            send({"type": "queue_update", "steering": ["keep going"], "followUp": []})
     elif typ == "extension_ui_response":
         send({"type": "agent_start"})
         emit_assistant_text(2, "allowed")
@@ -114,7 +122,21 @@ for raw in sys.stdin:
     elif typ == "set_steering_mode" or typ == "set_follow_up_mode" or typ == "set_auto_compaction" or typ == "set_auto_retry":
         respond(mid, typ)
     elif typ == "compact":
-        respond(mid, "compact", {"summary": "compacted", "tokensBefore": 1000, "estimatedTokensAfter": 200})
+        summary = msg.get("customInstructions") or "compacted"
+        respond(mid, "compact", {"summary": summary, "tokensBefore": 1000, "estimatedTokensAfter": 200})
+    elif typ == "set_session_name":
+        state["name"] = msg.get("name", "")
+        respond(mid, "set_session_name")
+    elif typ == "get_fork_messages":
+        respond(mid, "get_fork_messages", {"messages": [{"entryId": "e1", "text": "first prompt"}]})
+    elif typ == "fork":
+        respond(mid, "fork", {"text": "first prompt", "cancelled": False})
+    elif typ == "clone":
+        respond(mid, "clone", {"cancelled": False})
+    elif typ == "export_html":
+        respond(mid, "export_html", {"path": msg.get("outputPath", "export.html")})
+    elif typ == "get_last_assistant_text":
+        respond(mid, "get_last_assistant_text", {"text": "Pi says hi"})
     elif typ == "get_session_stats":
         respond(mid, "get_session_stats", {
             "sessionFile": session_path, "sessionId": "pi-sess",
@@ -306,6 +328,315 @@ func TestCorePiAdapterRPCProtocol(t *testing.T) {
 	if _, ok := h.AgentAdapterByID("pi"); ok {
 		t.Fatal("pi adapter still registered after unload")
 	}
+}
+
+func TestPiSlashCommandsIntegration(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-pi.py")
+	if err := os.WriteFile(script, []byte(fakePiRPC), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOOMOS_PI_COMMAND", script)
+	t.Setenv("LOOMOS_HOME", dir)
+
+	l, h := newTestLoader(t)
+	h.SetStateRoot(dir)
+	for _, name := range []string{"agent", "adapter-pi"} {
+		if _, err := l.LoadDir(filepath.Join(pluginDir(t), name)); err != nil {
+			t.Fatalf("LoadDir(%s) = %v", name, err)
+		}
+	}
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	defer rt.Close()
+	session, err := rt.NewSession("Pi slash", dir, "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "options.refresh", nil); err != nil {
+		t.Fatalf("options.refresh: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		raw, _ := h.SignalValue("agent.slash_commands")
+		list, _ := raw.([]any)
+		hasModel, hasExt := false, false
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			switch m["trigger"] {
+			case "/model":
+				hasModel = true
+			case "/fix-tests":
+				hasExt = true
+			}
+		}
+		return hasModel && hasExt
+	}, "pi slash commands discovery")
+	raw, _ := h.SignalValue("agent.slash_commands")
+	list, _ := raw.([]any)
+	triggers := map[string]bool{}
+	for _, item := range list {
+		m, _ := item.(map[string]any)
+		if tr, _ := m["trigger"].(string); tr != "" {
+			triggers[tr] = true
+		}
+	}
+	for _, want := range []string{"/model", "/thinking", "/export", "/copy", "/name", "/session", "/fork", "/clone", "/new", "/compact", "/resume", "/fix-tests"} {
+		if !triggers[want] {
+			t.Fatalf("slash commands missing %s: %#v", want, triggers)
+		}
+	}
+	for _, hidden := range []string{"/settings", "/tree", "/scoped-models", "/import", "/share", "/bug", "/changelog", "/hotkeys", "/trust", "/login", "/logout", "/reload", "/quit"} {
+		if triggers[hidden] {
+			t.Fatalf("unsupported pi builtin %s should not be shown: %#v", hidden, triggers)
+		}
+	}
+
+	runSlash := func(text string) {
+		t.Helper()
+		if err := h.SetSignalValue("agent.draft", text); err != nil {
+			t.Fatalf("set draft %q: %v", text, err)
+		}
+		if _, err := h.ExecCommand(context.Background(), "agent.send", nil); err != nil {
+			t.Fatalf("agent.send %q: %v", text, err)
+		}
+	}
+	optionValue := func(id string) string {
+		raw, _ := h.SignalValue("agent.options")
+		list, _ := raw.([]any)
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			if m["id"] == id {
+				v, _ := m["value"].(string)
+				return v
+			}
+		}
+		return ""
+	}
+
+	waitFor(t, 5*time.Second, func() bool {
+		raw, _ := h.SignalValue("agent.options")
+		list, _ := raw.([]any)
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			if m["id"] == "model" {
+				choices, _ := m["choices"].([]any)
+				for _, c := range choices {
+					if c == "test/other" {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}, "pi available models loaded")
+
+	runSlash("/model test/other")
+	waitFor(t, 5*time.Second, func() bool { return optionValue("model") == "test/other" }, "/model direct select")
+
+	runSlash("/thinking high")
+	waitFor(t, 5*time.Second, func() bool { return optionValue("thinking") == "high" }, "/thinking direct select")
+
+	runSlash("/name Custom Name")
+	waitFor(t, 5*time.Second, func() bool {
+		for _, rec := range rt.ListSessions() {
+			if rec.ID == session.ID && rec.Title == "Custom Name" {
+				return true
+			}
+		}
+		return false
+	}, "/name rename active session")
+
+	runSlash("/compact focus on tests")
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "ext" && m["ext_type"] == "ext.pi.compact" && strings.Contains(fmt.Sprint(m["ext_detail"]), "focus on tests") {
+				return true
+			}
+		}
+		return false
+	}, "/compact custom instructions")
+
+	// /copy copies the last assistant message.
+	if _, err := rt.SendPrompt(context.Background(), session.ID, "hello", nil); err != nil {
+		t.Fatalf("SendPrompt: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		v, _ := h.SignalValue("agent.interactions")
+		list, _ := v.([]any)
+		return len(list) == 1
+	}, "pi interaction")
+	if _, err := h.ExecCommand(context.Background(), "interaction.reply", []any{"ui-1", "Allow", session.ID}); err != nil {
+		t.Fatalf("interaction.reply: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		status, _ := h.SignalValue("agent.active.status")
+		return status == "idle"
+	}, "pi turn settled")
+	clipboard := ""
+	h.SetClipboardWriter(func(text string) error {
+		clipboard = text
+		return nil
+	})
+	runSlash("/copy")
+	waitFor(t, 5*time.Second, func() bool {
+		return strings.Contains(clipboard, "allowed") || strings.Contains(clipboard, "Pi says hi")
+	}, "/copy clipboard")
+	if clipboard == "" {
+		t.Fatal("clipboard empty after /copy")
+	}
+
+	runSlash("/clear")
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		return len(list) == 0
+	}, "/clear transcript")
+
+	runSlash("/session")
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "ext" && m["ext_type"] == "ext.pi.command" && fmt.Sprint(m["ext_title"]) == "Session Info" {
+				return strings.Contains(fmt.Sprint(m["ext_detail"]), "ID: "+session.ID)
+			}
+		}
+		return false
+	}, "/session info output")
+
+	htmlPath := filepath.Join(dir, "export.html")
+	runSlash("/export \"" + htmlPath + "\"")
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "ext" && m["ext_type"] == "ext.pi.export_html" && fmt.Sprint(m["ext_detail"]) == htmlPath {
+				return true
+			}
+		}
+		return false
+	}, "/export html")
+	// Selecting the slash entry and pressing Enter should execute /export.
+	if err := h.SetSignalValue("agent.draft", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "agent.slash_insert", []any{"/export"}); err != nil {
+		t.Fatalf("slash_insert /export: %v", err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "agent.send", nil); err != nil {
+		t.Fatalf("agent.send selected /export: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "ext" && m["ext_type"] == "ext.pi.export_html" && fmt.Sprint(m["ext_detail"]) == filepath.Join(dir, "export.html") {
+				return true
+			}
+		}
+		return false
+	}, "selected /export via chip")
+
+	jsonlPath := filepath.Join(dir, "export.jsonl")
+	runSlash("/export " + jsonlPath)
+	waitFor(t, 5*time.Second, func() bool {
+		_, err := os.Stat(jsonlPath)
+		return err == nil
+	}, "/export jsonl")
+
+	runSlash("/fork")
+	waitFor(t, 5*time.Second, func() bool {
+		open, _ := h.SignalValue("agent.command_menu_open")
+		kind, _ := h.SignalValue("agent.command_menu_kind")
+		items, _ := h.SignalValue("agent.command_menu_items")
+		list, _ := items.([]any)
+		return open == true && kind == "fork" && len(list) == 1
+	}, "/fork menu")
+	if _, err := h.ExecCommand(context.Background(), "agent.command_menu_select", []any{"fork", "e1", "e1"}); err != nil {
+		t.Fatalf("fork select: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "ext" && m["ext_type"] == "ext.pi.fork" {
+				return true
+			}
+		}
+		return false
+	}, "/fork rpc")
+
+	runSlash("/clone")
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "ext" && m["ext_type"] == "ext.pi.clone" {
+				return true
+			}
+		}
+		return false
+	}, "/clone rpc")
+
+	// Extension commands still flow to pi prompt with arguments.
+	runSlash("/fix-tests extra")
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "text" && strings.Contains(fmt.Sprint(m["text"]), "extension handled: /fix-tests extra") {
+				return true
+			}
+		}
+		return false
+	}, "pi extension command prompt")
+	waitFor(t, 5*time.Second, func() bool {
+		tl, _ := h.SignalValue("agent.timeline")
+		list, _ := tl.([]any)
+		for _, raw := range list {
+			m, _ := raw.(map[string]any)
+			if m["kind"] == "text" {
+				text := fmt.Sprint(m["text"])
+				if strings.Contains(text, "Pi says hi") || strings.Contains(text, "allowed") {
+					return false
+				}
+			}
+		}
+		return true
+	}, "cleared history did not return after new message")
+
+	// /resume lists sessions and switches to the selected one.
+	recB, err := rt.NewSession("Second", dir, "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SwitchSession(session.ID); err != nil {
+		t.Fatal(err)
+	}
+	runSlash("/resume")
+	waitFor(t, 5*time.Second, func() bool {
+		open, _ := h.SignalValue("agent.command_menu_open")
+		kind, _ := h.SignalValue("agent.command_menu_kind")
+		items, _ := h.SignalValue("agent.command_menu_items")
+		list, _ := items.([]any)
+		return open == true && kind == "resume" && len(list) >= 2
+	}, "/resume menu")
+	if _, err := h.ExecCommand(context.Background(), "agent.command_menu_select", []any{"resume", recB.ID, ""}); err != nil {
+		t.Fatalf("resume select: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return rt.ActiveSessionID() == recB.ID }, "/resume switch")
 }
 
 func TestPiAdapterHiddenWhenPiMissing(t *testing.T) {

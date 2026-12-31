@@ -158,9 +158,10 @@ func (r *Runtime) flushSession(sessionID string) {
 		queueRows := projectQueue(queue)
 		r.host.SetSignalValueIfExists("agent.queue", queueRows)
 		r.host.SetSignalValueIfExists("agent.has_queue", len(queueRows) > 0)
-		if len(slashCommands) > 0 {
-			r.host.SetSignalValueIfExists("agent.slash_commands", slashCommands)
+		if len(slashCommands) == 0 {
+			slashCommands = defaultSlashCommands()
 		}
+		r.host.SetSignalValueIfExists("agent.slash_commands", slashCommands)
 		r.host.SetSignalValueIfExists("agent.messages", r.legacyMessages(st))
 		r.host.SetSignalValueIfExists("agent.empty", len(timeline) == 0)
 	}

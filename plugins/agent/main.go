@@ -74,6 +74,11 @@ func Init(api pluginapi.HostAPI) error {
 	draftPlaceholder, _, _ := api.Signal("agent.draft_placeholder", defaultDraftPlaceholder)
 	interactionText, _, _ := api.Signal("agent.interaction_text", "")
 	attachments, _, _ := api.Signal("agent.attachments", []any{})
+	commandMenuOpen, _, _ := api.Signal("agent.command_menu_open", false)
+	commandMenuKind, _, _ := api.Signal("agent.command_menu_kind", "")
+	commandMenuTitle, _, _ := api.Signal("agent.command_menu_title", "")
+	commandMenuQuery, _, _ := api.Signal("agent.command_menu_query", "")
+	commandMenuItems, _, _ := api.Signal("agent.command_menu_items", []any{})
 
 	clearSelectedCommand := func() {
 		selectedCommand.Set("")
@@ -81,7 +86,14 @@ func Init(api pluginapi.HostAPI) error {
 		draftPlaceholder.Set(defaultDraftPlaceholder)
 	}
 
-	clearTranscript := func() {
+	clearTranscript := func(ctx context.Context) error {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if _, err := api.ExecCommand(ctx, "session.clear", nil); err != nil && !strings.Contains(err.Error(), "not registered") {
+			status.Set("Clear failed: " + err.Error())
+			return err
+		}
 		messages.Set([]any{})
 		if timeline != nil {
 			timeline.Set([]any{})
@@ -92,6 +104,294 @@ func Init(api pluginapi.HostAPI) error {
 		attachments.Set([]any{})
 		empty.Set(true)
 		status.Set("Plugin agent ready")
+		return nil
+	}
+
+	forkPending := false
+
+	closeCommandMenu := func() {
+		forkPending = false
+		commandMenuOpen.Set(false)
+		commandMenuKind.Set("")
+		commandMenuTitle.Set("")
+		commandMenuQuery.Set("")
+		commandMenuItems.Set([]any{})
+	}
+
+	openCommandMenu := func(kind, title string, items []any) {
+		menuOpen.Set(false)
+		modelMenuOpen.Set(false)
+		modelSubmenu.Set("")
+		modelSearch.Set("")
+		commandMenuKind.Set(kind)
+		commandMenuTitle.Set(title)
+		commandMenuQuery.Set("")
+		commandMenuItems.Set(items)
+		commandMenuOpen.Set(true)
+	}
+
+	showNotice := func(ctx context.Context, title, detail string) {
+		_, err := api.ExecCommand(ctx, "session.notice", []any{title, detail})
+		if err != nil && strings.Contains(err.Error(), "not registered") {
+			status.Set(title)
+		}
+	}
+
+	lookupSlashAction := func(ctx context.Context, trigger string) string {
+		raw, err := api.ExecCommand(ctx, "session.slash_commands", nil)
+		if err != nil {
+			return ""
+		}
+		list, _ := raw.([]any)
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			if t, _ := m["trigger"].(string); t == trigger {
+				action, _ := m["action"].(string)
+				return action
+			}
+		}
+		return ""
+	}
+
+	currentOptions := func(ctx context.Context) []any {
+		raw, err := api.ExecCommand(ctx, "session.options", nil)
+		if err != nil {
+			return nil
+		}
+		list, _ := raw.([]any)
+		return list
+	}
+
+	optionValues := func(options []any, optionID string) ([]string, []string, string) {
+		for _, raw := range options {
+			m, _ := raw.(map[string]any)
+			if m == nil {
+				continue
+			}
+			if id, _ := m["id"].(string); id != optionID {
+				continue
+			}
+			value, _ := m["value"].(string)
+			rawChoices, _ := m["choices"].([]any)
+			rawLabels, _ := m["choice_labels"].([]any)
+			choices := make([]string, 0, len(rawChoices))
+			for _, c := range rawChoices {
+				item, _ := c.(string)
+				choices = append(choices, item)
+			}
+			labels := make([]string, 0, len(rawLabels))
+			for _, c := range rawLabels {
+				item, _ := c.(string)
+				labels = append(labels, item)
+			}
+			return choices, labels, value
+		}
+		return nil, nil, ""
+	}
+
+	openModelMenu := func(ctx context.Context, submenu, search string) (any, error) {
+		if submenu == "" {
+			submenu = "model"
+		}
+		if submenu != "thinking" {
+			submenu = "model"
+		}
+		menuOpen.Set(false)
+		commandMenuOpen.Set(false)
+		modelSubmenu.Set(submenu)
+		modelSearch.Set(search)
+		modelMenuOpen.Set(true)
+		_, _ = api.ExecCommand(ctx, "options.refresh", nil)
+		return submenu, nil
+	}
+
+	applyOption := func(ctx context.Context, optID, value string) error {
+		modelMenuOpen.Set(false)
+		modelSubmenu.Set("")
+		modelSearch.Set("")
+		if _, err := api.ExecCommand(ctx, "session.set_option", []any{optID, value}); err != nil {
+			return err
+		}
+		_, _ = api.ExecCommand(ctx, "options.refresh", nil)
+		return nil
+	}
+
+	matchOptionChoice := func(choices []string, labels []string, query string) (string, string, bool) {
+		q := strings.ToLower(strings.TrimSpace(query))
+		if q == "" {
+			return "", "", false
+		}
+		for i, choice := range choices {
+			label := choice
+			if i < len(labels) && labels[i] != "" {
+				label = labels[i]
+			}
+			lowerChoice := strings.ToLower(choice)
+			short := lowerChoice
+			if idx := strings.LastIndex(lowerChoice, "/"); idx >= 0 && idx+1 < len(lowerChoice) {
+				short = lowerChoice[idx+1:]
+			}
+			if q == lowerChoice || q == short || q == strings.ToLower(label) {
+				return choice, label, true
+			}
+		}
+		return "", "", false
+	}
+
+	handleSlashCommand := func(ctx context.Context, trigger, cmdArgs string) (bool, error) {
+		trigger = strings.TrimSpace(trigger)
+		cmdArgs = strings.TrimSpace(cmdArgs)
+		action := lookupSlashAction(ctx, trigger)
+		clearInput := func() {
+			draft.Set("")
+			slashDismissedDraft.Set("")
+			clearSelectedCommand()
+		}
+		switch trigger {
+		case "/clear":
+			return true, clearTranscript(ctx)
+		case "/new":
+			clearInput()
+			attachments.Set([]any{})
+			_, err := api.ExecCommand(ctx, "session.new", nil)
+			return true, err
+		case "/compact":
+			clearInput()
+			var callArgs []any
+			if cmdArgs != "" {
+				callArgs = []any{map[string]any{"customInstructions": cmdArgs}}
+			}
+			_, err := api.ExecCommand(ctx, "session.compact", callArgs)
+			return true, err
+		}
+		switch action {
+		case "pi.model":
+			clearInput()
+			if cmdArgs == "" {
+				_, err := openModelMenu(ctx, "model", "")
+				return true, err
+			}
+			choices, labels, _ := optionValues(currentOptions(ctx), "model")
+			value, label, ok := matchOptionChoice(choices, labels, cmdArgs)
+			if ok {
+				if err := applyOption(ctx, "model", value); err != nil {
+					status.Set("Set model failed: " + err.Error())
+					return true, nil
+				}
+				if label == "" {
+					label = value
+				}
+				status.Set("Model: " + label)
+				return true, nil
+			}
+			_, err := openModelMenu(ctx, "model", cmdArgs)
+			return true, err
+		case "pi.thinking":
+			clearInput()
+			if cmdArgs == "" {
+				_, err := openModelMenu(ctx, "thinking", "")
+				return true, err
+			}
+			choices, labels, _ := optionValues(currentOptions(ctx), "thinking")
+			if len(choices) == 0 {
+				_, err := openModelMenu(ctx, "thinking", "")
+				return true, err
+			}
+			value, _, ok := matchOptionChoice(choices, labels, cmdArgs)
+			if !ok {
+				msg := fmt.Sprintf("Unknown thinking level %q. Available levels: %s.", cmdArgs, strings.Join(choices, ", "))
+				status.Set(msg)
+				showNotice(ctx, "Unknown thinking level", msg)
+				return true, nil
+			}
+			if err := applyOption(ctx, "thinking", value); err != nil {
+				status.Set("Set thinking level failed: " + err.Error())
+				return true, nil
+			}
+			status.Set("Thinking level: " + value)
+			return true, nil
+		case "pi.name":
+			clearInput()
+			if cmdArgs == "" {
+				raw, err := api.ExecCommand(ctx, "session.name", nil)
+				name := strings.TrimSpace(fmt.Sprint(raw))
+				if err != nil || name == "" || name == "<nil>" {
+					showNotice(ctx, "Session name", "Usage: /name <name>")
+				} else {
+					showNotice(ctx, "Session name", "Session name: "+name)
+				}
+				return true, nil
+			}
+			raw, err := api.ExecCommand(ctx, "session.name", []any{cmdArgs})
+			if err != nil {
+				showNotice(ctx, "Rename failed", err.Error())
+				return true, nil
+			}
+			showNotice(ctx, "Session name", "Session name set: "+strings.TrimSpace(fmt.Sprint(raw)))
+			return true, nil
+		case "pi.session":
+			clearInput()
+			raw, err := api.ExecCommand(ctx, "session.info", nil)
+			if err != nil {
+				showNotice(ctx, "Session info failed", err.Error())
+				return true, nil
+			}
+			m, _ := raw.(map[string]any)
+			showNotice(ctx, "Session Info", formatSessionInfo(m))
+			return true, nil
+		case "pi.copy":
+			clearInput()
+			if _, err := api.ExecCommand(ctx, "session.copy_last", nil); err != nil {
+				showNotice(ctx, "Copy failed", err.Error())
+				return true, nil
+			}
+			showNotice(ctx, "Copied", "Copied last agent message to clipboard")
+			return true, nil
+		case "pi.export":
+			clearInput()
+			outPath := parseCommandPathArg(cmdArgs)
+			_, err := api.ExecCommand(ctx, "session.control", []any{"export", map[string]any{"outputPath": outPath}})
+			if err != nil {
+				showNotice(ctx, "Export failed", err.Error())
+				return true, nil
+			}
+			return true, nil
+		case "pi.fork":
+			clearInput()
+			if _, err := api.ExecCommand(ctx, "session.control", []any{"get_fork_messages"}); err != nil {
+				showNotice(ctx, "Fork failed", err.Error())
+				return true, nil
+			}
+			forkPending = true
+			status.Set("Loading fork points...")
+			return true, nil
+		case "pi.clone":
+			clearInput()
+			if _, err := api.ExecCommand(ctx, "session.clone", nil); err != nil {
+				showNotice(ctx, "Clone failed", err.Error())
+				return true, nil
+			}
+			status.Set("Cloning session...")
+			return true, nil
+		case "pi.resume":
+			clearInput()
+			raw, err := api.ExecCommand(ctx, "session.list", nil)
+			if err != nil {
+				showNotice(ctx, "Resume failed", err.Error())
+				return true, nil
+			}
+			items, _ := raw.([]any)
+			if len(items) == 0 {
+				showNotice(ctx, "Resume", "No sessions to resume")
+				return true, nil
+			}
+			openCommandMenu("resume", "Resume session", items)
+			return true, nil
+		}
+		return false, nil
 	}
 
 	currentAttachments := func() []any {
@@ -142,27 +442,15 @@ func Init(api pluginapi.HostAPI) error {
 			status.Set("Type a message first")
 			return nil, nil
 		}
-		switch text {
-		case "/clear":
-			clearTranscript()
-			return nil, nil
-		case "/new":
-			draft.Set("")
-			slashDismissedDraft.Set("")
-			if !hasExplicitText {
-				clearSelectedCommand()
+		if trigger, cmdArgs, ok := splitSlashCommand(text); ok {
+			handled, err := handleSlashCommand(ctx, trigger, cmdArgs)
+			if handled {
+				if err != nil {
+					status.Set(err.Error())
+					return nil, err
+				}
+				return nil, nil
 			}
-			attachments.Set([]any{})
-			_, err := api.ExecCommand(ctx, "session.new", nil)
-			return nil, err
-		case "/compact":
-			draft.Set("")
-			slashDismissedDraft.Set("")
-			if !hasExplicitText {
-				clearSelectedCommand()
-			}
-			_, err := api.ExecCommand(ctx, "session.compact", nil)
-			return nil, err
 		}
 		text, meta := composePromptWithAttachments(text, attachmentsList)
 		draft.Set("")
@@ -217,8 +505,7 @@ func Init(api pluginapi.HostAPI) error {
 	})
 
 	api.Command("agent.clear", func(ctx context.Context, args []any) (any, error) {
-		clearTranscript()
-		return nil, nil
+		return nil, clearTranscript(ctx)
 	})
 
 	api.Command("agent.cancel", func(ctx context.Context, args []any) (any, error) {
@@ -383,6 +670,20 @@ func Init(api pluginapi.HostAPI) error {
 		return nil, nil
 	})
 
+	api.Command("agent.model_menu_open", func(ctx context.Context, args []any) (any, error) {
+		submenu := "model"
+		search := ""
+		if len(args) > 0 {
+			if s, ok := args[0].(string); ok && s != "" {
+				submenu = s
+			}
+		}
+		if len(args) > 1 {
+			search, _ = args[1].(string)
+		}
+		return openModelMenu(ctx, submenu, search)
+	})
+
 	api.Command("agent.model_submenu_toggle", func(ctx context.Context, args []any) (any, error) {
 		id := ""
 		if len(args) > 0 {
@@ -455,8 +756,7 @@ func Init(api pluginapi.HostAPI) error {
 		slashDismissedDraft.Set("")
 		switch trigger {
 		case "/clear":
-			clearTranscript()
-			return nil, nil
+			return nil, clearTranscript(ctx)
 		case "/new":
 			draft.Set("")
 			clearSelectedCommand()
@@ -475,6 +775,51 @@ func Init(api pluginapi.HostAPI) error {
 		draftPlaceholder.Set(commandDraftPlaceholder)
 		if cur, _ := draft.Get().(string); strings.HasPrefix(cur, "/") {
 			draft.Set("")
+		}
+		return nil, nil
+	})
+
+	api.Command("agent.command_menu_close", func(ctx context.Context, args []any) (any, error) {
+		closeCommandMenu()
+		return nil, nil
+	})
+
+	api.Command("agent.command_menu_select", func(ctx context.Context, args []any) (any, error) {
+		kind, id, entryID := "", "", ""
+		if len(args) > 0 {
+			kind, _ = args[0].(string)
+		}
+		if len(args) > 1 {
+			id, _ = args[1].(string)
+		}
+		if len(args) > 2 {
+			entryID, _ = args[2].(string)
+		}
+		closeCommandMenu()
+		switch kind {
+		case "resume":
+			if id == "" {
+				return nil, nil
+			}
+			if _, err := api.ExecCommand(ctx, "session.switch", []any{id}); err != nil {
+				showNotice(ctx, "Resume failed", err.Error())
+				return nil, err
+			}
+			status.Set("Resumed session")
+			return id, nil
+		case "fork":
+			if entryID == "" {
+				entryID = id
+			}
+			if entryID == "" {
+				return nil, nil
+			}
+			if _, err := api.ExecCommand(ctx, "session.fork", []any{entryID}); err != nil {
+				showNotice(ctx, "Fork failed", err.Error())
+				return nil, err
+			}
+			status.Set("Forking session...")
+			return entryID, nil
 		}
 		return nil, nil
 	})
@@ -527,6 +872,33 @@ func Init(api pluginapi.HostAPI) error {
 		return nil, err
 	})
 
+	api.On("session.fork_messages", func(payload any) {
+		if !forkPending {
+			return
+		}
+		forkPending = false
+		m, _ := payload.(map[string]any)
+		rawItems, _ := m["items"].([]any)
+		items := make([]any, 0, len(rawItems))
+		for _, raw := range rawItems {
+			item, _ := raw.(map[string]any)
+			if item == nil {
+				continue
+			}
+			cp := map[string]any{}
+			for k, v := range item {
+				cp[k] = v
+			}
+			cp["kind"] = "fork"
+			items = append(items, cp)
+		}
+		if len(items) == 0 {
+			status.Set("No messages to fork from")
+			return
+		}
+		openCommandMenu("fork", "Fork from message", items)
+	})
+
 	api.Page("agent", func(p pluginapi.PageContext) (uidesc.DescNode, error) {
 		return agentPage(), nil
 	})
@@ -554,6 +926,106 @@ func commandChipLabel(trigger string) string {
 	return trigger
 }
 
+func splitSlashCommand(text string) (string, string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") || len(trimmed) < 2 {
+		return "", "", false
+	}
+	idx := strings.IndexAny(trimmed, " \t\r\n")
+	if idx < 0 {
+		return trimmed, "", true
+	}
+	trigger := trimmed[:idx]
+	if trigger == "" || trigger == "/" {
+		return "", "", false
+	}
+	return trigger, strings.TrimSpace(trimmed[idx:]), true
+}
+
+func parseCommandPathArg(args string) string {
+	args = strings.TrimSpace(args)
+	if args == "" {
+		return ""
+	}
+	if args[0] == '"' || args[0] == '\'' {
+		quote := args[0]
+		if idx := strings.IndexByte(args[1:], quote); idx >= 0 {
+			return args[1 : 1+idx]
+		}
+		return strings.Trim(args, string(quote))
+	}
+	if idx := strings.IndexAny(args, " \t\r\n"); idx >= 0 {
+		return args[:idx]
+	}
+	return args
+}
+
+func formatSessionInfo(m map[string]any) string {
+	if m == nil {
+		return "No session information"
+	}
+	lines := make([]string, 0, 14)
+	if name := strings.TrimSpace(fmt.Sprint(m["name"])); name != "" && name != "<nil>" {
+		lines = append(lines, "Name: "+name)
+	}
+	file := strings.TrimSpace(fmt.Sprint(m["session_file"]))
+	if file == "" || file == "<nil>" {
+		file = "In-memory"
+	}
+	lines = append(lines, "File: "+file)
+	if id := strings.TrimSpace(fmt.Sprint(m["id"])); id != "" && id != "<nil>" {
+		lines = append(lines, "ID: "+id)
+	}
+	if model := strings.TrimSpace(fmt.Sprint(m["model"])); model != "" && model != "<nil>" && model != "default" {
+		line := "Model: " + model
+		if thinking := strings.TrimSpace(fmt.Sprint(m["thinking"])); thinking != "" && thinking != "<nil>" {
+			line += " · Thinking: " + thinking
+		}
+		lines = append(lines, line)
+	}
+	lines = append(lines, "")
+	lines = append(lines, "Messages")
+	lines = append(lines, "  Total: "+fmt.Sprint(m["total_messages"]))
+	lines = append(lines, "  User: "+fmt.Sprint(m["user_messages"]))
+	lines = append(lines, "  Assistant: "+fmt.Sprint(m["assistant_messages"]))
+	lines = append(lines, fmt.Sprintf("  Tools: %v calls, %v results", m["tool_calls"], m["tool_results"]))
+	lines = append(lines, "")
+	lines = append(lines, "Tokens")
+	lines = append(lines, "  Input: "+fmt.Sprint(m["input_tokens"]))
+	lines = append(lines, "  Cached: "+fmt.Sprint(m["cached_tokens"]))
+	lines = append(lines, "  Output: "+fmt.Sprint(m["output_tokens"]))
+	if metrics, ok := m["metrics"].(map[string]any); ok {
+		if cost, ok := metrics["cost_total"]; ok {
+			lines = append(lines, fmt.Sprintf("  Cost: $%.4f", toFloat(cost)))
+		}
+		if used, ok := metrics["context_used"]; ok {
+			line := fmt.Sprintf("  Context: %v", used)
+			if max, ok := metrics["context_max"]; ok {
+				line += fmt.Sprintf(" / %v", max)
+			}
+			if pct, ok := metrics["context_percent"]; ok {
+				line += fmt.Sprintf(" (%v%%)", pct)
+			}
+			lines = append(lines, line)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func toFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case float32:
+		return float64(n)
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	}
+	return 0
+}
+
 func defaultSlashCommands() []any {
 	return []any{
 		map[string]any{"trigger": "/clear", "label": "/clear", "description": "Clear the current transcript"},
@@ -577,7 +1049,8 @@ func agentPage() uidesc.DescNode {
 					{
 						Type:  uidesc.TypeScroll,
 						ID:    "agent-scroll",
-						Props: map[string]any{"flex": 1, "gap": 0, "padding": []int{12, 24}},
+						Props: map[string]any{"flex": 1, "gap": 0, "padding": []int{12, 24}, "followEnd": true},
+						Bind:  map[string]string{"followEndKey": "signal:agent.active.session"},
 						Children: []uidesc.DescNode{
 							{
 								Type:  uidesc.TypeColumn,
@@ -740,6 +1213,7 @@ func agentPage() uidesc.DescNode {
 								Props: map[string]any{"name": "chat.composer.commands", "gap": 0},
 								Children: []uidesc.DescNode{
 									slashMenu(),
+									commandMenu(),
 								},
 							},
 							{
@@ -1906,6 +2380,118 @@ func modelSelector() uidesc.DescNode {
 																				},
 																			},
 																		},
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func commandMenu() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeShow,
+		ID:   "agent-command-menu-show",
+		Bind: map[string]string{"when": "signal:agent.command_menu_open"},
+		Children: []uidesc.DescNode{
+			{
+				Type: uidesc.TypeColumn,
+				ID:   "agent-command-menu",
+				Props: map[string]any{
+					"overlay": true, "anchorKey": "agent-composer", "matchAnchorWidth": true,
+					"attachAt": "top-start", "attachSelf": "bottom-start", "margin": []int{0, 0, 8, 0},
+					"navGroup": "cmdmenu", "keepFocus": true,
+					"label": "Command options",
+					"bg":    agentPanelBg, "padding": 6, "gap": 4, "radius": 14,
+					"border": 1, "borderColor": agentBorder,
+				},
+				Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border", "navQuery": "signal:agent.command_menu_query"},
+				On: map[string]uidesc.CommandRef{
+					"dismiss": {Command: "agent.command_menu_close"},
+					"select":  {Command: "agent.command_menu_select", Args: []any{"item:kind", "item:id", "item:entry_id"}},
+				},
+				Children: []uidesc.DescNode{
+					{
+						Type:  uidesc.TypeText,
+						ID:    "agent-command-menu-title",
+						Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 10, "padding": []int{2, 4}},
+						Bind:  map[string]string{"text": "signal:agent.command_menu_title", "color": "signal:theme.muted"},
+					},
+					{
+						Type: uidesc.TypeTextInput,
+						ID:   "agent-command-menu-search",
+						Props: map[string]any{
+							"placeholder": "Search...", "label": "Command menu search",
+							"autoFocus": true,
+							"bg":        agentMainBg, "color": agentText, "fontSize": 12,
+							"padding": []int{3, 6}, "radius": 6,
+						},
+						Bind: map[string]string{
+							"value": "signal:agent.command_menu_query",
+							"bg":    "signal:theme.bg",
+							"color": "signal:theme.text",
+						},
+					},
+					{
+						Type:  uidesc.TypeScroll,
+						ID:    "agent-command-menu-scroll",
+						Props: map[string]any{"maxHeight": 260, "gap": 0, "keepFocus": true},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeColumn,
+								ID:    "agent-command-menu-list",
+								Props: map[string]any{"gap": 2},
+								Children: []uidesc.DescNode{
+									{
+										Type: uidesc.TypeFor,
+										ID:   "agent-command-menu-rows",
+										Bind: map[string]string{"items": "fuzzyfilter:signal:agent.command_menu_items,search_text,label,signal:agent.command_menu_query"},
+										Children: []uidesc.DescNode{
+											{
+												Type: uidesc.TypeButton,
+												ID:   "agent-command-menu-row",
+												Props: map[string]any{
+													"text": "", "plain": true, "keepFocus": true,
+													"hoverBg": agentMainBg, "activeBg": "#333d52",
+													"padding": []int{6, 10}, "radius": 8, "gap": 8,
+													"align": "center", "justify": "start",
+												},
+												On: map[string]uidesc.CommandRef{
+													"click": {Command: "agent.command_menu_select", Args: []any{"item:kind", "item:id", "item:entry_id"}},
+												},
+												Children: []uidesc.DescNode{
+													{
+														Type:  uidesc.TypeColumn,
+														ID:    "agent-command-menu-row-text",
+														Props: map[string]any{"gap": 1, "flex": 1, "minWidth": 0},
+														Children: []uidesc.DescNode{
+															{
+																Type:  uidesc.TypeText,
+																ID:    "agent-command-menu-row-label",
+																Props: map[string]any{"text": "", "color": agentText, "fontSize": 12, "singleLine": true, "minWidth": 0},
+																Bind:  map[string]string{"text": "item:label", "color": "signal:theme.text"},
+															},
+															{
+																Type: uidesc.TypeShow,
+																ID:   "agent-command-menu-row-desc-show",
+																Bind: map[string]string{"when": "item:description"},
+																Children: []uidesc.DescNode{
+																	{
+																		Type:  uidesc.TypeText,
+																		ID:    "agent-command-menu-row-desc",
+																		Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11, "singleLine": true, "minWidth": 0},
+																		Bind:  map[string]string{"text": "item:description", "color": "signal:theme.muted"},
 																	},
 																},
 															},

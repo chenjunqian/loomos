@@ -1731,6 +1731,49 @@ func (a *piAdapter) Control(ctx context.Context, sessionID string, action string
 			payload["outputPath"] = out
 		}
 		return nil, a.request(sess, "export_html", payload)
+	case "export":
+		out := firstString(args, "outputPath", "path")
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(out)), ".jsonl") {
+			sess.mu.Lock()
+			src := sess.path
+			cwd := sess.cwd
+			sess.mu.Unlock()
+			if strings.TrimSpace(src) == "" {
+				return nil, fmt.Errorf("pi: session file is not available")
+			}
+			out = strings.TrimSpace(out)
+			if !filepath.IsAbs(out) {
+				out = filepath.Join(cwd, out)
+			}
+			data, err := os.ReadFile(src)
+			if err != nil {
+				return nil, err
+			}
+			if dir := filepath.Dir(out); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return nil, err
+				}
+			}
+			tmp := out + ".tmp"
+			if err := os.WriteFile(tmp, data, 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(tmp, out); err != nil {
+				_ = os.Remove(tmp)
+				return nil, err
+			}
+			a.emitExt(sess, "ext.pi.export", map[string]any{
+				"title":  "Exported JSONL",
+				"detail": out,
+				"inline": true,
+			})
+			return nil, nil
+		}
+		payload := map[string]any{"type": "export_html"}
+		if out != "" {
+			payload["outputPath"] = out
+		}
+		return nil, a.request(sess, "export_html", payload)
 	case "clear_queue":
 		return nil, a.request(sess, "clear_queue", map[string]any{"type": "clear_queue"})
 	case "abort_retry":
@@ -2535,10 +2578,23 @@ func (a *piAdapter) handleResponse(sess *piSession, msg map[string]any) {
 	case "get_session_stats":
 		a.applyStats(sess, turnID, data)
 	case "fork":
-		a.emitExt(sess, "ext.pi.fork", withExtTitleDetail(data, "Session forked", ""))
+		if data != nil {
+			if text := firstString(data, "text", "selectedText"); text != "" {
+				a.emit(sess, pluginapi.AgentEvent{
+					Type:    "editor_text",
+					TurnID:  turnID,
+					Payload: map[string]any{"text": text},
+				})
+			}
+		}
+		payload := withExtTitleDetail(data, "Session forked", "")
+		payload["inline"] = true
+		a.emitExt(sess, "ext.pi.fork", payload)
 		a.request(sess, "get_state", map[string]any{"type": "get_state"})
 	case "clone":
-		a.emitExt(sess, "ext.pi.clone", withExtTitleDetail(data, "Session cloned", ""))
+		payload := withExtTitleDetail(data, "Session cloned", "")
+		payload["inline"] = true
+		a.emitExt(sess, "ext.pi.clone", payload)
 		a.request(sess, "get_state", map[string]any{"type": "get_state"})
 	case "compact":
 		title := "Context compacted"
@@ -2551,21 +2607,45 @@ func (a *piAdapter) handleResponse(sess *piSession, msg map[string]any) {
 			}
 			detail = stringValue(data["summary"])
 		}
-		a.emitExt(sess, "ext.pi.compact", withExtTitleDetail(data, title, detail))
+		payload := withExtTitleDetail(data, title, detail)
+		payload["inline"] = true
+		a.emitExt(sess, "ext.pi.compact", payload)
 	case "get_tree":
 		a.emit(sess, pluginapi.AgentEvent{
 			Type:    "session_tree",
 			TurnID:  turnID,
 			Payload: map[string]any{"tree": data},
 		})
-	case "get_fork_messages", "get_entries", "get_last_assistant_text":
+	case "get_fork_messages":
+		messages := []any{}
+		if data != nil {
+			if list, ok := data["messages"].([]any); ok {
+				messages = list
+			}
+		}
+		a.emit(sess, pluginapi.AgentEvent{
+			Type:    "fork_messages",
+			TurnID:  turnID,
+			Payload: map[string]any{"messages": messages},
+		})
+	case "get_entries", "get_last_assistant_text":
 		a.emitExt(sess, "ext.pi."+command, withHiddenFlag(data))
 	case "export_html":
 		detail := ""
 		if data != nil {
 			detail = firstString(data, "outputPath", "path")
 		}
-		a.emitExt(sess, "ext.pi.export_html", withExtTitleDetail(data, "Exported HTML", detail))
+		if detail != "" && !filepath.IsAbs(detail) {
+			sess.mu.Lock()
+			cwd := sess.cwd
+			sess.mu.Unlock()
+			if cwd != "" {
+				detail = filepath.Join(cwd, detail)
+			}
+		}
+		payload := withExtTitleDetail(data, "Exported HTML", detail)
+		payload["inline"] = true
+		a.emitExt(sess, "ext.pi.export_html", payload)
 	case "clear_queue":
 		a.emitExt(sess, "ext.pi.clear_queue", withHiddenFlag(data))
 		a.emit(sess, pluginapi.AgentEvent{
@@ -2718,12 +2798,56 @@ func (a *piAdapter) applyStats(sess *piSession, turnID string, data map[string]a
 	a.emit(sess, pluginapi.AgentEvent{Type: "metrics", TurnID: turnID, Payload: payload})
 }
 
+// piBuiltinSlashCommands lists the Pi built-in slash commands whose behavior
+// is exposed by the Pi RPC protocol and can therefore be implemented by loomos.
+// Interactive-only built-ins without an RPC equivalent are intentionally
+// omitted so loomos never advertises unsupported commands.
+func piBuiltinSlashCommands() []any {
+	specs := []struct {
+		name   string
+		desc   string
+		hint   string
+		action string
+	}{
+		{"model", "Select model (opens selector UI)", "<provider/model>", "pi.model"},
+		{"thinking", "Set thinking level", "<level>", "pi.thinking"},
+		{"export", "Export session (HTML default, or specify path: .html/.jsonl)", "", "pi.export"},
+		{"copy", "Copy last agent message to clipboard", "", "pi.copy"},
+		{"name", "Set session display name", "[name]", "pi.name"},
+		{"session", "Show session info and stats", "", "pi.session"},
+		{"fork", "Create a new fork from a previous user message", "", "pi.fork"},
+		{"clone", "Duplicate the current session at the current position", "", "pi.clone"},
+		{"new", "Start a new session", "", "session.new"},
+		{"compact", "Manually compact the session context", "[instructions]", "session.compact"},
+		{"resume", "Resume another session", "", "pi.resume"},
+	}
+	out := make([]any, 0, len(specs))
+	for _, spec := range specs {
+		desc := spec.desc
+		if spec.hint != "" {
+			desc += " " + spec.hint
+		}
+		out = append(out, map[string]any{
+			"trigger":       "/" + spec.name,
+			"name":          spec.name,
+			"search_name":   spec.name,
+			"label":         "/" + spec.name,
+			"description":   desc,
+			"argument_hint": spec.hint,
+			"source":        "builtin",
+			"source_info":   map[string]any{"source": "builtin", "path": "builtin:" + spec.name},
+			"action":        spec.action,
+		})
+	}
+	return out
+}
+
 func commandsFromData(data map[string]any) []any {
+	out := piBuiltinSlashCommands()
 	if data == nil {
-		return []any{}
+		return out
 	}
 	list, _ := data["commands"].([]any)
-	out := make([]any, 0, len(list))
 	for _, raw := range list {
 		m, ok := raw.(map[string]any)
 		if !ok {
@@ -2738,14 +2862,23 @@ func commandsFromData(data map[string]any) []any {
 			trigger = "/" + trigger
 		}
 		searchName := strings.TrimPrefix(name, "skill:")
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"trigger":     trigger,
 			"name":        name,
 			"search_name": searchName,
 			"label":       trigger,
 			"description": firstString(m, "description"),
 			"source":      firstString(m, "source", "source_type"),
-		})
+		}
+		if hint := firstString(m, "argumentHint", "argument_hint"); hint != "" {
+			entry["argument_hint"] = hint
+		}
+		if info, ok := m["sourceInfo"].(map[string]any); ok {
+			entry["source_info"] = info
+		} else if info, ok := m["source_info"].(map[string]any); ok {
+			entry["source_info"] = info
+		}
+		out = append(out, entry)
 	}
 	return out
 }

@@ -246,6 +246,14 @@ func (r *Runtime) registerCommands() {
 		{"session.set_option", r.cmdSetOption},
 		{"session.delete", r.cmdDeleteSession},
 		{"session.rename", r.cmdRenameSession},
+		{"session.name", r.cmdSessionName},
+		{"session.info", r.cmdSessionInfo},
+		{"session.options", r.cmdSessionOptions},
+		{"session.list", r.cmdSessionList},
+		{"session.copy_last", r.cmdSessionCopyLast},
+		{"session.notice", r.cmdSessionNotice},
+		{"session.clear", r.cmdClearSession},
+		{"session.slash_commands", r.cmdSlashCommands},
 		{"session.archive", r.cmdArchiveSession},
 		{"session.copy_id", r.cmdCopySessionID},
 		{"session.search", r.cmdSearch},
@@ -2584,10 +2592,275 @@ func (r *Runtime) cmdRenameSession(ctx context.Context, args []any) (any, error)
 	}
 	id, _ := args[0].(string)
 	title, _ := args[1].(string)
+	if strings.TrimSpace(id) == "" {
+		st, err := r.activeSession()
+		if err != nil {
+			return nil, err
+		}
+		id = st.rec.ID
+	}
 	if err := r.RenameSession(id, title); err != nil {
 		return nil, err
 	}
 	return strings.TrimSpace(title), nil
+}
+
+func (r *Runtime) cmdSessionName(ctx context.Context, args []any) (any, error) {
+	st, err := r.activeSession()
+	if err != nil {
+		return nil, err
+	}
+	st.mu.Lock()
+	id := st.rec.ID
+	current := st.rec.Title
+	st.mu.Unlock()
+	if len(args) == 0 {
+		return current, nil
+	}
+	name, _ := args[0].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return current, nil
+	}
+	if err := r.RenameSession(id, name); err != nil {
+		return nil, err
+	}
+	return name, nil
+}
+
+func (r *Runtime) cmdSessionInfo(ctx context.Context, args []any) (any, error) {
+	sessionID := ""
+	if len(args) > 0 {
+		sessionID, _ = args[0].(string)
+	}
+	st, err := r.sessionOrActive(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	st.mu.Lock()
+	rec := cloneRecord(st.rec)
+	status := st.status
+	options := optionMap(st.options)
+	blocks := append([]*block(nil), st.blocks...)
+	metrics := cloneMap(st.metrics)
+	st.mu.Unlock()
+	var userMessages, assistantMessages, toolCalls, toolResults int
+	for _, b := range blocks {
+		switch b.kind {
+		case "text":
+			if b.role == "user" {
+				userMessages++
+			} else if b.role == "" || b.role == "assistant" || b.role == "agent" {
+				assistantMessages++
+			}
+		case "tool_call":
+			toolCalls++
+			if b.toolStatus == "done" || b.toolStatus == "error" {
+				toolResults++
+			}
+		}
+	}
+	sessionFile := ""
+	if rec.BackendRef != nil {
+		sessionFile, _ = rec.BackendRef["session_path"].(string)
+	}
+	return map[string]any{
+		"id":                 rec.ID,
+		"title":              rec.Title,
+		"name":               rec.Title,
+		"status":             status,
+		"adapter_id":         rec.AdapterID,
+		"workspace":          rec.Workspace,
+		"cwd":                rec.CWD,
+		"session_file":       sessionFile,
+		"model":              options["model"],
+		"thinking":           options["thinking"],
+		"total_messages":     userMessages + assistantMessages + toolCalls,
+		"user_messages":      userMessages,
+		"assistant_messages": assistantMessages,
+		"tool_calls":         toolCalls,
+		"tool_results":       toolResults,
+		"turns":              rec.MetricsTotal.Turns,
+		"input_tokens":       rec.MetricsTotal.InputTokens,
+		"output_tokens":      rec.MetricsTotal.OutputTokens,
+		"cached_tokens":      rec.MetricsTotal.CachedTokens,
+		"metrics":            metrics,
+	}, nil
+}
+
+func (r *Runtime) cmdSessionOptions(ctx context.Context, args []any) (any, error) {
+	st, err := r.sessionOrActive("")
+	if err != nil {
+		return []any{}, nil
+	}
+	st.mu.Lock()
+	options := append([]pluginapi.AgentOption(nil), st.options...)
+	st.mu.Unlock()
+	out := make([]any, 0, len(options))
+	for _, o := range options {
+		choices := make([]any, len(o.Choices))
+		for i, c := range o.Choices {
+			choices[i] = c
+		}
+		labels := make([]any, len(o.ChoiceLabels))
+		for i, c := range o.ChoiceLabels {
+			labels[i] = c
+		}
+		out = append(out, map[string]any{
+			"id":            o.ID,
+			"label":         o.Label,
+			"value":         o.Value,
+			"choices":       choices,
+			"choice_labels": labels,
+			"category":      o.Category,
+		})
+	}
+	return out, nil
+}
+
+func (r *Runtime) cmdSessionList(ctx context.Context, args []any) (any, error) {
+	recs := r.ListSessions()
+	r.mu.Lock()
+	activeID := r.activeID
+	r.mu.Unlock()
+	out := make([]any, 0, len(recs))
+	for _, rec := range recs {
+		if sessionArchived(rec) {
+			continue
+		}
+		label := rec.Title
+		if strings.TrimSpace(label) == "" {
+			label = rec.ID
+		}
+		desc := rec.Workspace
+		if desc == "" {
+			desc = rec.CWD
+		}
+		if desc == "" {
+			desc = rec.AdapterID
+		}
+		selected := rec.ID == activeID
+		if selected {
+			label += " (current)"
+		}
+		out = append(out, map[string]any{
+			"kind":        "resume",
+			"id":          rec.ID,
+			"label":       label,
+			"description": desc,
+			"search_text": strings.ToLower(label + " " + desc + " " + rec.ID),
+			"selected":    selected,
+		})
+	}
+	return out, nil
+}
+
+func (r *Runtime) cmdSessionCopyLast(ctx context.Context, args []any) (any, error) {
+	st, err := r.activeSession()
+	if err != nil {
+		return nil, err
+	}
+	st.mu.Lock()
+	last := ""
+	for i := len(st.blocks) - 1; i >= 0; i-- {
+		b := st.blocks[i]
+		if b.kind != "text" || b.role == "user" {
+			continue
+		}
+		if text := b.fullText(); strings.TrimSpace(text) != "" {
+			last = text
+			break
+		}
+	}
+	sessionID := st.rec.ID
+	st.mu.Unlock()
+	if last == "" {
+		return nil, fmt.Errorf("No agent messages to copy yet.")
+	}
+	if r.host == nil {
+		return nil, fmt.Errorf("clipboard requires a host")
+	}
+	if err := r.host.WriteClipboard(last); err != nil {
+		return nil, err
+	}
+	_ = sessionID
+	return last, nil
+}
+
+func (r *Runtime) cmdClearSession(ctx context.Context, args []any) (any, error) {
+	sessionID := ""
+	if len(args) > 0 {
+		sessionID, _ = args[0].(string)
+	}
+	st, err := r.sessionOrActive(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.ensureLoaded(st); err != nil {
+		return nil, err
+	}
+	sid := st.rec.ID
+	st.mu.Lock()
+	st.blocks = nil
+	st.blockByID = map[string]*block{}
+	st.pending = nil
+	st.planSteps = nil
+	st.mu.Unlock()
+
+	if r.store != nil {
+		r.syncProviders()
+		clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := r.store.ClearEvents(clearCtx, sid)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+	}
+	r.flushSession(sid)
+	r.flushActiveMeta()
+	return nil, nil
+}
+
+func (r *Runtime) cmdSlashCommands(ctx context.Context, args []any) (any, error) {
+	st, err := r.sessionOrActive("")
+	if err != nil {
+		return defaultSlashCommands(), nil
+	}
+	st.mu.Lock()
+	commands := append([]any(nil), st.slashCommands...)
+	st.mu.Unlock()
+	if len(commands) == 0 {
+		return defaultSlashCommands(), nil
+	}
+	return commands, nil
+}
+
+func (r *Runtime) cmdSessionNotice(ctx context.Context, args []any) (any, error) {
+	st, err := r.activeSession()
+	if err != nil {
+		return nil, err
+	}
+	title, detail := "", ""
+	if len(args) > 0 {
+		title, _ = args[0].(string)
+	}
+	if len(args) > 1 {
+		detail, _ = args[1].(string)
+	}
+	if strings.TrimSpace(title) == "" {
+		title = "Command output"
+	}
+	blockID := r.nextID("notice_")
+	st.mu.Lock()
+	b := st.ensureBlockLocked("ext:"+blockID, "ext", blockID)
+	b.extType = "ext.pi.command"
+	b.payload = map[string]any{"title": title, "detail": detail, "inline": true}
+	b.inline = true
+	b.collapsed = false
+	sessionID := st.rec.ID
+	st.mu.Unlock()
+	r.flushSession(sessionID)
+	return nil, nil
 }
 
 func (r *Runtime) cmdArchiveSession(ctx context.Context, args []any) (any, error) {

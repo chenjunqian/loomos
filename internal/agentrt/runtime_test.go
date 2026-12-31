@@ -1175,6 +1175,119 @@ func TestHandoffAndWarmPoolEviction(t *testing.T) {
 	}
 }
 
+func TestClearSessionRemovesHistoryPersistently(t *testing.T) {
+	mock := &mockAdapter{}
+	var mu sync.Mutex
+	calls := 0
+	mock.onSend = func(sink pluginapi.AgentStreamSink, req pluginapi.AgentPromptRequest) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		reply := "old reply"
+		if n > 1 {
+			reply = "new reply"
+		}
+		sink.Emit([]pluginapi.AgentEvent{
+			{Type: "text", SessionID: req.SessionID, TurnID: req.TurnID, BlockID: fmt.Sprintf("reply-%d", n), Payload: map[string]any{
+				"role": "assistant", "text": reply, "done": true,
+			}},
+			{Type: "turn_done", SessionID: req.SessionID, TurnID: req.TurnID},
+		})
+	}
+	rt, h, store, _ := setupRuntime(t, mock, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	h.EnsureSignal("agent.empty", false)
+	h.EnsureSignal("agent.has_earlier", false)
+	rec, err := rt.NewSession("Clear test", t.TempDir(), "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SendPrompt(context.Background(), rec.ID, "first prompt", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+	timelineText := func(h *host.Host) string {
+		raw, _ := h.SignalValue("agent.timeline")
+		var b strings.Builder
+		list, _ := raw.([]any)
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			if m["kind"] == "text" {
+				b.WriteString(fmt.Sprint(m["text"]))
+			}
+		}
+		return b.String()
+	}
+	if !strings.Contains(timelineText(h), "old reply") {
+		t.Fatalf("timeline missing initial reply: %q", timelineText(h))
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.clear", nil); err != nil {
+		t.Fatalf("session.clear: %v", err)
+	}
+	if text := timelineText(h); text != "" {
+		t.Fatalf("timeline after clear = %q, want empty", text)
+	}
+	if empty, _ := h.SignalValue("agent.empty"); empty != true {
+		t.Fatalf("agent.empty after clear = %#v", empty)
+	}
+	if hasEarlier, _ := h.SignalValue("agent.has_earlier"); hasEarlier != false {
+		t.Fatalf("agent.has_earlier after clear = %#v", hasEarlier)
+	}
+	events, err := store.LoadEvents(context.Background(), rec.ID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("stored events after clear = %d, want 0", len(events))
+	}
+
+	if _, err := rt.SendPrompt(context.Background(), rec.ID, "second prompt", nil); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+	text := timelineText(h)
+	if strings.Contains(text, "old reply") || strings.Contains(text, "first prompt") {
+		t.Fatalf("old history returned after new message: %q", text)
+	}
+	if !strings.Contains(text, "new reply") || !strings.Contains(text, "second prompt") {
+		t.Fatalf("timeline missing new message: %q", text)
+	}
+
+	// Switching to another session and back must keep the cleared history gone.
+	other, err := rt.NewSession("Other", t.TempDir(), "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SwitchSession(other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SwitchSession(rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	switchedBack := timelineText(h)
+	if strings.Contains(switchedBack, "old reply") || strings.Contains(switchedBack, "first prompt") {
+		t.Fatalf("old history returned after session switch: %q", switchedBack)
+	}
+	if !strings.Contains(switchedBack, "new reply") {
+		t.Fatalf("timeline missing new message after switch: %q", switchedBack)
+	}
+
+	// Reloading from the store must not bring the cleared history back.
+	h2 := host.New()
+	rt2 := agentrt.New(h2, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt2.Close)
+	if _, err := rt2.SwitchSession(rec.ID); err != nil {
+		t.Fatalf("SwitchSession after reload: %v", err)
+	}
+	reloaded := timelineText(h2)
+	if strings.Contains(reloaded, "old reply") || strings.Contains(reloaded, "first prompt") {
+		t.Fatalf("old history returned after reload: %q", reloaded)
+	}
+	if !strings.Contains(reloaded, "new reply") {
+		t.Fatalf("reloaded timeline missing new message: %q", reloaded)
+	}
+}
+
 func TestQueueRichEventsFreeTextInteractionAndToggles(t *testing.T) {
 	mock := &mockAdapter{}
 	mock.onSend = func(sink pluginapi.AgentStreamSink, req pluginapi.AgentPromptRequest) {

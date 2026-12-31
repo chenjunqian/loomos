@@ -70,6 +70,7 @@ type block struct {
 	// ext
 	extType string
 	payload any
+	inline  bool
 
 	// error/status
 	state   string
@@ -406,7 +407,9 @@ func (r *Runtime) projectTurnsLocked(st *sessionState) [][]map[string]any {
 			case "interaction":
 				resolved++
 			case "ext":
-				notices++
+				if !b.inline {
+					notices++
+				}
 			}
 		}
 
@@ -441,7 +444,7 @@ func (r *Runtime) projectTurnsLocked(st *sessionState) [][]map[string]any {
 		for i := startIdx; i < len(turnBlocks); i++ {
 			b := turnBlocks[i]
 			projected := projectBlock(st, b)
-			keepVisible := i == finalTextIdx || b.kind == "error" || (b.kind == "interaction" && isPendingInteraction(b))
+			keepVisible := i == finalTextIdx || b.kind == "error" || (b.kind == "interaction" && isPendingInteraction(b)) || (b.kind == "ext" && b.inline)
 			if keepVisible {
 				finalItems = append(finalItems, projected...)
 				continue
@@ -611,6 +614,7 @@ func projectBlock(st *sessionState, b *block) []map[string]any {
 			"collapsed":       b.collapsed,
 			"is_collapsed":    b.collapsed,
 			"is_ext":          true,
+			"inline":          b.inline,
 			"turn_folded":     false,
 			"session_id":      st.rec.ID,
 		}}

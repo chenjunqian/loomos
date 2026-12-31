@@ -388,6 +388,39 @@ func (s *Store) ReadBlob(ctx context.Context, sessionID string, blobID string, o
 	return buf[:n], nil
 }
 
+// ClearEvents deletes the persisted event log and blobs for one session while
+// keeping its record in the session index. Providers may implement
+// ClearEvents(context.Context, string) error to support this as well.
+func (s *Store) ClearEvents(ctx context.Context, sessionID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateSegment("session id", sessionID); err != nil {
+		return err
+	}
+	if p := s.storeProvider(); p != nil {
+		if clearer, ok := p.(interface {
+			ClearEvents(context.Context, string) error
+		}); ok {
+			return clearer.ClearEvents(ctx, sessionID)
+		}
+		return nil
+	}
+	path, err := s.eventsPath(sessionID)
+	if err != nil {
+		return err
+	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove events log: %w", err)
+	}
+	if err := os.RemoveAll(filepath.Join(s.root, sessionID, "blobs")); err != nil {
+		return fmt.Errorf("remove session blobs: %w", err)
+	}
+	return nil
+}
+
 // DeleteSession removes one session directory or delegates to the provider.
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	if ctx == nil {
