@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -119,6 +121,75 @@ func TestAgentChatAndPluginUnload(t *testing.T) {
 	if !tt.HasText("loomos") || !tt.HasText("Welcome to loomos") {
 		t.Fatalf("shell defaults not restored after agent unload; texts=%q", tt.Texts())
 	}
+}
+
+func TestComposerAttachFilesFallback(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	dir := t.TempDir()
+	txtPath := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(txtPath, []byte("hello attached file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := filepath.Join(dir, "pic.png")
+	if err := os.WriteFile(pngPath, []byte{0x89, 'P', 'N', 'G', 1, 2, 3}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pickerCalls := 0
+	var gotTitle string
+	var gotMultiple bool
+	h.SetFilePicker(func(ctx context.Context, title string, multiple bool) ([]string, error) {
+		pickerCalls++
+		gotTitle = title
+		gotMultiple = multiple
+		return []string{txtPath, pngPath}, nil
+	})
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 980, 720)
+	tt.Frame()
+
+	if err := tt.Click("Attach"); err != nil {
+		t.Fatalf("click Attach: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		v, _ := h.SignalValue("agent.attachments")
+		list, _ := v.([]any)
+		return len(list) == 2 && tt.HasText("notes.txt") && tt.HasText("pic.png")
+	})
+	if pickerCalls != 1 || gotTitle != "Attach files" || !gotMultiple {
+		t.Fatalf("picker call = (%d, %q, %v), want (1, Attach files, true)", pickerCalls, gotTitle, gotMultiple)
+	}
+	if status, _ := h.SignalValue("agent.status"); status != "Attached 2 file(s)" {
+		t.Fatalf("status after attach = %#v", status)
+	}
+
+	if err := tt.Click("Remove notes.txt"); err != nil {
+		t.Fatalf("click remove attachment: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		v, _ := h.SignalValue("agent.attachments")
+		list, _ := v.([]any)
+		return len(list) == 1 && !tt.HasText("notes.txt") && tt.HasText("pic.png")
+	})
+
+	// Sending without draft text still delivers the attachment.
+	if err := tt.Click("Send"); err != nil {
+		t.Fatalf("click Send: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		v, _ := h.SignalValue("agent.attachments")
+		list, _ := v.([]any)
+		tl, _ := h.SignalValue("agent.timeline")
+		items, _ := tl.([]any)
+		for _, raw := range items {
+			m, _ := raw.(map[string]any)
+			if m["role"] == "user" {
+				text := fmt.Sprint(m["text"])
+				return len(list) == 0 && strings.Contains(text, pngPath) && strings.Contains(text, "<file name=")
+			}
+		}
+		return false
+	})
 }
 
 func TestInternalPluginUISlotsAreExtendable(t *testing.T) {
@@ -1262,6 +1333,195 @@ func (a *composerTestAdapter) SetOption(ctx context.Context, sessionID string, o
 	return nil
 }
 func (a *composerTestAdapter) CloseSession(ctx context.Context, sessionID string) error { return nil }
+
+func TestComposerButtonHoverEffects(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 980, 720)
+	tt.Frame()
+
+	hoverChanges := func(label string) bool {
+		t.Helper()
+		tt.Move(600, 300)
+		tt.Frame()
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("%s button not found; texts=%q", label, tt.Texts())
+		}
+		before := snapshotRect(tt.Image(), rect)
+		tt.Move(rect.X+rect.W/2, rect.Y+rect.H/2)
+		tt.Frame()
+		after := snapshotRect(tt.Image(), rect)
+		return pixelsDiffer(before, after)
+	}
+
+	for _, label := range []string{"Attach", "Agent backend selector", "Model selector", "Send"} {
+		if !hoverChanges(label) {
+			t.Fatalf("%s button did not change on hover", label)
+		}
+	}
+
+	// Buttons inside the model selector popup also react on hover.
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("click Model selector: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Select model") })
+	if !hoverChanges("Model value") {
+		t.Fatal("Model value menu button did not change on hover")
+	}
+	if err := tt.Click("Model selector"); err != nil {
+		t.Fatalf("close Model selector: %v", err)
+	}
+	waitFor(t, tt, func() bool { return !tt.HasText("Select model") })
+
+	// Backend menu options are buttons of the composer too.
+	if err := h.SetSignalValue("agent.adapters", []any{map[string]any{
+		"id": "echo", "display_name": "Echo Model", "description": "Echo",
+		"selected": false, "bg": "#2a2a2a", "color": "#e5e5e5",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Agent backend selector"); err != nil {
+		t.Fatalf("click Agent backend selector: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Echo Model") })
+	if !hoverChanges("Echo Model") {
+		t.Fatal("backend option button did not change on hover")
+	}
+}
+
+type attachCaptureAdapter struct {
+	mu       sync.Mutex
+	sessions map[string]pluginapi.AgentStreamSink
+	prompts  chan pluginapi.AgentPromptRequest
+}
+
+func newAttachCaptureAdapter() *attachCaptureAdapter {
+	return &attachCaptureAdapter{
+		sessions: map[string]pluginapi.AgentStreamSink{},
+		prompts:  make(chan pluginapi.AgentPromptRequest, 4),
+	}
+}
+
+func (a *attachCaptureAdapter) Probe(ctx context.Context) (pluginapi.AgentProbeResult, error) {
+	return pluginapi.AgentProbeResult{Available: true}, nil
+}
+func (a *attachCaptureAdapter) OpenSession(ctx context.Context, req pluginapi.AgentOpenRequest) (pluginapi.AgentOpenResult, error) {
+	a.mu.Lock()
+	a.sessions[req.SessionID] = req.Sink
+	a.mu.Unlock()
+	return pluginapi.AgentOpenResult{BackendRef: map[string]any{}, Options: []pluginapi.AgentOption{
+		{ID: "model", Label: "Model", Value: "capture", Choices: []string{"capture"}, Category: "model"},
+	}}, nil
+}
+func (a *attachCaptureAdapter) SendPrompt(ctx context.Context, req pluginapi.AgentPromptRequest) error {
+	a.prompts <- req
+	return nil
+}
+func (a *attachCaptureAdapter) Cancel(ctx context.Context, sessionID string, turnID string) error {
+	return nil
+}
+func (a *attachCaptureAdapter) ReplyInteraction(ctx context.Context, reply pluginapi.AgentInteractionReply) error {
+	return nil
+}
+func (a *attachCaptureAdapter) SetOption(ctx context.Context, sessionID string, optionID string, value string) error {
+	return nil
+}
+func (a *attachCaptureAdapter) CloseSession(ctx context.Context, sessionID string) error { return nil }
+
+func TestComposerAttachFilesSendsContentAndImageMeta(t *testing.T) {
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	h := host.New()
+	l := loader.New(root, h)
+	plugins, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"shell", "agent"} {
+		if _, err := l.LoadDir(filepath.Join(plugins, name)); err != nil {
+			t.Fatalf("LoadDir(%s): %v", name, err)
+		}
+	}
+	adapter := newAttachCaptureAdapter()
+	scope := h.Scope(root, "attach.test.plugin")
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{
+		ID: "attach.capture", DisplayName: "Capture Agent",
+		Options:      []pluginapi.AgentOption{{ID: "model", Label: "Model", Value: "capture", Choices: []string{"capture"}, Category: "model"}},
+		Capabilities: pluginapi.AgentCapabilities{Streaming: true, Options: true},
+	}, adapter)
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	if _, err := rt.NewSession("Upload test", dir, "attach.capture"); err != nil {
+		t.Fatal(err)
+	}
+
+	txtPath := filepath.Join(dir, "brief.md")
+	if err := os.WriteFile(txtPath, []byte("# Brief\nShip the upload button."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pngPath := filepath.Join(dir, "shot.png")
+	pngBytes := []byte{0x89, 'P', 'N', 'G', 9, 8, 7}
+	if err := os.WriteFile(pngPath, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.SetFilePicker(func(ctx context.Context, title string, multiple bool) ([]string, error) {
+		return []string{txtPath, pngPath}, nil
+	})
+
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 980, 720)
+	tt.Frame()
+	if err := tt.Click("Attach"); err != nil {
+		t.Fatalf("click Attach: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		v, _ := h.SignalValue("agent.attachments")
+		list, _ := v.([]any)
+		return len(list) == 2 && tt.HasText("brief.md") && tt.HasText("shot.png")
+	})
+	if err := tt.Click("Send"); err != nil {
+		t.Fatalf("click Send: %v", err)
+	}
+	var req pluginapi.AgentPromptRequest
+	select {
+	case req = <-adapter.prompts:
+	case <-time.After(3 * time.Second):
+		t.Fatal("adapter did not receive prompt")
+	}
+	if !strings.Contains(req.Text, "Ship the upload button.") || !strings.Contains(req.Text, pngPath) {
+		t.Fatalf("prompt text missing attachment content: %q", req.Text)
+	}
+	rawImages, _ := req.Meta["images"].([]any)
+	if len(rawImages) != 1 {
+		t.Fatalf("prompt images = %#v, want 1 image", req.Meta["images"])
+	}
+	img, _ := rawImages[0].(map[string]any)
+	if img["mimeType"] != "image/png" || fmt.Sprint(img["data"]) == "" {
+		t.Fatalf("image meta = %#v", img)
+	}
+	rawAttachments, _ := req.Meta["attachments"].([]any)
+	if len(rawAttachments) != 2 {
+		t.Fatalf("prompt attachments = %#v, want 2", req.Meta["attachments"])
+	}
+	waitFor(t, tt, func() bool {
+		v, _ := h.SignalValue("agent.attachments")
+		list, _ := v.([]any)
+		return len(list) == 0
+	})
+	tt.Frame()
+	if tt.HasText("7 B") {
+		t.Fatalf("attachment size chip still rendered after send; texts=%q", tt.Texts())
+	}
+}
 
 func TestComposerModelAndThinkingSelection(t *testing.T) {
 	root := cordis.New()

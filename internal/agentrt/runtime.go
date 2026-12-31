@@ -745,9 +745,6 @@ func (r *Runtime) newSession(title, cwd, adapterID string, pristine bool) (plugi
 		title = "New session"
 	}
 	workspace := workspaceName(cwd)
-	if workspace == "" {
-		workspace = "Default workspace"
-	}
 	meta := map[string]any{}
 	if pristine {
 		meta["pristine"] = true

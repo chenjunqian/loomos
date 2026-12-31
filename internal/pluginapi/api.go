@@ -78,6 +78,11 @@ type HostAPI interface {
 	// selected path. The bool is false when the user cancels.
 	PickFolder(ctx context.Context, title string, defaultPath string) (string, bool, error)
 
+	// PickFiles opens the host's native file chooser and returns the selected
+	// file paths. An empty slice means the user cancelled. When multiple is
+	// false the chooser allows a single selection.
+	PickFiles(ctx context.Context, title string, multiple bool) ([]string, error)
+
 	On(event string, handler func(payload any)) Disposer
 	Emit(event string, payload any)
 

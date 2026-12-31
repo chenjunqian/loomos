@@ -450,6 +450,53 @@ func TestDiscardedUnusedNewSessionStaysDeletedAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestSessionViewWithoutWorkspaceHasNoDefaultGroup(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	h.EnsureSignal("shell.order_mode", "workspace")
+	if _, err := rt.NewSession("Loose task", "", "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.view.refresh", nil); err != nil {
+		t.Fatalf("session.view.refresh: %v", err)
+	}
+	view, _ := h.SignalValue("sessions.view")
+	rows, _ := view.([]any)
+	if len(rows) != 1 {
+		t.Fatalf("view rows = %d, want 1 loose session row: %#v", len(rows), rows)
+	}
+	row, _ := rows[0].(map[string]any)
+	if row["is_workspace"] == true {
+		t.Fatalf("unexpected workspace row for session without folder: %#v", row)
+	}
+	if row["title"] != "Loose task" || row["indent"] != 0 {
+		t.Fatalf("loose session row = %#v, want title and indent 0", row)
+	}
+	if ws := row["workspace"]; ws != "" {
+		t.Fatalf("loose session workspace = %#v, want empty", ws)
+	}
+	for _, raw := range rows {
+		m, _ := raw.(map[string]any)
+		if fmt.Sprint(m["title"]) == "Default workspace" {
+			t.Fatalf("default workspace row still present: %#v", rows)
+		}
+	}
+
+	if err := h.SetSignalValue("shell.order_mode", "tree"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.view.refresh", nil); err != nil {
+		t.Fatalf("session.view.refresh tree: %v", err)
+	}
+	view, _ = h.SignalValue("sessions.view")
+	rows, _ = view.([]any)
+	if len(rows) != 1 {
+		t.Fatalf("tree view rows = %d, want 1 loose session row: %#v", len(rows), rows)
+	}
+	if row, _ = rows[0].(map[string]any); row["is_workspace"] == true {
+		t.Fatalf("unexpected workspace row in tree view: %#v", row)
+	}
+}
+
 func TestSessionViewModesSearchAndWorkspaceAdd(t *testing.T) {
 	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
 	dirA := t.TempDir()

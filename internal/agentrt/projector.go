@@ -472,9 +472,10 @@ type sessionGroup struct {
 	updated    time.Time
 }
 
-func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) []*sessionGroup {
+func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) ([]*sessionGroup, []pluginapi.SessionRecord) {
 	byKey := map[string]*sessionGroup{}
 	order := []*sessionGroup{}
+	loose := []pluginapi.SessionRecord{}
 	r.mu.Lock()
 	known := append([]string(nil), r.workspaces...)
 	createdMap := make(map[string]time.Time, len(r.workspaceCreated))
@@ -501,21 +502,18 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) []*sessionGro
 	for _, rec := range records {
 		key := normalizeWorkspacePath(rec.CWD)
 		if key == "" {
-			key = "label:" + rec.Workspace
+			// Sessions without a workspace folder are listed directly instead
+			// of being grouped under a synthetic default workspace.
+			loose = append(loose, rec)
+			continue
 		}
 		g := byKey[key]
 		if g == nil {
-			name := rec.Workspace
-			if rec.CWD != "" {
-				if n := workspaceName(rec.CWD); n != "" {
-					name = n
-				}
-			}
+			name := workspaceName(key)
 			if name == "" {
-				name = "Default workspace"
+				name = rec.Workspace
 			}
-			path := normalizeWorkspacePath(rec.CWD)
-			g = &sessionGroup{path: path, name: name, created: createdMap[key], createdSeq: seqMap[key]}
+			g = &sessionGroup{path: key, name: name, created: createdMap[key], createdSeq: seqMap[key]}
 			byKey[key] = g
 			order = append(order, g)
 		}
@@ -531,7 +529,7 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) []*sessionGro
 			g.updated = rec.UpdatedAt
 		}
 	}
-	return order
+	return order, loose
 }
 
 func filterSessionGroups(groups []*sessionGroup, query string) []*sessionGroup {
@@ -561,6 +559,19 @@ func filterSessionGroups(groups []*sessionGroup, query string) []*sessionGroup {
 	return out
 }
 
+func filterSessionRecords(records []pluginapi.SessionRecord, query string) []pluginapi.SessionRecord {
+	if query == "" {
+		return records
+	}
+	out := make([]pluginapi.SessionRecord, 0, len(records))
+	for _, rec := range records {
+		if sessionSearchMatch(rec, query) {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
 func (r *Runtime) projectSessionView(records []pluginapi.SessionRecord) []any {
 	r.mu.Lock()
 	activeID := r.activeID
@@ -586,9 +597,15 @@ func (r *Runtime) projectSessionView(records []pluginapi.SessionRecord) []any {
 		}
 		return out
 	}
-	groups := filterSessionGroups(r.sessionGroups(records), query)
+	rawGroups, loose := r.sessionGroups(records)
+	groups := filterSessionGroups(rawGroups, query)
+	loose = filterSessionRecords(loose, query)
 	if mode == "tree" {
-		return r.projectWorkspaceTree(groups, activeID, activeWorkspace)
+		out := r.projectWorkspaceTree(groups, activeID, activeWorkspace)
+		for _, rec := range loose {
+			out = append(out, r.sessionRow(rec, activeID))
+		}
+		return out
 	}
 	sort.SliceStable(groups, func(i, j int) bool {
 		if !groups[i].created.Equal(groups[j].created) {
@@ -607,6 +624,9 @@ func (r *Runtime) projectSessionView(records []pluginapi.SessionRecord) []any {
 			row["indent"] = 20
 			out = append(out, row)
 		}
+	}
+	for _, rec := range loose {
+		out = append(out, r.sessionRow(rec, activeID))
 	}
 	return out
 }

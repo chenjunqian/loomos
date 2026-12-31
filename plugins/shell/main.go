@@ -58,7 +58,6 @@ func Init(api pluginapi.HostAPI) error {
 		sampleSession("ls_demo_sales", "Sales report", "loomos/model-echo", "idle", "● idle", false, "3d"),
 	}
 	sampleView := []any{
-		sampleWorkspace("Default workspace", "", 0, true),
 		sampleViewSession("ls_demo_harness", "Meet loomos Harness", "loomos/model-echo", "idle", "● idle", true, "now"),
 		sampleViewSession("ls_demo_slides", "Q3 summary slides", "loomos/model-echo", "idle", "● idle", false, "1d"),
 		sampleViewSession("ls_demo_review", "Review prep", "loomos/model-echo", "idle", "● idle", false, "2d"),
@@ -333,7 +332,7 @@ func sampleSession(id, title, adapterID, status, statusLabel string, selected bo
 	return map[string]any{
 		"id":            id,
 		"title":         title,
-		"workspace":     "Default workspace",
+		"workspace":     "",
 		"cwd":           "",
 		"adapter_id":    adapterID,
 		"status":        status,
@@ -354,37 +353,12 @@ func sampleViewSession(id, title, adapterID, status, statusLabel string, selecte
 	row["options_open"] = false
 	row["rename_open"] = false
 	row["show_session_row"] = true
-	row["indent"] = 20
+	row["indent"] = 0
 	row["color"] = "#c2c2c2"
 	if selected {
 		row["color"] = "#f5f5f5"
 	}
 	return row
-}
-
-func sampleWorkspace(name, path string, indent int, active bool) map[string]any {
-	color := "#c2c2c2"
-	iconColor := shellTextMuted
-	if active {
-		color = "#f0f0f0"
-		iconColor = "#8fb0ff"
-	}
-	return map[string]any{
-		"id":           "ws:" + path,
-		"kind":         "workspace",
-		"is_workspace": true,
-		"is_session":   false,
-		"title":        name,
-		"workspace":    name,
-		"path":         path,
-		"cwd":          path,
-		"indent":       indent,
-		"active":       active,
-		"count":        4,
-		"color":        color,
-		"icon_color":   iconColor,
-		"bg":           "",
-	}
 }
 
 func shellPage() uidesc.DescNode {

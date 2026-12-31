@@ -431,21 +431,18 @@ func (r *Renderer) renderButton(c *ui.Context, cc *ui.Context, node uidesc.DescN
 	}
 	el = r.applyStyle(el, node, bc)
 	props := r.resolvedProps(node, bc)
+	hoverBg := propString(props, "hoverBg")
 	hovered := false
-	if plain || hoverable {
+	if plain || hoverable || hoverBg != "" {
 		hovered = el.Hovered()
 	}
-	if plain && bc.active {
-		if activeBg := propString(props, "activeBg"); activeBg != "" {
-			if color, ok := safeHex(activeBg); ok {
-				el = el.Background(color)
-			}
+	if plain && bc.active && propString(props, "activeBg") != "" {
+		if color, ok := safeHex(propString(props, "activeBg")); ok {
+			el = el.Background(color)
 		}
-	} else if plain && hovered && !r.hasBoundBackground(node, bc) {
-		if hover := propString(props, "hoverBg"); hover != "" {
-			if color, ok := safeHex(hover); ok {
-				el = el.Background(color)
-			}
+	} else if hovered && hoverBg != "" {
+		if color, ok := safeHex(hoverBg); ok {
+			el = el.Background(color)
 		}
 	}
 	if bc.active && bc.navMenu != nil && bc.navMenu.scrollDirty {
@@ -580,15 +577,6 @@ func parseAnchor(s string, fallback ui.Anchor) ui.Anchor {
 	default:
 		return fallback
 	}
-}
-
-func (r *Renderer) hasBoundBackground(node uidesc.DescNode, bc bindContext) bool {
-	if expr, ok := node.Bind["bg"]; ok {
-		if v, found := r.resolveBinding(expr, bc); found && strings.TrimSpace(stringify(v)) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *Renderer) renderIcon(c *ui.Context, node uidesc.DescNode, bc bindContext) {

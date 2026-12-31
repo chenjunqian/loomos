@@ -173,6 +173,7 @@ type _loomos_internal_pluginapi_HostAPI struct {
 	WOpenExternalURL       func(url string) error
 	WOpenWindow            func(spec pluginapi.WindowSpec) error
 	WPage                  func(id string, provider pluginapi.PageProvider) pluginapi.Disposer
+	WPickFiles             func(ctx context.Context, title string, multiple bool) ([]string, error)
 	WPickFolder            func(ctx context.Context, title string, defaultPath string) (string, bool, error)
 	WSecrets               func() (pluginapi.SecretStore, error)
 	WSessionSearchProvider func(priority int, provider pluginapi.SessionSearchProvider) pluginapi.Disposer
@@ -214,6 +215,9 @@ func (W _loomos_internal_pluginapi_HostAPI) OpenWindow(spec pluginapi.WindowSpec
 }
 func (W _loomos_internal_pluginapi_HostAPI) Page(id string, provider pluginapi.PageProvider) pluginapi.Disposer {
 	return W.WPage(id, provider)
+}
+func (W _loomos_internal_pluginapi_HostAPI) PickFiles(ctx context.Context, title string, multiple bool) ([]string, error) {
+	return W.WPickFiles(ctx, title, multiple)
 }
 func (W _loomos_internal_pluginapi_HostAPI) PickFolder(ctx context.Context, title string, defaultPath string) (string, bool, error) {
 	return W.WPickFolder(ctx, title, defaultPath)

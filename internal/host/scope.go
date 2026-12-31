@@ -214,6 +214,14 @@ func (s *pluginScope) PickFolder(ctx context.Context, title, defaultPath string)
 	return s.host.PickFolder(ctx, title, defaultPath)
 }
 
+// PickFiles opens the host's native file chooser.
+func (s *pluginScope) PickFiles(ctx context.Context, title string, multiple bool) ([]string, error) {
+	if !s.active.Load() {
+		return nil, fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	return s.host.PickFiles(ctx, title, multiple)
+}
+
 // On registers an event listener scoped to this plugin.
 func (s *pluginScope) On(event string, handler func(payload any)) pluginapi.Disposer {
 	if !s.active.Load() || event == "" || handler == nil {

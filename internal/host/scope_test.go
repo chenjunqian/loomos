@@ -43,6 +43,39 @@ func TestScopePickFolder(t *testing.T) {
 	}
 }
 
+func TestScopePickFiles(t *testing.T) {
+	root := cordis.New()
+	h := New()
+	scope := h.Scope(root, "test-plugin")
+
+	if _, err := scope.PickFiles(context.Background(), "Attach", true); err == nil {
+		t.Fatal("PickFiles without installed picker succeeded")
+	}
+
+	var gotTitle string
+	var gotMultiple bool
+	h.SetFilePicker(func(ctx context.Context, title string, multiple bool) ([]string, error) {
+		gotTitle = title
+		gotMultiple = multiple
+		return []string{"/tmp/a.txt", " ", "/tmp/b.png"}, nil
+	})
+	paths, err := scope.PickFiles(context.Background(), "Attach files", true)
+	if err != nil {
+		t.Fatalf("PickFiles() = %v", err)
+	}
+	if len(paths) != 2 || paths[0] != "/tmp/a.txt" || paths[1] != "/tmp/b.png" {
+		t.Fatalf("PickFiles() = %v, want [/tmp/a.txt /tmp/b.png]", paths)
+	}
+	if gotTitle != "Attach files" || !gotMultiple {
+		t.Fatalf("picker args = (%q, %v)", gotTitle, gotMultiple)
+	}
+
+	root.Fiber().Dispose()
+	if _, err := scope.PickFiles(context.Background(), "Attach", true); err == nil {
+		t.Fatal("PickFiles on disposed scope succeeded")
+	}
+}
+
 func TestScopeResourcesUnwindInReverseOrder(t *testing.T) {
 	root := cordis.New()
 	h := New()

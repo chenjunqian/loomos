@@ -24,6 +24,10 @@ import (
 // folder path and true, or an empty path and false when the user cancels.
 type FolderPicker func(ctx context.Context, title, defaultPath string) (string, bool, error)
 
+// FilePicker opens the host's native file chooser. It returns the selected
+// file paths, or an empty slice when the user cancels.
+type FilePicker func(ctx context.Context, title string, multiple bool) ([]string, error)
+
 // Host is the application-wide registry shared by plugins and the renderer.
 type Host struct {
 	mu               sync.RWMutex
@@ -47,6 +51,7 @@ type Host struct {
 	stateRoot        string
 	logger           *logging.Logger
 	folderPicker     FolderPicker
+	filePicker       FilePicker
 	clipboardWriter  func(string) error
 	windowCtl        WindowController
 	windows          map[windowKey]*windowEntry

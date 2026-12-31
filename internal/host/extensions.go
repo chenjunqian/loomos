@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"loomos/internal/pluginapi"
@@ -370,6 +371,38 @@ func (h *Host) PickFolder(ctx context.Context, title, defaultPath string) (strin
 		return "", false, fmt.Errorf("native folder picker is not available")
 	}
 	return picker(ctx, title, defaultPath)
+}
+
+// SetFilePicker installs the native file chooser used by PickFiles.
+func (h *Host) SetFilePicker(picker FilePicker) {
+	h.mu.Lock()
+	h.filePicker = picker
+	h.mu.Unlock()
+}
+
+// PickFiles opens the configured native file chooser. It returns an error
+// when no picker is installed or the picker fails.
+func (h *Host) PickFiles(ctx context.Context, title string, multiple bool) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.mu.RLock()
+	picker := h.filePicker
+	h.mu.RUnlock()
+	if picker == nil {
+		return nil, fmt.Errorf("native file picker is not available")
+	}
+	paths, err := picker(ctx, title, multiple)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if strings.TrimSpace(path) != "" {
+			out = append(out, path)
+		}
+	}
+	return out, nil
 }
 
 // SetClipboardWriter installs the host clipboard writer used by WriteClipboard.

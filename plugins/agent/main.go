@@ -1,21 +1,30 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"loomos/internal/pluginapi"
 	"loomos/internal/uidesc"
 )
 
 const (
-	agentMainBg    = "#1e1e1e"
-	agentPanelBg   = "#2a2a2a"
-	agentBubbleBg  = "#2f2f2f"
-	agentText      = "#e5e5e5"
-	agentTextMuted = "#8a8a8a"
-	agentBorder    = "#3a3a3a"
-	agentAccent    = "#4d6bfe"
+	agentMainBg      = "#1e1e1e"
+	agentPanelBg     = "#2a2a2a"
+	agentBubbleBg    = "#2f2f2f"
+	agentText        = "#e5e5e5"
+	agentTextMuted   = "#8a8a8a"
+	agentBorder      = "#3a3a3a"
+	agentAccent      = "#4d6bfe"
+	agentHoverBg     = "#3a3a3a"
+	agentAccentHover = "#5b78ff"
+	agentDangerHover = "#4a2a2a"
 
 	defaultDraftPlaceholder = "Message or create a task, / commands, @ files or conversations"
 	commandDraftPlaceholder = "Add instructions..."
@@ -64,6 +73,7 @@ func Init(api pluginapi.HostAPI) error {
 	selectedCommandLabel, _, _ := api.Signal("agent.selected_command_label", "")
 	draftPlaceholder, _, _ := api.Signal("agent.draft_placeholder", defaultDraftPlaceholder)
 	interactionText, _, _ := api.Signal("agent.interaction_text", "")
+	attachments, _, _ := api.Signal("agent.attachments", []any{})
 
 	clearSelectedCommand := func() {
 		selectedCommand.Set("")
@@ -79,8 +89,16 @@ func Init(api pluginapi.HostAPI) error {
 		draft.Set("")
 		slashDismissedDraft.Set("")
 		clearSelectedCommand()
+		attachments.Set([]any{})
 		empty.Set(true)
 		status.Set("Plugin agent ready")
+	}
+
+	currentAttachments := func() []any {
+		raw, _ := attachments.Get().([]any)
+		out := make([]any, 0, len(raw))
+		out = append(out, raw...)
+		return out
 	}
 
 	api.Command("agent.send", func(ctx context.Context, args []any) (any, error) {
@@ -119,7 +137,8 @@ func Init(api pluginapi.HostAPI) error {
 				}
 			}
 		}
-		if text == "" {
+		attachmentsList := currentAttachments()
+		if text == "" && len(attachmentsList) == 0 {
 			status.Set("Type a message first")
 			return nil, nil
 		}
@@ -133,6 +152,7 @@ func Init(api pluginapi.HostAPI) error {
 			if !hasExplicitText {
 				clearSelectedCommand()
 			}
+			attachments.Set([]any{})
 			_, err := api.ExecCommand(ctx, "session.new", nil)
 			return nil, err
 		case "/compact":
@@ -144,8 +164,10 @@ func Init(api pluginapi.HostAPI) error {
 			_, err := api.ExecCommand(ctx, "session.compact", nil)
 			return nil, err
 		}
+		text, meta := composePromptWithAttachments(text, attachmentsList)
 		draft.Set("")
 		slashDismissedDraft.Set("")
+		attachments.Set([]any{})
 		if !hasExplicitText {
 			clearSelectedCommand()
 		}
@@ -160,6 +182,9 @@ func Init(api pluginapi.HostAPI) error {
 		payload := map[string]any{"text": text}
 		if mode != "" {
 			payload["mode"] = mode
+		}
+		if meta != nil {
+			payload["meta"] = meta
 		}
 		_, rtErr := api.ExecCommand(ctx, "agentrt.send", []any{payload})
 		if rtErr == nil {
@@ -251,16 +276,85 @@ func Init(api pluginapi.HostAPI) error {
 				text = selCmd
 			}
 		}
-		if text == "" {
+		attachmentsList := currentAttachments()
+		if text == "" && len(attachmentsList) == 0 {
 			status.Set("Type a steer message first")
 			return nil, nil
 		}
+		text, meta := composePromptWithAttachments(text, attachmentsList)
 		draft.Set("")
 		slashDismissedDraft.Set("")
+		attachments.Set([]any{})
 		clearSelectedCommand()
 		status.Set("Steering...")
-		_, err := api.ExecCommand(ctx, "agentrt.send", []any{map[string]any{"text": text, "mode": "steer"}})
+		payload := map[string]any{"text": text, "mode": "steer"}
+		if meta != nil {
+			payload["meta"] = meta
+		}
+		_, err := api.ExecCommand(ctx, "agentrt.send", []any{payload})
 		return nil, err
+	})
+
+	api.Command("agent.attach", func(ctx context.Context, args []any) (any, error) {
+		// Run the blocking native chooser off the plugin callback guard so
+		// other plugin commands stay responsive while the dialog is open.
+		go func() {
+			paths, err := api.PickFiles(context.Background(), "Attach files", true)
+			if err != nil {
+				status.Set("Attach failed: " + err.Error())
+				return
+			}
+			if len(paths) == 0 {
+				return
+			}
+			existing, _ := attachments.Get().([]any)
+			next := make([]any, 0, len(existing)+len(paths))
+			seen := map[string]bool{}
+			for _, raw := range existing {
+				next = append(next, raw)
+				if item, ok := raw.(map[string]any); ok {
+					if id, _ := item["id"].(string); id != "" {
+						seen[id] = true
+					}
+				}
+			}
+			added := 0
+			for _, path := range paths {
+				if path == "" || seen[path] {
+					continue
+				}
+				seen[path] = true
+				next = append(next, newAttachmentItem(path))
+				added++
+			}
+			if added == 0 {
+				return
+			}
+			attachments.Set(next)
+			status.Set(fmt.Sprintf("Attached %d file(s)", added))
+		}()
+		return nil, nil
+	})
+
+	api.Command("agent.attachment.remove", func(ctx context.Context, args []any) (any, error) {
+		id := ""
+		if len(args) > 0 {
+			id, _ = args[0].(string)
+		}
+		if id == "" {
+			return nil, nil
+		}
+		existing, _ := attachments.Get().([]any)
+		next := make([]any, 0, len(existing))
+		for _, raw := range existing {
+			item, _ := raw.(map[string]any)
+			if item != nil && item["id"] == id {
+				continue
+			}
+			next = append(next, raw)
+		}
+		attachments.Set(next)
+		return nil, nil
 	})
 
 	api.Command("agent.model_menu_toggle", func(ctx context.Context, args []any) (any, error) {
@@ -572,6 +666,7 @@ func agentPage() uidesc.DescNode {
 								ID:    "agent-composer-input-slot",
 								Props: map[string]any{"name": "chat.composer.input"},
 								Children: []uidesc.DescNode{
+									attachmentChips(),
 									{
 										Type:  uidesc.TypeRow,
 										ID:    "agent-input-row",
@@ -1389,7 +1484,7 @@ func backendSelector() uidesc.DescNode {
 				ID:   "agent-backend-trigger",
 				Props: map[string]any{
 					"text": "Select agent ▾", "label": "Agent backend selector", "bg": agentPanelBg, "color": agentText,
-					"padding": []int{4, 10}, "radius": 8, "fontSize": 12, "anchorKey": "backend-selector",
+					"hoverBg": agentHoverBg, "padding": []int{4, 10}, "radius": 8, "fontSize": 12, "anchorKey": "backend-selector",
 				},
 				Bind: map[string]string{
 					"text":  "signal:agent.active.adapter_label",
@@ -1437,7 +1532,7 @@ func backendSelector() uidesc.DescNode {
 											{
 												Type:  uidesc.TypeButton,
 												ID:    "agent-backend-option-button",
-												Props: map[string]any{"text": "", "bg": agentPanelBg, "color": agentText, "padding": []int{7, 10}, "radius": 8, "fontSize": 12, "width": 244, "align": "start"},
+												Props: map[string]any{"text": "", "bg": agentPanelBg, "color": agentText, "hoverBg": agentHoverBg, "padding": []int{7, 10}, "radius": 8, "fontSize": 12, "width": 244, "align": "start"},
 												Bind:  map[string]string{"text": "item:display_name", "bg": "item:bg", "color": "item:color"},
 												On: map[string]uidesc.CommandRef{
 													"click": {Command: "agent.select_backend", Args: []any{"item:id"}},
@@ -1488,7 +1583,10 @@ func composerActions() uidesc.DescNode {
 							{
 								Type:  uidesc.TypeButton,
 								ID:    "agent-attach-button",
-								Props: map[string]any{"text": "+", "label": "Attach", "bg": "#2f2f2f", "color": agentText, "radius": 14, "padding": []int{3, 9}, "fontSize": 14, "hoverBg": agentPanelBg},
+								Props: map[string]any{"text": "+", "label": "Attach", "bg": "#2f2f2f", "color": agentText, "radius": 14, "padding": []int{3, 9}, "fontSize": 14, "hoverBg": agentHoverBg},
+								On: map[string]uidesc.CommandRef{
+									"click": {Command: "agent.attach"},
+								},
 							},
 						},
 					},
@@ -1520,7 +1618,7 @@ func composerActions() uidesc.DescNode {
 									{
 										Type:  uidesc.TypeButton,
 										ID:    "agent-steer-button",
-										Props: map[string]any{"text": "Steer", "bg": agentPanelBg, "color": agentAccent, "radius": 14, "padding": []int{6, 12}, "fontSize": 12},
+										Props: map[string]any{"text": "Steer", "bg": agentPanelBg, "color": agentAccent, "hoverBg": agentHoverBg, "radius": 14, "padding": []int{6, 12}, "fontSize": 12},
 										On: map[string]uidesc.CommandRef{
 											"click": {Command: "agent.steer"},
 										},
@@ -1542,7 +1640,7 @@ func composerActions() uidesc.DescNode {
 									{
 										Type:  uidesc.TypeButton,
 										ID:    "agent-cancel-button",
-										Props: map[string]any{"text": "Cancel", "bg": agentPanelBg, "color": "#f87171", "radius": 14, "padding": []int{6, 12}, "fontSize": 12},
+										Props: map[string]any{"text": "Cancel", "bg": agentPanelBg, "color": "#f87171", "hoverBg": agentDangerHover, "radius": 14, "padding": []int{6, 12}, "fontSize": 12},
 										On: map[string]uidesc.CommandRef{
 											"click": {Command: "agent.cancel"},
 										},
@@ -1554,7 +1652,7 @@ func composerActions() uidesc.DescNode {
 					{
 						Type:  uidesc.TypeButton,
 						ID:    "agent-send-button",
-						Props: map[string]any{"text": "↑", "label": "Send", "bg": agentAccent, "color": "#ffffff", "radius": 17, "padding": []int{5, 10}, "fontSize": 15, "bold": true, "width": 32, "height": 32, "align": "center", "justify": "center"},
+						Props: map[string]any{"text": "↑", "label": "Send", "bg": agentAccent, "color": "#ffffff", "hoverBg": agentAccentHover, "radius": 17, "padding": []int{5, 10}, "fontSize": 15, "bold": true, "width": 32, "height": 32, "align": "center", "justify": "center"},
 						Bind:  map[string]string{"bg": "signal:theme.accent"},
 						On: map[string]uidesc.CommandRef{
 							"click": {Command: "agent.send"},
@@ -1577,7 +1675,7 @@ func modelSelector() uidesc.DescNode {
 				ID:   "agent-model-trigger",
 				Props: map[string]any{
 					"text": "Model ^", "label": "Model selector", "anchorKey": "model-selector",
-					"bg": "#2f2f2f", "color": "#d4d4d4", "padding": []int{5, 10}, "radius": 10, "fontSize": 12,
+					"bg": "#2f2f2f", "color": "#d4d4d4", "hoverBg": agentHoverBg, "padding": []int{5, 10}, "radius": 10, "fontSize": 12,
 				},
 				Bind: map[string]string{
 					"text":  "signal:agent.model_summary",
@@ -1943,6 +2041,201 @@ func statsBar() uidesc.DescNode {
 	}
 }
 
+func attachmentChips() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeShow,
+		ID:   "agent-attachments-show",
+		Bind: map[string]string{"when": "signal:agent.attachments"},
+		Children: []uidesc.DescNode{
+			{
+				Type:  uidesc.TypeColumn,
+				ID:    "agent-attachments-list",
+				Props: map[string]any{"gap": 4},
+				Children: []uidesc.DescNode{
+					{
+						Type: uidesc.TypeFor,
+						ID:   "agent-attachment-items",
+						Bind: map[string]string{"items": "signal:agent.attachments"},
+						Children: []uidesc.DescNode{
+							{
+								Type:  uidesc.TypeRow,
+								ID:    "agent-attachment-chip",
+								Props: map[string]any{"gap": 6, "align": "center", "bg": "#2f2f2f", "padding": []int{3, 8}, "radius": 8},
+								Children: []uidesc.DescNode{
+									{
+										Type:  uidesc.TypeText,
+										ID:    "agent-attachment-name",
+										Props: map[string]any{"text": "", "color": agentText, "fontSize": 12, "flex": 1, "minWidth": 0, "singleLine": true, "ellipsis": "…"},
+										Bind:  map[string]string{"text": "item:name", "color": "signal:theme.text"},
+									},
+									{
+										Type:  uidesc.TypeText,
+										ID:    "agent-attachment-size",
+										Props: map[string]any{"text": "", "color": agentTextMuted, "fontSize": 11, "shrink": 0},
+										Bind:  map[string]string{"text": "item:size_label", "color": "signal:theme.muted"},
+									},
+									{
+										Type:  uidesc.TypeButton,
+										ID:    "agent-attachment-remove",
+										Props: map[string]any{"text": "×", "label": "Remove attachment", "color": agentTextMuted, "plain": true, "padding": []int{1, 4}, "radius": 6, "fontSize": 13, "hoverBg": "#3a3a3a"},
+										Bind:  map[string]string{"color": "signal:theme.muted", "label": "item:remove_label"},
+										On: map[string]uidesc.CommandRef{
+											"click": {Command: "agent.attachment.remove", Args: []any{"item:id"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+const (
+	maxAttachmentTextBytes  = 64 * 1024
+	maxAttachmentImageBytes = 10 * 1024 * 1024
+)
+
+func attachmentMimeType(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	case ".txt":
+		return "text/plain"
+	case ".md":
+		return "text/markdown"
+	case ".json":
+		return "application/json"
+	case ".go":
+		return "text/x-go"
+	}
+	return ""
+}
+
+func formatAttachmentSize(size int64) string {
+	if size < 1024 {
+		return fmt.Sprintf("%d B", size)
+	}
+	if size < 1024*1024 {
+		return fmt.Sprintf("%.1f KB", float64(size)/1024)
+	}
+	return fmt.Sprintf("%.1f MB", float64(size)/(1024*1024))
+}
+
+func newAttachmentItem(path string) map[string]any {
+	name := filepath.Base(path)
+	var size int64
+	if info, err := os.Stat(path); err == nil {
+		size = info.Size()
+	}
+	mimeType := attachmentMimeType(path)
+	return map[string]any{
+		"id":           path,
+		"path":         path,
+		"name":         name,
+		"size":         size,
+		"size_label":   formatAttachmentSize(size),
+		"mime_type":    mimeType,
+		"is_image":     strings.HasPrefix(mimeType, "image/"),
+		"remove_label": "Remove " + name,
+	}
+}
+
+func isTextAttachmentData(data []byte) bool {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return false
+	}
+	return utf8.Valid(data)
+}
+
+func composePromptWithAttachments(text string, attachments []any) (string, map[string]any) {
+	if len(attachments) == 0 {
+		return text, nil
+	}
+	metaItems := make([]any, 0, len(attachments))
+	images := make([]any, 0)
+	blocks := make([]string, 0, len(attachments))
+	for _, raw := range attachments {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		path, _ := item["path"].(string)
+		if path == "" {
+			continue
+		}
+		name, _ := item["name"].(string)
+		if name == "" {
+			name = filepath.Base(path)
+		}
+		mimeType, _ := item["mime_type"].(string)
+		if mimeType == "" {
+			mimeType = attachmentMimeType(path)
+		}
+		metaItems = append(metaItems, map[string]any{
+			"path":      path,
+			"name":      name,
+			"mime_type": mimeType,
+		})
+		data, err := os.ReadFile(path)
+		if err != nil {
+			blocks = append(blocks, fmt.Sprintf("[Attached file unavailable: %s]", path))
+			continue
+		}
+		if strings.HasPrefix(mimeType, "image/") {
+			if len(data) > maxAttachmentImageBytes {
+				blocks = append(blocks, fmt.Sprintf("[Attached image too large: %s]", path))
+				continue
+			}
+			images = append(images, map[string]any{
+				"type":     "image",
+				"mimeType": mimeType,
+				"data":     base64.StdEncoding.EncodeToString(data),
+			})
+			blocks = append(blocks, fmt.Sprintf("<file name=\"%s\"></file>", path))
+			continue
+		}
+		if isTextAttachmentData(data) {
+			truncated := false
+			if len(data) > maxAttachmentTextBytes {
+				data = data[:maxAttachmentTextBytes]
+				truncated = true
+			}
+			content := string(data)
+			if truncated {
+				content += "\n...[truncated]"
+			}
+			blocks = append(blocks, fmt.Sprintf("<file name=\"%s\">\n%s\n</file>", path, content))
+			continue
+		}
+		blocks = append(blocks, fmt.Sprintf("[Attached file: %s]", path))
+	}
+	prompt := strings.TrimSpace(text)
+	if len(blocks) > 0 {
+		block := strings.Join(blocks, "\n\n")
+		if prompt != "" {
+			prompt = prompt + "\n\n" + block
+		} else {
+			prompt = block
+		}
+	}
+	meta := map[string]any{"attachments": metaItems}
+	if len(images) > 0 {
+		meta["images"] = images
+	}
+	return prompt, meta
+}
+
 func appendMessage(messages pluginapi.Signal, role string, text string, isUser bool) {
 	existing, _ := messages.Get().([]any)
 	next := make([]any, 0, len(existing)+1)
@@ -2012,7 +2305,7 @@ func queueSection() uidesc.DescNode {
 					{
 						Type:  uidesc.TypeButton,
 						ID:    "agent-queue-clear",
-						Props: map[string]any{"text": "Clear queue", "bg": agentPanelBg, "color": agentTextMuted, "padding": []int{4, 8}, "radius": 6, "fontSize": 11},
+						Props: map[string]any{"text": "Clear queue", "bg": agentPanelBg, "color": agentTextMuted, "hoverBg": agentHoverBg, "padding": []int{4, 8}, "radius": 6, "fontSize": 11},
 						On: map[string]uidesc.CommandRef{
 							"click": {Command: "agent.clear_queue"},
 						},

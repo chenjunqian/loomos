@@ -98,6 +98,23 @@ func main() {
 		}
 		return paths[0], true, nil
 	})
+	h.SetFilePicker(func(ctx context.Context, title string, multiple bool) ([]string, error) {
+		if title == "" {
+			title = "Attach files"
+		}
+		parent := winCtl.MainWindow()
+		paths, err := gom.Dialog.Open(gom.OpenDialogOptions{
+			Parent:      parent,
+			Title:       title,
+			ButtonLabel: "Attach",
+			Directory:   false,
+			Multiple:    multiple,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return paths, nil
+	})
 	h.SetClipboardWriter(func(text string) error {
 		gom.Clipboard.WriteText(text)
 		return nil
