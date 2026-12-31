@@ -117,3 +117,31 @@ func TestScopeResourcesUnwindInReverseOrder(t *testing.T) {
 		t.Fatal("signal still registered after dispose")
 	}
 }
+
+func TestScopeOpenPath(t *testing.T) {
+	root := cordis.New()
+	h := New()
+	scope := h.Scope(root, "test-plugin")
+
+	if err := scope.OpenPath("/tmp/workspace"); err == nil {
+		t.Fatal("OpenPath without installed opener succeeded")
+	}
+	var opened string
+	h.SetPathOpener(func(path string) error {
+		opened = path
+		return nil
+	})
+	if err := scope.OpenPath("/tmp/workspace"); err != nil {
+		t.Fatalf("OpenPath() = %v", err)
+	}
+	if opened != "/tmp/workspace" {
+		t.Fatalf("opened path = %q", opened)
+	}
+	if err := scope.OpenPath(""); err == nil {
+		t.Fatal("OpenPath with empty path succeeded")
+	}
+	root.Fiber().Dispose()
+	if err := scope.OpenPath("/tmp/workspace"); err == nil {
+		t.Fatal("OpenPath on disposed scope succeeded")
+	}
+}

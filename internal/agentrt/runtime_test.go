@@ -450,6 +450,97 @@ func TestDiscardedUnusedNewSessionStaysDeletedAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestSwitchSessionFocusesItsWorkspace(t *testing.T) {
+	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
+	h.EnsureSignal("shell.order_mode", "workspace")
+	h.EnsureSignal("shell.search_query", "")
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	recA, err := rt.NewSession("Alpha task", dirA, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recB, err := rt.NewSession("Beta task", dirB, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rt.ActiveWorkspace(); got != dirB {
+		t.Fatalf("active workspace after NewSession B = %q, want %q", got, dirB)
+	}
+
+	// Manually focusing workspace A then selecting a session in B must move
+	// workspace focus back to B.
+	if _, err := h.ExecCommand(context.Background(), "workspace.select", []any{dirA}); err != nil {
+		t.Fatalf("workspace.select: %v", err)
+	}
+	if got := rt.ActiveWorkspace(); got != dirA {
+		t.Fatalf("active workspace after workspace.select = %q, want %q", got, dirA)
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{recB.ID}); err != nil {
+		t.Fatalf("session.switch to B: %v", err)
+	}
+	if got := rt.ActiveWorkspace(); got != dirB {
+		t.Fatalf("active workspace after switching to B = %q, want %q", got, dirB)
+	}
+	if got, _ := h.SignalValue("workspace.active"); got != dirB {
+		t.Fatalf("workspace.active = %#v, want %q", got, dirB)
+	}
+	view, _ := h.SignalValue("sessions.view")
+	rows, _ := view.([]any)
+	activeRows := 0
+	for _, raw := range rows {
+		row, _ := raw.(map[string]any)
+		if row["is_workspace"] != true {
+			continue
+		}
+		active, _ := row["active"].(bool)
+		if row["path"] == dirB {
+			if !active || row["bg"] != "#303030" {
+				t.Fatalf("workspace B row not highlighted: %#v", row)
+			}
+			activeRows++
+		} else if active {
+			t.Fatalf("unexpected active workspace row: %#v", row)
+		}
+	}
+	if activeRows != 1 {
+		t.Fatalf("active workspace rows = %d, want 1", activeRows)
+	}
+
+	// Switching back to session A highlights workspace A.
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{recA.ID}); err != nil {
+		t.Fatalf("session.switch to A: %v", err)
+	}
+	if got := rt.ActiveWorkspace(); got != dirA {
+		t.Fatalf("active workspace after switching to A = %q, want %q", got, dirA)
+	}
+
+	// Selecting a session with no workspace clears the focused workspace.
+	loose, err := rt.NewSession("Loose task", "", "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{loose.ID}); err != nil {
+		t.Fatalf("session.switch to loose: %v", err)
+	}
+	if got := rt.ActiveWorkspace(); got != "" {
+		t.Fatalf("active workspace after loose session = %q, want empty", got)
+	}
+	if got, _ := h.SignalValue("workspace.active"); got != "" {
+		t.Fatalf("workspace.active after loose session = %#v, want empty", got)
+	}
+	if view, _ := h.SignalValue("sessions.view"); view != nil {
+		rows, _ := view.([]any)
+		for _, raw := range rows {
+			row, _ := raw.(map[string]any)
+			if row["is_workspace"] == true && row["active"] == true {
+				t.Fatalf("stale active workspace row after loose session: %#v", row)
+			}
+		}
+	}
+}
+
 func TestSessionViewWithoutWorkspaceHasNoDefaultGroup(t *testing.T) {
 	rt, h, _, _ := setupRuntime(t, &mockAdapter{})
 	h.EnsureSignal("shell.order_mode", "workspace")
@@ -1641,5 +1732,283 @@ func TestGenericCrossAdapterModelAndThinkingSelection(t *testing.T) {
 	thinkStr = fmt.Sprint(thinkRaw)
 	if strings.Contains(thinkStr, "xhigh") {
 		t.Fatalf("thinking_choices kept stale provider-b levels: %s", thinkStr)
+	}
+}
+
+func TestWorkspaceRenameOpenAndDelete(t *testing.T) {
+	rt, h, store, _ := setupRuntime(t, &mockAdapter{})
+	h.EnsureSignal("shell.order_mode", "workspace")
+	h.EnsureSignal("shell.search_query", "")
+	h.EnsureSignal("shell.workspace_options_id", "")
+	h.EnsureSignal("shell.workspace_rename_id", "")
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	recA, err := rt.NewSession("Alpha task", dirA, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.NewSession("Beta task", dirB, "mock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.ExecCommand(context.Background(), "workspace.select", []any{dirA}); err != nil {
+		t.Fatalf("workspace.select: %v", err)
+	}
+
+	// Rename updates the workspace row title and active workspace name.
+	if _, err := h.ExecCommand(context.Background(), "workspace.rename", []any{dirA, "Custom Alpha"}); err != nil {
+		t.Fatalf("workspace.rename: %v", err)
+	}
+	if got, _ := h.SignalValue("workspace.active_name"); got != "Custom Alpha" {
+		t.Fatalf("workspace.active_name = %#v, want Custom Alpha", got)
+	}
+	hasRenamed := false
+	view, _ := h.SignalValue("sessions.view")
+	for _, raw := range view.([]any) {
+		row, _ := raw.(map[string]any)
+		if row["is_workspace"] == true && row["path"] == dirA {
+			if row["title"] != "Custom Alpha" {
+				t.Fatalf("renamed workspace row title = %#v", row["title"])
+			}
+			hasRenamed = true
+		}
+	}
+	if !hasRenamed {
+		t.Fatalf("renamed workspace row missing: %#v", view)
+	}
+
+	// Open in file manager delegates to the host path opener.
+	var opened string
+	h.SetPathOpener(func(path string) error {
+		opened = path
+		return nil
+	})
+	if _, err := h.ExecCommand(context.Background(), "workspace.open_folder", []any{dirA}); err != nil {
+		t.Fatalf("workspace.open_folder: %v", err)
+	}
+	if opened != dirA {
+		t.Fatalf("opened path = %q, want %q", opened, dirA)
+	}
+
+	// The renamed workspace and its session survive restart.
+	rt.Close()
+	h2 := host.New()
+	h2.EnsureSignal("shell.order_mode", "workspace")
+	h2.EnsureSignal("shell.search_query", "")
+	h2.EnsureSignal("shell.workspace_options_id", "")
+	h2.EnsureSignal("shell.workspace_rename_id", "")
+	rt2 := agentrt.New(h2, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt2.Close)
+	view, _ = h2.SignalValue("sessions.view")
+	foundRenamed := false
+	for _, raw := range view.([]any) {
+		row, _ := raw.(map[string]any)
+		if row["is_workspace"] == true && row["path"] == dirA && row["title"] == "Custom Alpha" {
+			foundRenamed = true
+		}
+	}
+	if !foundRenamed {
+		t.Fatalf("renamed workspace not restored after restart: %#v", view)
+	}
+
+	// Delete removes the workspace from loomos and hides its sessions, while
+	// leaving the other workspace intact.
+	if _, err := h2.ExecCommand(context.Background(), "workspace.delete", []any{dirA}); err != nil {
+		t.Fatalf("workspace.delete: %v", err)
+	}
+	for _, ws := range rt2.Workspaces() {
+		if ws == dirA {
+			t.Fatalf("deleted workspace %q still listed", dirA)
+		}
+	}
+	if got := rt2.ActiveWorkspace(); got == dirA {
+		t.Fatalf("deleted workspace still active")
+	}
+	view, _ = h2.SignalValue("sessions.view")
+	for _, raw := range view.([]any) {
+		row, _ := raw.(map[string]any)
+		if row["path"] == dirA || row["id"] == recA.ID {
+			t.Fatalf("deleted workspace row/session still visible: %#v", row)
+		}
+	}
+	rt2.Close()
+
+	// Deletion persists across restart.
+	h3 := host.New()
+	h3.EnsureSignal("shell.order_mode", "workspace")
+	h3.EnsureSignal("shell.search_query", "")
+	h3.EnsureSignal("shell.workspace_options_id", "")
+	h3.EnsureSignal("shell.workspace_rename_id", "")
+	rt3 := agentrt.New(h3, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt3.Close)
+	for _, ws := range rt3.Workspaces() {
+		if ws == dirA {
+			t.Fatalf("deleted workspace %q reappeared after restart", dirA)
+		}
+	}
+	view, _ = h3.SignalValue("sessions.view")
+	for _, raw := range view.([]any) {
+		row, _ := raw.(map[string]any)
+		if row["path"] == dirA || row["id"] == recA.ID {
+			t.Fatalf("deleted workspace reappeared in sidebar after restart: %#v", row)
+		}
+	}
+}
+
+func TestLoadedSessionPreservesUpdatedAt(t *testing.T) {
+	dir := t.TempDir()
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	rec := pluginapi.SessionRecord{
+		ID:        "ls_old_session",
+		Title:     "Old session",
+		Workspace: filepath.Base(dir),
+		CWD:       dir,
+		AdapterID: "mock",
+		Status:    "idle",
+		CreatedAt: old.Add(-time.Hour),
+		UpdatedAt: old,
+		Meta:      map[string]any{"active": false},
+	}
+	if err := store.SaveIndex(context.Background(), []pluginapi.SessionRecord{rec}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendEvents(context.Background(), rec.ID, []pluginapi.AgentEvent{
+		{Type: "text", TurnID: "t1", BlockID: "b1", Payload: map[string]any{"role": "assistant", "text": "hello", "done": true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := host.New()
+	h.SetStateRoot(dir)
+	root := cordis.New()
+	t.Cleanup(func() { root.Fiber().Dispose() })
+	scope := h.Scope(root, "test.adapter")
+	scope.AgentAdapter(pluginapi.AgentAdapterDescriptor{ID: "mock", DisplayName: "Mock"}, &mockAdapter{})
+	h.EnsureSignal("shell.order_mode", "workspace")
+	h.EnsureSignal("shell.search_query", "")
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+
+	if _, err := h.ExecCommand(context.Background(), "session.switch", []any{rec.ID}); err != nil {
+		t.Fatalf("session.switch: %v", err)
+	}
+	found := false
+	for _, got := range rt.ListSessions() {
+		if got.ID != rec.ID {
+			continue
+		}
+		found = true
+		if !got.UpdatedAt.Equal(old) {
+			t.Fatalf("loaded UpdatedAt = %v, want %v", got.UpdatedAt, old)
+		}
+	}
+	if !found {
+		t.Fatal("loaded session missing from list")
+	}
+	view, _ := h.SignalValue("sessions.view")
+	for _, raw := range view.([]any) {
+		row, _ := raw.(map[string]any)
+		if row["id"] == rec.ID {
+			if row["updated_label"] == "now" {
+				t.Fatalf("loaded session shown as updated now: %#v", row)
+			}
+			if row["updated_label"] != "2d" {
+				t.Fatalf("loaded session updated_label = %#v, want 2d", row["updated_label"])
+			}
+		}
+	}
+}
+
+func TestWorkspaceCollapseToggleAndPersistence(t *testing.T) {
+	rt, h, store, _ := setupRuntime(t, &mockAdapter{})
+	h.EnsureSignal("shell.order_mode", "workspace")
+	h.EnsureSignal("shell.search_query", "")
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	recA, err := rt.NewSession("Alpha task", dirA, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recB, err := rt.NewSession("Beta task", dirB, "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+
+	viewRows := func(hostRef *host.Host) []map[string]any {
+		t.Helper()
+		if _, err := hostRef.ExecCommand(context.Background(), "session.view.refresh", nil); err != nil {
+			t.Fatalf("session.view.refresh: %v", err)
+		}
+		v, _ := hostRef.SignalValue("sessions.view")
+		rows, _ := v.([]any)
+		out := make([]map[string]any, 0, len(rows))
+		for _, raw := range rows {
+			row, _ := raw.(map[string]any)
+			out = append(out, row)
+		}
+		return out
+	}
+	findRow := func(rows []map[string]any, id string) map[string]any {
+		for _, row := range rows {
+			if row["id"] == id {
+				return row
+			}
+		}
+		return nil
+	}
+
+	if _, err := h.ExecCommand(context.Background(), "workspace.toggle", []any{dirA}); err != nil {
+		t.Fatalf("workspace.toggle collapse: %v", err)
+	}
+	if got := rt.ActiveWorkspace(); got != dirA {
+		t.Fatalf("active workspace after toggle = %q, want %q", got, dirA)
+	}
+	rows := viewRows(h)
+	if findRow(rows, recA.ID) != nil {
+		t.Fatalf("collapsed workspace session still visible: %#v", rows)
+	}
+	if findRow(rows, recB.ID) == nil {
+		t.Fatalf("other workspace session hidden: %#v", rows)
+	}
+	wsA := findRow(rows, "ws:"+dirA)
+	if wsA == nil || wsA["collapsed"] != true || wsA["chevron_icon"] != "chevron-right" {
+		t.Fatalf("collapsed workspace row = %#v", wsA)
+	}
+
+	if _, err := h.ExecCommand(context.Background(), "workspace.toggle", []any{dirA}); err != nil {
+		t.Fatalf("workspace.toggle expand: %v", err)
+	}
+	rows = viewRows(h)
+	if findRow(rows, recA.ID) == nil {
+		t.Fatalf("expanded workspace session hidden: %#v", rows)
+	}
+	wsA = findRow(rows, "ws:"+dirA)
+	if wsA == nil || wsA["collapsed"] != false || wsA["chevron_icon"] != "chevron-down" {
+		t.Fatalf("expanded workspace row = %#v", wsA)
+	}
+
+	if _, err := h.ExecCommand(context.Background(), "workspace.toggle", []any{dirA}); err != nil {
+		t.Fatalf("workspace.toggle collapse again: %v", err)
+	}
+	rt.Close()
+
+	h2 := host.New()
+	h2.EnsureSignal("shell.order_mode", "workspace")
+	h2.EnsureSignal("shell.search_query", "")
+	rt2 := agentrt.New(h2, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt2.Close)
+	rows = viewRows(h2)
+	if findRow(rows, recA.ID) != nil {
+		t.Fatalf("persisted collapsed workspace session visible: %#v", rows)
+	}
+	wsA = findRow(rows, "ws:"+dirA)
+	if wsA == nil || wsA["collapsed"] != true {
+		t.Fatalf("persisted collapsed workspace row = %#v", wsA)
 	}
 }

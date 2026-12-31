@@ -405,6 +405,34 @@ func (h *Host) PickFiles(ctx context.Context, title string, multiple bool) ([]st
 	return out, nil
 }
 
+// PathOpener opens a local file or folder with the system default handler.
+type PathOpener func(path string) error
+
+// SetPathOpener installs the native path opener used by HostAPI.OpenPath.
+func (h *Host) SetPathOpener(opener PathOpener) {
+	h.mu.Lock()
+	h.pathOpener = opener
+	h.mu.Unlock()
+}
+
+// OpenPath opens a local file or folder with the configured native opener.
+func (h *Host) OpenPath(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return fmt.Errorf("path must not be empty")
+	}
+	if strings.ContainsAny(path, "\r\n\x00") {
+		return fmt.Errorf("path contains invalid control characters")
+	}
+	h.mu.RLock()
+	opener := h.pathOpener
+	h.mu.RUnlock()
+	if opener == nil {
+		return fmt.Errorf("path opener is not available")
+	}
+	return opener(path)
+}
+
 // SetClipboardWriter installs the host clipboard writer used by WriteClipboard.
 func (h *Host) SetClipboardWriter(writer func(string) error) {
 	h.mu.Lock()

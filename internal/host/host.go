@@ -57,6 +57,7 @@ type Host struct {
 	windows          map[windowKey]*windowEntry
 	secretBackend    SecretBackend
 	urlOpener        func(string) error
+	pathOpener       func(string) error
 }
 
 // New creates an empty Host.

@@ -75,6 +75,7 @@ func main() {
 	winCtl := newAppWindowController(h)
 	h.SetWindowController(winCtl)
 	h.SetURLOpener(func(raw string) error { return gom.Shell.OpenExternal(raw) })
+	h.SetPathOpener(func(path string) error { return gom.Shell.OpenPath(path) })
 	h.SetSecretBackend(newHostSecretBackend(home, logger))
 	h.SetFolderPicker(func(ctx context.Context, title, defaultPath string) (string, bool, error) {
 		if title == "" {

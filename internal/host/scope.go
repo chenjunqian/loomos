@@ -757,3 +757,11 @@ func (s *pluginScope) OpenExternalURL(raw string) error {
 	}
 	return s.host.OpenExternalURL(raw)
 }
+
+// OpenPath opens a local file or folder with the host's default application.
+func (s *pluginScope) OpenPath(path string) error {
+	if !s.active.Load() {
+		return fmt.Errorf("plugin %s is not active", s.plugin)
+	}
+	return s.host.OpenPath(path)
+}

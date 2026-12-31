@@ -450,6 +450,30 @@ func (r *Runtime) uiSessionRenameID() string {
 	return ""
 }
 
+func (r *Runtime) uiWorkspaceOptionsID() string {
+	if r.host == nil {
+		return ""
+	}
+	if v, ok := r.host.SignalValue("shell.workspace_options_id"); ok {
+		if s, _ := v.(string); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func (r *Runtime) uiWorkspaceRenameID() string {
+	if r.host == nil {
+		return ""
+	}
+	if v, ok := r.host.SignalValue("shell.workspace_rename_id"); ok {
+		if s, _ := v.(string); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func sessionArchived(rec pluginapi.SessionRecord) bool {
 	if rec.Meta == nil {
 		return false
@@ -486,7 +510,22 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) ([]*sessionGr
 	for k, v := range r.workspaceSeq {
 		seqMap[k] = v
 	}
+	nameMap := make(map[string]string, len(r.workspaceNames))
+	for k, v := range r.workspaceNames {
+		if strings.TrimSpace(v) != "" {
+			nameMap[k] = v
+		}
+	}
 	r.mu.Unlock()
+	displayName := func(path, fallback string) string {
+		if name := strings.TrimSpace(nameMap[path]); name != "" {
+			return name
+		}
+		if name := workspaceName(path); name != "" {
+			return name
+		}
+		return fallback
+	}
 	for _, path := range known {
 		key := normalizeWorkspacePath(path)
 		if key == "" {
@@ -495,7 +534,7 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) ([]*sessionGr
 		if _, exists := byKey[key]; exists {
 			continue
 		}
-		g := &sessionGroup{path: key, name: workspaceName(key), created: createdMap[key], createdSeq: seqMap[key]}
+		g := &sessionGroup{path: key, name: displayName(key, ""), created: createdMap[key], createdSeq: seqMap[key]}
 		byKey[key] = g
 		order = append(order, g)
 	}
@@ -509,11 +548,7 @@ func (r *Runtime) sessionGroups(records []pluginapi.SessionRecord) ([]*sessionGr
 		}
 		g := byKey[key]
 		if g == nil {
-			name := workspaceName(key)
-			if name == "" {
-				name = rec.Workspace
-			}
-			g = &sessionGroup{path: key, name: name, created: createdMap[key], createdSeq: seqMap[key]}
+			g = &sessionGroup{path: key, name: displayName(key, rec.Workspace), created: createdMap[key], createdSeq: seqMap[key]}
 			byKey[key] = g
 			order = append(order, g)
 		}
@@ -618,7 +653,11 @@ func (r *Runtime) projectSessionView(records []pluginapi.SessionRecord) []any {
 	})
 	out := make([]any, 0, len(groups)+len(records))
 	for _, g := range groups {
-		out = append(out, workspaceRow(g, 0, activeWorkspace))
+		wsRow := r.workspaceRow(g, 0, activeWorkspace)
+		out = append(out, wsRow)
+		if collapsed, _ := wsRow["collapsed"].(bool); collapsed {
+			continue
+		}
 		for _, rec := range g.sessions {
 			row := r.sessionRow(rec, activeID)
 			row["indent"] = 20
@@ -631,29 +670,56 @@ func (r *Runtime) projectSessionView(records []pluginapi.SessionRecord) []any {
 	return out
 }
 
-func workspaceRow(g *sessionGroup, indent int, activeWorkspace string) map[string]any {
+func (r *Runtime) workspaceIsCollapsed(path string) bool {
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return false
+	}
+	r.mu.Lock()
+	collapsed := r.workspaceCollapsed[path]
+	r.mu.Unlock()
+	return collapsed
+}
+
+func (r *Runtime) workspaceRow(g *sessionGroup, indent int, activeWorkspace string) map[string]any {
 	color := "#c2c2c2"
 	iconColor := "#8a8a8a"
+	bg := ""
 	active := g.path != "" && g.path == activeWorkspace
 	if active {
-		color = "#f0f0f0"
+		bg = "#303030"
+		color = "#f5f5f5"
 		iconColor = "#8fb0ff"
 	}
+	optionsID := r.uiWorkspaceOptionsID()
+	renameID := r.uiWorkspaceRenameID()
+	optionsOpen := optionsID != "" && optionsID == g.path
+	renameOpen := renameID != "" && renameID == g.path
+	collapsed := r.workspaceIsCollapsed(g.path)
+	chevron := "chevron-down"
+	if collapsed {
+		chevron = "chevron-right"
+	}
 	return map[string]any{
-		"id":           "ws:" + g.path,
-		"kind":         "workspace",
-		"is_workspace": true,
-		"is_session":   false,
-		"title":        g.name,
-		"workspace":    g.name,
-		"path":         g.path,
-		"cwd":          g.path,
-		"indent":       indent,
-		"active":       active,
-		"count":        len(g.sessions),
-		"color":        color,
-		"icon_color":   iconColor,
-		"bg":           "",
+		"id":                 "ws:" + g.path,
+		"kind":               "workspace",
+		"is_workspace":       true,
+		"is_session":         false,
+		"title":              g.name,
+		"workspace":          g.name,
+		"path":               g.path,
+		"cwd":                g.path,
+		"indent":             indent,
+		"active":             active,
+		"collapsed":          collapsed,
+		"chevron_icon":       chevron,
+		"options_open":       optionsOpen,
+		"rename_open":        renameOpen,
+		"show_workspace_row": !renameOpen,
+		"count":              len(g.sessions),
+		"color":              color,
+		"icon_color":         iconColor,
+		"bg":                 bg,
 	}
 }
 
@@ -738,6 +804,9 @@ func (r *Runtime) projectWorkspaceTree(groups []*sessionGroup, activeID, activeW
 			if node.path == "" {
 				node.path = g.path
 			}
+			if strings.TrimSpace(g.name) != "" && g.name != workspaceName(g.path) && len(names) > 0 {
+				node.name = g.name
+			}
 		}
 	}
 	sort.SliceStable(rootOrder, func(i, j int) bool {
@@ -755,7 +824,10 @@ func (r *Runtime) appendTreeNodes(out *[]any, nodes map[string]*workspaceTreeNod
 			continue
 		}
 		g := &sessionGroup{path: node.path, name: node.name, sessions: node.sessions}
-		*out = append(*out, workspaceRow(g, node.indent, activeWorkspace))
+		*out = append(*out, r.workspaceRow(g, node.indent, activeWorkspace))
+		if r.workspaceIsCollapsed(node.path) {
+			continue
+		}
 		for _, rec := range node.sessions {
 			row := r.sessionRow(rec, activeID)
 			row["indent"] = node.indent + 20

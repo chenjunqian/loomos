@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -42,29 +44,31 @@ type Runtime struct {
 	host  *host.Host
 	store *sessionstore.Store
 
-	mu                sync.Mutex
-	emitCount         int
-	emitWait          chan struct{}
-	sessions          map[string]*sessionState
-	activeID          string
-	preferredAdapter  string
-	preferredModel    string
-	adapterModels     map[string]pluginapi.AgentOption
-	workspace         string
-	workspaces        []string
-	workspaceCreated  map[string]time.Time
-	workspaceSeq      map[string]uint64
-	workspaceSeqNext  uint64
-	workspaceMu       sync.Mutex
-	activateMu        sync.Mutex
-	dirty             map[string]bool
-	flushTimer        *time.Timer
-	closed            bool
-	maxWarm           int
-	windowBlocks      int
-	projectorInterval time.Duration
-	idleTimeout       time.Duration
-	disposers         []pluginapi.Disposer
+	mu                 sync.Mutex
+	emitCount          int
+	emitWait           chan struct{}
+	sessions           map[string]*sessionState
+	activeID           string
+	preferredAdapter   string
+	preferredModel     string
+	adapterModels      map[string]pluginapi.AgentOption
+	workspace          string
+	workspaces         []string
+	workspaceNames     map[string]string
+	workspaceCollapsed map[string]bool
+	workspaceCreated   map[string]time.Time
+	workspaceSeq       map[string]uint64
+	workspaceSeqNext   uint64
+	workspaceMu        sync.Mutex
+	activateMu         sync.Mutex
+	dirty              map[string]bool
+	flushTimer         *time.Timer
+	closed             bool
+	maxWarm            int
+	windowBlocks       int
+	projectorInterval  time.Duration
+	idleTimeout        time.Duration
+	disposers          []pluginapi.Disposer
 
 	blobWG sync.WaitGroup
 	evtWG  sync.WaitGroup
@@ -119,17 +123,19 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 		}
 	}
 	r := &Runtime{
-		host:              h,
-		store:             store,
-		sessions:          map[string]*sessionState{},
-		adapterModels:     map[string]pluginapi.AgentOption{},
-		workspaceCreated:  map[string]time.Time{},
-		workspaceSeq:      map[string]uint64{},
-		dirty:             map[string]bool{},
-		maxWarm:           clampInt(cfg.MaxWarmSessions, 1, 64),
-		windowBlocks:      clampInt(cfg.WindowBlocks, 10, 2000),
-		projectorInterval: cfg.ProjectorInterval,
-		idleTimeout:       cfg.IdleTimeout,
+		host:               h,
+		store:              store,
+		sessions:           map[string]*sessionState{},
+		adapterModels:      map[string]pluginapi.AgentOption{},
+		workspaceNames:     map[string]string{},
+		workspaceCollapsed: map[string]bool{},
+		workspaceCreated:   map[string]time.Time{},
+		workspaceSeq:       map[string]uint64{},
+		dirty:              map[string]bool{},
+		maxWarm:            clampInt(cfg.MaxWarmSessions, 1, 64),
+		windowBlocks:       clampInt(cfg.WindowBlocks, 10, 2000),
+		projectorInterval:  cfg.ProjectorInterval,
+		idleTimeout:        cfg.IdleTimeout,
 	}
 	if r.projectorInterval <= 0 {
 		r.projectorInterval = DefaultProjectorInterval
@@ -155,6 +161,7 @@ func New(h *host.Host, store *sessionstore.Store, opts ...Options) *Runtime {
 			r.flushActiveMeta()
 		}))
 	}
+	r.loadWorkspaceNames()
 	r.loadIndex()
 	if h != nil {
 		// Restore the active workspace from the restored active session so the
@@ -247,6 +254,11 @@ func (r *Runtime) registerCommands() {
 		{"workspace.add", r.cmdAddWorkspace},
 		{"workspace.select", r.cmdSelectWorkspace},
 		{"workspace.new_session", r.cmdNewSessionInWorkspace},
+		{"workspace.rename", r.cmdRenameWorkspace},
+		{"workspace.open_folder", r.cmdOpenWorkspaceFolder},
+		{"workspace.delete", r.cmdDeleteWorkspace},
+		{"workspace.toggle", r.cmdToggleWorkspace},
+		{"workspace.toggle_collapse", r.cmdToggleWorkspace},
 		{"interaction.reply", r.cmdInteractionReply},
 		{"tool.expand", r.cmdToolExpand},
 		{"tool.toggle", r.cmdToolToggle},
@@ -301,7 +313,12 @@ func (r *Runtime) loadIndex() {
 		if rec.Status != status {
 			rec.Status = status
 		}
-		if rec.CWD != "" {
+		// Legacy index entries may lack updated_at; prefer created_at over
+		// rendering them as unknown or stamping them with load time.
+		if rec.UpdatedAt.IsZero() && !rec.CreatedAt.IsZero() {
+			rec.UpdatedAt = rec.CreatedAt
+		}
+		if rec.CWD != "" && !sessionArchived(rec) {
 			created := rec.CreatedAt
 			if created.IsZero() {
 				created = rec.UpdatedAt
@@ -596,6 +613,120 @@ func normalizeWorkspacePath(path string) string {
 	return filepath.Clean(path)
 }
 
+// workspaceDisplayName returns the user-assigned display name for path, or the
+// folder basename when it has not been renamed.
+func (r *Runtime) workspaceDisplayName(path string) string {
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return ""
+	}
+	r.mu.Lock()
+	name := ""
+	if r.workspaceNames != nil {
+		name = strings.TrimSpace(r.workspaceNames[path])
+	}
+	r.mu.Unlock()
+	if name != "" {
+		return name
+	}
+	return workspaceName(path)
+}
+
+type workspaceMetadata struct {
+	Names     map[string]string `json:"names,omitempty"`
+	Collapsed map[string]bool   `json:"collapsed,omitempty"`
+}
+
+func (r *Runtime) workspaceMetadataPath() string {
+	if r.store == nil {
+		return ""
+	}
+	return filepath.Join(r.store.Root(), "workspaces.json")
+}
+
+func (r *Runtime) loadWorkspaceNames() {
+	path := r.workspaceMetadataPath()
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var meta workspaceMetadata
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return
+	}
+	r.mu.Lock()
+	if r.workspaceNames == nil {
+		r.workspaceNames = map[string]string{}
+	}
+	if r.workspaceCollapsed == nil {
+		r.workspaceCollapsed = map[string]bool{}
+	}
+	for k, v := range meta.Names {
+		key := normalizeWorkspacePath(k)
+		name := strings.TrimSpace(v)
+		if key == "" || name == "" {
+			continue
+		}
+		r.workspaceNames[key] = name
+	}
+	for k, v := range meta.Collapsed {
+		if !v {
+			continue
+		}
+		key := normalizeWorkspacePath(k)
+		if key != "" {
+			r.workspaceCollapsed[key] = true
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runtime) persistWorkspaceNames() {
+	path := r.workspaceMetadataPath()
+	if path == "" {
+		return
+	}
+	r.mu.Lock()
+	names := make(map[string]string, len(r.workspaceNames))
+	for k, v := range r.workspaceNames {
+		if strings.TrimSpace(v) != "" {
+			names[k] = v
+		}
+	}
+	collapsed := make(map[string]bool, len(r.workspaceCollapsed))
+	for k, v := range r.workspaceCollapsed {
+		if v {
+			collapsed[k] = true
+		}
+	}
+	r.mu.Unlock()
+	data, err := json.MarshalIndent(workspaceMetadata{Names: names, Collapsed: collapsed}, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".workspaces-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	_ = os.Rename(tmpName, path)
+}
+
 func (r *Runtime) noteWorkspaceCreatedLocked(path string, createdAt time.Time) {
 	path = normalizeWorkspacePath(path)
 	if path == "" {
@@ -672,7 +803,7 @@ func (r *Runtime) projectWorkspace() {
 	}
 	path := r.ActiveWorkspace()
 	r.host.SetSignalValueIfExists("workspace.active", path)
-	r.host.SetSignalValueIfExists("workspace.active_name", workspaceName(path))
+	r.host.SetSignalValueIfExists("workspace.active_name", r.workspaceDisplayName(path))
 }
 
 func workspaceName(path string) string {
@@ -728,6 +859,125 @@ func (r *Runtime) pickWorkspace(ctx context.Context) (string, error) {
 	return path, nil
 }
 
+// RenameWorkspace sets a custom display name for path and persists it.
+func (r *Runtime) RenameWorkspace(path, name string) error {
+	path = normalizeWorkspacePath(path)
+	name = strings.TrimSpace(name)
+	if path == "" {
+		return fmt.Errorf("workspace path must not be empty")
+	}
+	if name == "" {
+		return fmt.Errorf("workspace name must not be empty")
+	}
+	r.mu.Lock()
+	if r.workspaceNames == nil {
+		r.workspaceNames = map[string]string{}
+	}
+	r.workspaceNames[path] = name
+	r.mu.Unlock()
+	r.persistWorkspaceNames()
+	r.projectWorkspace()
+	r.projectSessionSignals()
+	if r.host != nil {
+		r.host.Emit("workspace.renamed", map[string]any{"path": path, "name": name})
+	}
+	return nil
+}
+
+// OpenWorkspaceFolder opens path in the system file manager.
+func (r *Runtime) OpenWorkspaceFolder(path string) error {
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return fmt.Errorf("workspace path must not be empty")
+	}
+	if r.host == nil {
+		return fmt.Errorf("workspace opening requires a host")
+	}
+	return r.host.OpenPath(path)
+}
+
+// ToggleWorkspaceCollapse toggles whether the workspace's sessions are shown
+// in the sidebar, focuses the workspace, and persists the collapsed state.
+func (r *Runtime) ToggleWorkspaceCollapse(path string) (bool, error) {
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return false, fmt.Errorf("workspace path must not be empty")
+	}
+	r.mu.Lock()
+	if r.workspaceCollapsed == nil {
+		r.workspaceCollapsed = map[string]bool{}
+	}
+	collapsed := !r.workspaceCollapsed[path]
+	if collapsed {
+		r.workspaceCollapsed[path] = true
+	} else {
+		delete(r.workspaceCollapsed, path)
+	}
+	r.workspace = path
+	r.mu.Unlock()
+	r.persistWorkspaceNames()
+	r.projectWorkspace()
+	r.projectSessionSignals()
+	if r.host != nil {
+		r.host.Emit("workspace.collapsed", map[string]any{"path": path, "collapsed": collapsed})
+	}
+	return collapsed, nil
+}
+
+// DeleteWorkspace removes path from the loomos workspace list and archives its
+// sessions. Files on disk are left untouched.
+func (r *Runtime) DeleteWorkspace(path string) error {
+	path = normalizeWorkspacePath(path)
+	if path == "" {
+		return fmt.Errorf("workspace path must not be empty")
+	}
+	r.mu.Lock()
+	states := make([]*sessionState, 0, len(r.sessions))
+	for _, st := range r.sessions {
+		states = append(states, st)
+	}
+	r.mu.Unlock()
+	var sessionIDs []string
+	for _, st := range states {
+		st.mu.Lock()
+		id := st.rec.ID
+		cwd := normalizeWorkspacePath(st.rec.CWD)
+		archived := sessionArchived(st.rec)
+		st.mu.Unlock()
+		if cwd == path && !archived {
+			sessionIDs = append(sessionIDs, id)
+		}
+	}
+	for _, id := range sessionIDs {
+		if err := r.ArchiveSession(id); err != nil {
+			return err
+		}
+	}
+	r.mu.Lock()
+	kept := r.workspaces[:0]
+	for _, ws := range r.workspaces {
+		if normalizeWorkspacePath(ws) != path {
+			kept = append(kept, ws)
+		}
+	}
+	r.workspaces = kept
+	delete(r.workspaceCreated, path)
+	delete(r.workspaceSeq, path)
+	delete(r.workspaceNames, path)
+	delete(r.workspaceCollapsed, path)
+	if r.workspace == path {
+		r.workspace = ""
+	}
+	r.mu.Unlock()
+	r.persistWorkspaceNames()
+	r.projectWorkspace()
+	r.projectSessionSignals()
+	if r.host != nil {
+		r.host.Emit("workspace.deleted", map[string]any{"path": path})
+	}
+	return nil
+}
+
 // NewSession creates a new local session record and makes it active.
 func (r *Runtime) NewSession(title, cwd, adapterID string) (pluginapi.SessionRecord, error) {
 	return r.newSession(title, cwd, adapterID, false)
@@ -744,7 +994,7 @@ func (r *Runtime) newSession(title, cwd, adapterID string, pristine bool) (plugi
 	if title == "" {
 		title = "New session"
 	}
-	workspace := workspaceName(cwd)
+	workspace := r.workspaceDisplayName(cwd)
 	meta := map[string]any{}
 	if pristine {
 		meta["pristine"] = true
@@ -1086,12 +1336,13 @@ func (r *Runtime) activateSessionLocked(sessionID string) {
 		}
 		st.mu.Unlock()
 	}
-	if activeCWD != "" {
-		r.mu.Lock()
-		r.workspace = activeCWD
-		r.mu.Unlock()
-		r.projectWorkspace()
-	}
+	// Keep the focused workspace in sync with the active session: selecting a
+	// session focuses the workspace it belongs to, and a session without a
+	// workspace clears the workspace focus instead of leaving a stale one.
+	r.mu.Lock()
+	r.workspace = activeCWD
+	r.mu.Unlock()
+	r.projectWorkspace()
 	r.persistIndex()
 	r.finalizeDiscardedSession(discard)
 }
@@ -2438,6 +2689,72 @@ func (r *Runtime) cmdNewSessionInWorkspace(ctx context.Context, args []any) (any
 	}
 	r.AddWorkspace(path)
 	return r.cmdNewSession(ctx, []any{"", path})
+}
+
+func workspaceCommandPath(args []any) string {
+	for i, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if i == 0 {
+				return normalizeWorkspacePath(v)
+			}
+		case map[string]any:
+			for _, key := range []string{"path", "workspace", "cwd"} {
+				if s, ok := v[key].(string); ok && strings.TrimSpace(s) != "" {
+					return normalizeWorkspacePath(s)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (r *Runtime) cmdRenameWorkspace(ctx context.Context, args []any) (any, error) {
+	path := workspaceCommandPath(args)
+	name := ""
+	for i, arg := range args {
+		switch v := arg.(type) {
+		case string:
+			if i > 0 {
+				name = v
+			}
+		case map[string]any:
+			for _, key := range []string{"name", "title"} {
+				if s, ok := v[key].(string); ok && s != "" {
+					name = s
+				}
+			}
+		}
+	}
+	if err := r.RenameWorkspace(path, name); err != nil {
+		return nil, err
+	}
+	return r.workspaceDisplayName(path), nil
+}
+
+func (r *Runtime) cmdOpenWorkspaceFolder(ctx context.Context, args []any) (any, error) {
+	path := workspaceCommandPath(args)
+	if err := r.OpenWorkspaceFolder(path); err != nil {
+		return nil, err
+	}
+	return path, nil
+}
+
+func (r *Runtime) cmdDeleteWorkspace(ctx context.Context, args []any) (any, error) {
+	path := workspaceCommandPath(args)
+	if err := r.DeleteWorkspace(path); err != nil {
+		return nil, err
+	}
+	return path, nil
+}
+
+func (r *Runtime) cmdToggleWorkspace(ctx context.Context, args []any) (any, error) {
+	path := workspaceCommandPath(args)
+	collapsed, err := r.ToggleWorkspaceCollapse(path)
+	if err != nil {
+		return nil, err
+	}
+	return collapsed, nil
 }
 
 func (r *Runtime) cmdLoadEarlier(ctx context.Context, args []any) (any, error) {

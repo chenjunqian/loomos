@@ -460,7 +460,11 @@ func (r *Runtime) applyEventLocked(st *sessionState, ev pluginapi.AgentEvent, li
 		st.status = "idle"
 		st.rec.Status = "idle"
 	}
-	st.rec.UpdatedAt = time.Now().UTC()
+	// Replaying persisted history must not overwrite the stored last-updated
+	// timestamp, otherwise every loaded session appears updated "now".
+	if live {
+		st.rec.UpdatedAt = time.Now().UTC()
+	}
 	return nil
 }
 

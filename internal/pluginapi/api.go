@@ -111,6 +111,9 @@ type HostAPI interface {
 	CloseWindow(id string) error
 	// OpenExternalURL opens an http(s) URL with the host's default browser.
 	OpenExternalURL(url string) error
+	// OpenPath opens a local file or folder with the host's default
+	// application. Opening a folder shows it in the system file manager.
+	OpenPath(path string) error
 
 	// Logger returns a plugin-scoped logger writing into the host log file
 	// (~/.loomos/logs/). Records are tagged with the plugin ID.

@@ -171,6 +171,7 @@ type _loomos_internal_pluginapi_HostAPI struct {
 	WNavigate              func(pageID string)
 	WOn                    func(event string, handler func(payload any)) pluginapi.Disposer
 	WOpenExternalURL       func(url string) error
+	WOpenPath              func(path string) error
 	WOpenWindow            func(spec pluginapi.WindowSpec) error
 	WPage                  func(id string, provider pluginapi.PageProvider) pluginapi.Disposer
 	WPickFiles             func(ctx context.Context, title string, multiple bool) ([]string, error)
@@ -210,6 +211,7 @@ func (W _loomos_internal_pluginapi_HostAPI) On(event string, handler func(payloa
 func (W _loomos_internal_pluginapi_HostAPI) OpenExternalURL(url string) error {
 	return W.WOpenExternalURL(url)
 }
+func (W _loomos_internal_pluginapi_HostAPI) OpenPath(path string) error { return W.WOpenPath(path) }
 func (W _loomos_internal_pluginapi_HostAPI) OpenWindow(spec pluginapi.WindowSpec) error {
 	return W.WOpenWindow(spec)
 }

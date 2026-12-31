@@ -2312,3 +2312,172 @@ func TestPiInstallBannerAppearsWhenPiMissing(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestSidebarWorkspaceOptionsMenuActions(t *testing.T) {
+	h, _ := setup(t, "shell")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	recA, err := rt.NewSession("Alpha task", dirA, "loomos/model-echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.NewSession("Beta task", dirB, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+	h.Navigate("shell")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	if tt.HasText("Workspace options") {
+		t.Fatalf("workspace options button visible before hover; texts=%q", tt.Texts())
+	}
+	titleA := filepath.Base(dirA)
+	rect, ok := tt.Find(titleA)
+	if !ok {
+		t.Fatalf("workspace title %q missing; texts=%q", titleA, tt.Texts())
+	}
+	tt.Move(rect.X+min(rect.W/2, 40), rect.Y+rect.H/2)
+	tt.Frame()
+	if !tt.HasText("Workspace options") {
+		t.Fatalf("workspace options button not shown on hover; texts=%q", tt.Texts())
+	}
+	optionsBefore, ok := tt.Find("Workspace options")
+	if !ok {
+		t.Fatalf("workspace options button missing before click; texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Workspace options"); err != nil {
+		t.Fatalf("click workspace options: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("Rename workspace") && tt.HasText("Open in file manager") && tt.HasText("Delete workspace")
+	})
+	if !tt.HasText("New session in workspace") {
+		t.Fatalf("add session button hidden while options menu open; texts=%q", tt.Texts())
+	}
+	optionsOpen, ok := tt.Find("Workspace options")
+	if !ok {
+		t.Fatalf("workspace options button missing while menu open; texts=%q", tt.Texts())
+	}
+	addSessionOpen, ok := tt.Find("New session in workspace")
+	if !ok {
+		t.Fatalf("add session button missing while menu open; texts=%q", tt.Texts())
+	}
+	if optionsOpen.X != optionsBefore.X || optionsOpen.X >= addSessionOpen.X {
+		t.Fatalf("workspace action buttons shifted while menu open: options before=%+v open=%+v add=%+v", optionsBefore, optionsOpen, addSessionOpen)
+	}
+
+	// Open in file manager passes the workspace path to the host opener.
+	var opened string
+	h.SetPathOpener(func(path string) error {
+		opened = path
+		return nil
+	})
+	if err := tt.Click("Open in file manager"); err != nil {
+		t.Fatalf("click open in file manager: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for opened != dirA && time.Now().Before(deadline) {
+		tt.Frame()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if opened != dirA {
+		t.Fatalf("opened path = %q, want %q", opened, dirA)
+	}
+	waitFor(t, tt, func() bool { return !tt.HasText("Open in file manager") })
+
+	// Rename inline edits the workspace title.
+	hoverWorkspace := func(title string) {
+		t.Helper()
+		rect, ok := tt.Find(title)
+		if !ok {
+			t.Fatalf("workspace title %q missing; texts=%q", title, tt.Texts())
+		}
+		tt.Move(rect.X+min(rect.W/2, 40), rect.Y+rect.H/2)
+		tt.Frame()
+	}
+	hoverWorkspace(titleA)
+	if err := tt.Click("Workspace options"); err != nil {
+		t.Fatalf("reopen workspace options: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Rename workspace") })
+	if err := tt.Click("Rename workspace"); err != nil {
+		t.Fatalf("click rename workspace: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Rename workspace input") })
+	if err := tt.Click("Rename workspace input"); err != nil {
+		t.Fatalf("focus workspace rename input: %v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("Renamed Alpha")
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool { return !tt.HasText("Rename workspace input") && tt.HasText("Renamed Alpha") })
+
+	// Delete removes the workspace row and its session from the sidebar.
+	hoverWorkspace("Renamed Alpha")
+	if err := tt.Click("Workspace options"); err != nil {
+		t.Fatalf("reopen workspace options for delete: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Delete workspace") })
+	if err := tt.Click("Delete workspace"); err != nil {
+		t.Fatalf("click delete workspace: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return !tt.HasText("Renamed Alpha") && !tt.HasText("Alpha task") && tt.HasText("Beta task")
+	})
+	for _, ws := range rt.Workspaces() {
+		if ws == dirA {
+			t.Fatalf("deleted workspace %q still listed", dirA)
+		}
+	}
+	for _, rec := range rt.ListSessions() {
+		if rec.ID == recA.ID && rec.Meta["archived"] != true {
+			t.Fatalf("deleted workspace session not archived: %#v", rec)
+		}
+	}
+}
+
+func TestSidebarWorkspaceCollapseClick(t *testing.T) {
+	h, _ := setup(t, "shell")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	if _, err := rt.NewSession("Alpha task", dirA, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.NewSession("Beta task", dirB, "loomos/model-echo"); err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+	h.Navigate("shell")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	titleA := filepath.Base(dirA)
+	if !tt.HasText("Alpha task") || !tt.HasText("Beta task") {
+		t.Fatalf("sessions missing before collapse; texts=%q", tt.Texts())
+	}
+	if err := tt.Click(titleA); err != nil {
+		t.Fatalf("click workspace to collapse: %v", err)
+	}
+	waitFor(t, tt, func() bool { return !tt.HasText("Alpha task") && tt.HasText("Beta task") })
+	if err := tt.Click(titleA); err != nil {
+		t.Fatalf("click workspace to expand: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("Alpha task") && tt.HasText("Beta task") })
+}

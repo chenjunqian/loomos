@@ -122,6 +122,18 @@ func Init(api pluginapi.HostAPI) error {
 	if err != nil {
 		return err
 	}
+	optionsWorkspacePath, _, err := api.Signal("shell.workspace_options_id", "")
+	if err != nil {
+		return err
+	}
+	renameWorkspacePath, _, err := api.Signal("shell.workspace_rename_id", "")
+	if err != nil {
+		return err
+	}
+	renameWorkspaceValue, _, err := api.Signal("shell.workspace_rename_value", "")
+	if err != nil {
+		return err
+	}
 
 	api.Command("shell.home", func(ctx context.Context, args []any) (any, error) {
 		api.Navigate("shell")
@@ -143,6 +155,9 @@ func Init(api pluginapi.HostAPI) error {
 
 	api.Command("shell.search.toggle", func(ctx context.Context, args []any) (any, error) {
 		optionsSessionID.Set("")
+		optionsWorkspacePath.Set("")
+		renameWorkspacePath.Set("")
+		renameWorkspaceValue.Set("")
 		orderMenuOpen.Set(false)
 		open, _ := searchOpen.Get().(bool)
 		if open {
@@ -167,6 +182,9 @@ func Init(api pluginapi.HostAPI) error {
 
 	api.Command("shell.order.toggle", func(ctx context.Context, args []any) (any, error) {
 		optionsSessionID.Set("")
+		optionsWorkspacePath.Set("")
+		renameWorkspacePath.Set("")
+		renameWorkspaceValue.Set("")
 		searchOpen.Set(false)
 		open, _ := orderMenuOpen.Get().(bool)
 		orderMenuOpen.Set(!open)
@@ -194,6 +212,9 @@ func Init(api pluginapi.HostAPI) error {
 		orderRecentSelected.Set(mode == "recent")
 		orderMenuOpen.Set(false)
 		optionsSessionID.Set("")
+		optionsWorkspacePath.Set("")
+		renameWorkspacePath.Set("")
+		renameWorkspaceValue.Set("")
 		if err := refreshSessionView(api, ctx); err != nil {
 			return nil, err
 		}
@@ -213,6 +234,7 @@ func Init(api pluginapi.HostAPI) error {
 			optionsSessionID.Set("")
 		} else {
 			optionsSessionID.Set(id)
+			optionsWorkspacePath.Set("")
 			renameSessionID.Set("")
 			renameValue.Set("")
 		}
@@ -308,6 +330,124 @@ func Init(api pluginapi.HostAPI) error {
 			return nil, err
 		}
 		return id, nil
+	})
+
+	api.Command("shell.workspace.options.toggle", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		path, _ := args[0].(string)
+		if path == "" {
+			return nil, nil
+		}
+		current, _ := optionsWorkspacePath.Get().(string)
+		if current == path {
+			optionsWorkspacePath.Set("")
+		} else {
+			optionsWorkspacePath.Set(path)
+			optionsSessionID.Set("")
+			renameWorkspacePath.Set("")
+			renameWorkspaceValue.Set("")
+		}
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return path, nil
+	})
+
+	api.Command("shell.workspace.options.close", func(ctx context.Context, args []any) (any, error) {
+		current, _ := optionsWorkspacePath.Get().(string)
+		if current == "" {
+			return nil, nil
+		}
+		optionsWorkspacePath.Set("")
+		return nil, refreshSessionView(api, ctx)
+	})
+
+	api.Command("shell.workspace.rename.start", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		path, _ := args[0].(string)
+		title := ""
+		if len(args) > 1 {
+			title, _ = args[1].(string)
+		}
+		if path == "" {
+			return nil, nil
+		}
+		optionsWorkspacePath.Set("")
+		optionsSessionID.Set("")
+		renameWorkspacePath.Set(path)
+		renameWorkspaceValue.Set(title)
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return path, nil
+	})
+
+	api.Command("shell.workspace.rename.submit", func(ctx context.Context, args []any) (any, error) {
+		path := ""
+		if len(args) > 0 {
+			path, _ = args[0].(string)
+		}
+		raw, _ := renameWorkspaceValue.Get().(string)
+		name := strings.TrimSpace(raw)
+		if path != "" && name != "" {
+			if _, err := api.ExecCommand(ctx, "workspace.rename", []any{path, name}); err != nil {
+				if !strings.Contains(err.Error(), "not registered") {
+					return nil, err
+				}
+			}
+		}
+		renameWorkspacePath.Set("")
+		renameWorkspaceValue.Set("")
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return name, nil
+	})
+
+	api.Command("shell.workspace.open_folder", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		path, _ := args[0].(string)
+		if path == "" {
+			return nil, nil
+		}
+		optionsWorkspacePath.Set("")
+		if _, err := api.ExecCommand(ctx, "workspace.open_folder", []any{path}); err != nil {
+			if !strings.Contains(err.Error(), "not registered") {
+				return nil, err
+			}
+		}
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return path, nil
+	})
+
+	api.Command("shell.workspace.delete", func(ctx context.Context, args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		path, _ := args[0].(string)
+		if path == "" {
+			return nil, nil
+		}
+		optionsWorkspacePath.Set("")
+		renameWorkspacePath.Set("")
+		renameWorkspaceValue.Set("")
+		if _, err := api.ExecCommand(ctx, "workspace.delete", []any{path}); err != nil {
+			if !strings.Contains(err.Error(), "not registered") {
+				return nil, err
+			}
+		}
+		if err := refreshSessionView(api, ctx); err != nil {
+			return nil, err
+		}
+		return path, nil
 	})
 
 	api.Page("shell", func(p pluginapi.PageContext) (uidesc.DescNode, error) {
@@ -826,7 +966,7 @@ func sidebarViewRow() uidesc.DescNode {
 				ID:   "shell-view-workspace-show",
 				Bind: map[string]string{"when": "item:is_workspace"},
 				Children: []uidesc.DescNode{
-					workspaceViewRow(),
+					workspaceItemContent(),
 				},
 			},
 			{
@@ -957,6 +1097,96 @@ func sessionOptionButton(id, iconName, label, command string, args []any) uidesc
 	}
 }
 
+func workspaceItemContent() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeColumn,
+		ID:    "shell-workspace-item-content",
+		Props: map[string]any{"gap": 1},
+		Children: []uidesc.DescNode{
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-workspace-normal-show",
+				Bind: map[string]string{"when": "item:show_workspace_row"},
+				Children: []uidesc.DescNode{
+					workspaceViewRow(),
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-workspace-rename-show",
+				Bind: map[string]string{"when": "item:rename_open"},
+				Children: []uidesc.DescNode{
+					workspaceRenameRow(),
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "shell-workspace-options-menu-show",
+				Bind: map[string]string{"when": "item:options_open"},
+				Children: []uidesc.DescNode{
+					workspaceOptionsMenu(),
+				},
+			},
+		},
+	}
+}
+
+func workspaceRenameRow() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type:  uidesc.TypeRow,
+		ID:    "shell-workspace-rename-row",
+		Props: map[string]any{"gap": 6, "align": "center", "width": shellContentWidth},
+		Children: []uidesc.DescNode{
+			{Type: uidesc.TypeBox, ID: "shell-workspace-rename-indent", Props: map[string]any{"width": 0}, Bind: map[string]string{"width": "item:indent"}},
+			{
+				Type: uidesc.TypeTextInput,
+				ID:   "shell-workspace-rename-input",
+				Props: map[string]any{
+					"placeholder": "Workspace name", "label": "Rename workspace input",
+					"bg": shellPanelBg, "color": shellText, "fontSize": 12,
+					"padding": []int{5, 8}, "radius": 6, "flex": 1,
+				},
+				Bind: map[string]string{
+					"value": "signal:shell.workspace_rename_value",
+					"bg":    "signal:theme.panel_bg",
+					"color": "signal:theme.text",
+				},
+				On: map[string]uidesc.CommandRef{
+					"submit": {Command: "shell.workspace.rename.submit", Args: []any{"item:path"}},
+				},
+			},
+		},
+	}
+}
+
+func workspaceOptionsMenu() uidesc.DescNode {
+	return uidesc.DescNode{
+		Type: uidesc.TypeColumn,
+		ID:   "shell-workspace-options-menu",
+		Props: map[string]any{
+			"overlay": true, "anchorKey": "workspace-options",
+			"attachAt": "bottom-end", "attachSelf": "top-end", "margin": []int{4, 0, 0, 0},
+			"bg": shellPanelBg, "padding": 4, "gap": 2, "radius": 8, "border": 1, "borderColor": shellBorder, "width": 180,
+		},
+		Bind: map[string]string{"bg": "signal:theme.panel_bg", "borderColor": "signal:theme.border"},
+		On: map[string]uidesc.CommandRef{
+			"dismiss": {Command: "shell.workspace.options.close"},
+		},
+		Children: []uidesc.DescNode{
+			{
+				Type:  uidesc.TypeSlot,
+				ID:    "shell-workspace-menu-slot",
+				Props: map[string]any{"name": "sidebar.workspace.menu", "gap": 2},
+				Children: []uidesc.DescNode{
+					sessionOptionButton("shell-workspace-option-rename", "edit", "Rename workspace", "shell.workspace.rename.start", []any{"item:path", "item:title"}),
+					sessionOptionButton("shell-workspace-option-open", "folder", "Open in file manager", "shell.workspace.open_folder", []any{"item:path"}),
+					sessionOptionButton("shell-workspace-option-delete", "trash", "Delete workspace", "shell.workspace.delete", []any{"item:path"}),
+				},
+			},
+		},
+	}
+}
+
 func workspaceViewRow() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type: uidesc.TypeButton,
@@ -968,10 +1198,11 @@ func workspaceViewRow() uidesc.DescNode {
 		},
 		Bind: map[string]string{"bg": "item:bg", "color": "item:color"},
 		On: map[string]uidesc.CommandRef{
-			"click": {Command: "workspace.select", Args: []any{"item:path"}},
+			"click": {Command: "workspace.toggle", Args: []any{"item:path"}},
 		},
 		Children: []uidesc.DescNode{
 			{Type: uidesc.TypeBox, ID: "shell-workspace-row-indent", Props: map[string]any{"width": 0, "shrink": 0}, Bind: map[string]string{"width": "item:indent"}},
+			{Type: uidesc.TypeIcon, ID: "shell-workspace-chevron", Props: map[string]any{"name": "chevron-down", "fontSize": float32(12), "color": shellTextMuted, "shrink": 0}, Bind: map[string]string{"name": "item:chevron_icon", "color": "item:icon_color"}},
 			{Type: uidesc.TypeIcon, ID: "shell-workspace-row-icon", Props: map[string]any{"name": "folder", "fontSize": float32(14), "color": shellTextMuted, "shrink": 0}, Bind: map[string]string{"color": "item:icon_color"}},
 			{
 				Type:  uidesc.TypeText,
@@ -981,8 +1212,31 @@ func workspaceViewRow() uidesc.DescNode {
 			},
 			{
 				Type: uidesc.TypeShow,
+				ID:   "shell-workspace-options-button-show",
+				Bind: map[string]string{"when": "or:hover|item:options_open"},
+				Children: []uidesc.DescNode{
+					{
+						Type: uidesc.TypeButton,
+						ID:   "shell-workspace-options-button",
+						Props: map[string]any{
+							"text": "", "label": "Workspace options", "color": shellTextMuted, "plain": true, "hoverBg": shellSelectedBg,
+							"anchorKey": "workspace-options", "shrink": 0,
+							"padding": []int{2, 4}, "radius": 4, "fontSize": 12, "gap": 0, "align": "center", "justify": "center",
+						},
+						Bind: map[string]string{"color": "signal:theme.muted"},
+						On: map[string]uidesc.CommandRef{
+							"click": {Command: "shell.workspace.options.toggle", Args: []any{"item:path"}},
+						},
+						Children: []uidesc.DescNode{
+							iconNode("shell-workspace-options-button-icon", "more", 14, shellTextMuted, "signal:theme.muted"),
+						},
+					},
+				},
+			},
+			{
+				Type: uidesc.TypeShow,
 				ID:   "shell-workspace-add-session-show",
-				Bind: map[string]string{"when": "hover"},
+				Bind: map[string]string{"when": "or:hover|item:options_open"},
 				Children: []uidesc.DescNode{
 					{
 						Type: uidesc.TypeButton,
