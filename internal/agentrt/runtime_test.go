@@ -806,6 +806,9 @@ func TestSessionRenameCopyArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if title, _ := h.SignalValue("agent.active.title"); title != "Original title" {
+		t.Fatalf("agent.active.title after new session = %#v, want %q", title, "Original title")
+	}
 	var copied string
 	h.SetClipboardWriter(func(text string) error {
 		copied = text
@@ -823,6 +826,9 @@ func TestSessionRenameCopyArchive(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("renamed session not found: %+v", rt.ListSessions())
+	}
+	if title, _ := h.SignalValue("agent.active.title"); title != "Renamed title" {
+		t.Fatalf("agent.active.title after rename = %#v, want %q", title, "Renamed title")
 	}
 
 	if _, err := h.ExecCommand(context.Background(), "session.copy_id", []any{rec.ID}); err != nil {

@@ -1105,6 +1105,53 @@ func TestSidebarWorkspaceAddSessionButton(t *testing.T) {
 	}
 }
 
+func TestAgentHeaderTitleTracksActiveSession(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "model-echo")
+	dir := t.TempDir()
+	h.SetStateRoot(dir)
+	store, err := sessionstore.New(sessionstore.DefaultRoot(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := agentrt.New(h, store, agentrt.Options{ProjectorInterval: 5 * time.Millisecond})
+	t.Cleanup(rt.Close)
+	rec, err := rt.NewSession("Alpha session", dir, "loomos/model-echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Flush()
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	if got := countText(tt.Texts(), "Alpha session"); got != 2 {
+		t.Fatalf("active session title rendered %d times, want header and sidebar; texts=%q", got, tt.Texts())
+	}
+	if tt.HasText("Meet loomos Harness") {
+		t.Fatalf("static header title still rendered; texts=%q", tt.Texts())
+	}
+	if _, err := h.ExecCommand(context.Background(), "session.rename", []any{rec.ID, "Renamed session"}); err != nil {
+		t.Fatalf("session.rename: %v", err)
+	}
+	tt.Frame()
+	if got := countText(tt.Texts(), "Renamed session"); got != 2 {
+		t.Fatalf("renamed session title rendered %d times, want header and sidebar; texts=%q", got, tt.Texts())
+	}
+	if tt.HasText("Alpha session") {
+		t.Fatalf("stale session title still rendered; texts=%q", tt.Texts())
+	}
+}
+
+func countText(texts []string, want string) int {
+	n := 0
+	for _, text := range texts {
+		if text == want {
+			n++
+		}
+	}
+	return n
+}
+
 func TestSidebarUnusedNewSessionRemovedWhenClickingOtherSession(t *testing.T) {
 	h, _ := setup(t, "shell")
 	dir := t.TempDir()

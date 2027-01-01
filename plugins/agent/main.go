@@ -61,6 +61,7 @@ func Init(api pluginapi.HostAPI) error {
 	_, _, _ = api.Signal("agent.mentions", []any{})
 	_, _, _ = api.Signal("agent.active.adapter", "")
 	_, _, _ = api.Signal("agent.active.adapter_label", "Select agent ▾")
+	_, _, _ = api.Signal("agent.active.title", "New session")
 	menuOpen, _, menuErr := api.Signal("agent.backend_menu_open", false)
 	if menuErr != nil {
 		return menuErr
@@ -1254,8 +1255,8 @@ func agentHeader() uidesc.DescNode {
 					{
 						Type:  uidesc.TypeText,
 						ID:    "agent-header-title",
-						Props: map[string]any{"text": "Meet loomos Harness", "fontSize": 15, "bold": true, "color": "#f0f0f0"},
-						Bind:  map[string]string{"color": "signal:theme.text"},
+						Props: map[string]any{"text": "New session", "fontSize": 15, "bold": true, "color": "#f0f0f0"},
+						Bind:  map[string]string{"text": "signal:agent.active.title", "color": "signal:theme.text"},
 					},
 					{
 						Type:  uidesc.TypeRow,

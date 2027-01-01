@@ -294,6 +294,17 @@ func (r *Runtime) projectSessionSignals() {
 	view := r.projectSessionView(records)
 	r.host.SetSignalValueIfExists("sessions.view", view)
 	r.host.SetSignalValueIfExists("sessions.view_empty", len(view) == 0)
+	r.mu.Lock()
+	activeID := r.activeID
+	r.mu.Unlock()
+	activeTitle := "New session"
+	for _, rec := range records {
+		if rec.ID == activeID && strings.TrimSpace(rec.Title) != "" {
+			activeTitle = rec.Title
+			break
+		}
+	}
+	r.host.SetSignalValueIfExists("agent.active.title", activeTitle)
 }
 
 func (r *Runtime) projectSessions() []any {

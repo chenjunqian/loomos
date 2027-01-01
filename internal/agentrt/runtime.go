@@ -203,6 +203,7 @@ func (r *Runtime) registerSignals() {
 	r.host.EnsureSignal("agent.has_earlier", false)
 	r.host.EnsureSignal("agent.active.status", "idle")
 	r.host.EnsureSignal("agent.active.session", "")
+	r.host.EnsureSignal("agent.active.title", "New session")
 	r.host.EnsureSignal("agent.active.turn", "")
 	r.host.EnsureSignal("agent.active.adapter", "")
 	r.host.EnsureSignal("agent.active.adapter_label", "Select agent ▾")
