@@ -1,0 +1,6 @@
+{
+  "name": "explorer",
+  "version": "0.1.0",
+  "description": "Workspace file explorer panel with folder tree, git status colors and file viewer tabs.",
+  "entry": "main.go"
+}

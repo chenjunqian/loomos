@@ -123,6 +123,8 @@ tools and agent capabilities should follow the plugin model.
 - `plugins/embed.go` — embeds core plugin source directories via `//go:embed`.
 - `plugins/shell/` — layout and default header/sidebar/content slots.
 - `plugins/agent/` — AI agent chat page, signals, commands and slot entries.
+- `plugins/explorer/` — workspace file explorer right panel with collapsed
+  folder tree, git status colors, file viewer tabs and file content preview.
 - `plugins/model-echo/` — deterministic `model.complete` provider and
   in-process `AgentAdapter` reference plugin.
 - `plugins/adapter-acp/` — generic ACP adapter profiles (Antigravity, Claude

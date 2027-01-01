@@ -19,9 +19,10 @@ const (
 	shellAccent     = "#4d6bfe"
 	shellBorder     = "#2f2f2f"
 
-	shellSidebarWidth   = 240
-	shellCollapsedWidth = 56
-	shellContentWidth   = shellSidebarWidth - 24
+	shellSidebarWidth    = 240
+	shellSidebarMinWidth = shellSidebarWidth / 2
+	shellCollapsedWidth  = 56
+	shellContentWidth    = shellSidebarWidth - 24
 )
 
 // Init registers the shell page, theme design tokens, session list signal and
@@ -67,8 +68,14 @@ func Init(api pluginapi.HostAPI) error {
 	_, _, _ = api.Signal("sessions.view", sampleView)
 	_, _, _ = api.Signal("sessions.view_empty", false)
 	_, _, _ = api.Signal("plugins.list", []any{})
-	_, _, _ = api.Signal("workspace.active", "")
-	_, _, _ = api.Signal("workspace.active_name", "")
+	workspaceActive, _, err := api.Signal("workspace.active", "")
+	if err != nil {
+		return err
+	}
+	workspaceActiveName, _, err := api.Signal("workspace.active_name", "")
+	if err != nil {
+		return err
+	}
 
 	collapsed, _, err := api.Signal("shell.sidebar_collapsed", false)
 	if err != nil {
@@ -79,6 +86,10 @@ func Init(api pluginapi.HostAPI) error {
 		return err
 	}
 	width, _, err := api.Signal("shell.sidebar_width", shellSidebarWidth)
+	if err != nil {
+		return err
+	}
+	sidebarMinWidth, _, err := api.Signal("shell.sidebar_min_width", shellSidebarMinWidth)
 	if err != nil {
 		return err
 	}
@@ -140,17 +151,33 @@ func Init(api pluginapi.HostAPI) error {
 		return nil, nil
 	})
 
+	api.Command("shell.workspace.active", func(ctx context.Context, args []any) (any, error) {
+		path, _ := workspaceActive.Get().(string)
+		name, _ := workspaceActiveName.Get().(string)
+		return map[string]any{"path": path, "name": name}, nil
+	})
+
+	expandedSidebarWidth := any(shellSidebarWidth)
 	api.Command("shell.toggle_sidebar", func(ctx context.Context, args []any) (any, error) {
 		next, _ := collapsed.Get().(bool)
 		next = !next
 		collapsed.Set(next)
 		expanded.Set(!next)
 		if next {
+			if current := shellSignalWidth(width.Get()); current > shellCollapsedWidth {
+				expandedSidebarWidth = width.Get()
+			}
+			sidebarMinWidth.Set(shellCollapsedWidth)
 			width.Set(shellCollapsedWidth)
 		} else {
-			width.Set(shellSidebarWidth)
+			sidebarMinWidth.Set(shellSidebarMinWidth)
+			width.Set(expandedSidebarWidth)
 		}
 		return nil, nil
+	})
+
+	api.Command("shell.sidebar.width", func(ctx context.Context, args []any) (any, error) {
+		return shellSignalWidth(width.Get()), nil
 	})
 
 	api.Command("shell.search.toggle", func(ctx context.Context, args []any) (any, error) {
@@ -503,18 +530,24 @@ func sampleViewSession(id, title, adapterID, status, statusLabel string, selecte
 
 func shellPage() uidesc.DescNode {
 	return uidesc.DescNode{
-		Type:  uidesc.TypeRow,
-		ID:    "shell-root",
-		Props: map[string]any{"fill": true, "gap": 0, "bg": shellMainBg, "align": "stretch"},
-		Bind:  map[string]string{"bg": "signal:theme.bg"},
+		Type: uidesc.TypeSplit,
+		ID:   "shell-root",
+		Props: map[string]any{
+			"fill": true, "gap": 0, "bg": shellMainBg, "align": "stretch",
+			"reset": shellSidebarWidth, "secondMin": 320,
+		},
+		Bind: map[string]string{
+			"bg":       "signal:theme.bg",
+			"size":     "signal:shell.sidebar_width",
+			"firstMin": "signal:shell.sidebar_min_width",
+		},
 		Children: []uidesc.DescNode{
 			{
 				Type:  uidesc.TypeColumn,
 				ID:    "shell-sidebar-column",
-				Props: map[string]any{"width": shellSidebarWidth, "bg": shellSidebarBg, "padding": []int{10, 12}, "gap": 8},
+				Props: map[string]any{"flex": 1, "minWidth": 0, "bg": shellSidebarBg, "padding": []int{10, 12}, "gap": 8},
 				Bind: map[string]string{
-					"bg":    "signal:theme.sidebar_bg",
-					"width": "signal:shell.sidebar_width",
+					"bg": "signal:theme.sidebar_bg",
 				},
 				Children: []uidesc.DescNode{
 					{
@@ -772,7 +805,7 @@ func newSessionButton() uidesc.DescNode {
 		ID:   "shell-new-session-button",
 		Props: map[string]any{
 			"text": "", "label": "New Session", "bg": shellPanelBg, "color": shellText,
-			"padding": []int{9, 10}, "radius": 10, "width": shellContentWidth, "fontSize": 13,
+			"padding": []int{9, 10}, "radius": 10, "fontSize": 13,
 			"gap": 8, "align": "center", "justify": "center",
 		},
 		Bind: map[string]string{"bg": "signal:theme.panel_bg", "color": "signal:theme.text"},
@@ -797,7 +830,7 @@ func navButton(id, iconName, label string) uidesc.DescNode {
 		ID:   id,
 		Props: map[string]any{
 			"text": "", "label": label, "color": shellText, "plain": true, "hoverBg": shellHoverBg,
-			"padding": []int{7, 8}, "radius": 8, "width": shellContentWidth, "fontSize": 13,
+			"padding": []int{7, 8}, "radius": 8, "fontSize": 13,
 			"gap": 9, "align": "center", "justify": "start",
 		},
 		Bind: map[string]string{"color": "signal:theme.text"},
@@ -1019,7 +1052,7 @@ func sessionRenameRow() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type:  uidesc.TypeRow,
 		ID:    "shell-session-rename-row",
-		Props: map[string]any{"gap": 6, "align": "center", "width": shellContentWidth},
+		Props: map[string]any{"gap": 6, "align": "center"},
 		Children: []uidesc.DescNode{
 			{Type: uidesc.TypeBox, ID: "shell-session-rename-indent", Props: map[string]any{"width": 0}, Bind: map[string]string{"width": "item:indent"}},
 			{
@@ -1135,7 +1168,7 @@ func workspaceRenameRow() uidesc.DescNode {
 	return uidesc.DescNode{
 		Type:  uidesc.TypeRow,
 		ID:    "shell-workspace-rename-row",
-		Props: map[string]any{"gap": 6, "align": "center", "width": shellContentWidth},
+		Props: map[string]any{"gap": 6, "align": "center"},
 		Children: []uidesc.DescNode{
 			{Type: uidesc.TypeBox, ID: "shell-workspace-rename-indent", Props: map[string]any{"width": 0}, Bind: map[string]string{"width": "item:indent"}},
 			{
@@ -1193,7 +1226,7 @@ func workspaceViewRow() uidesc.DescNode {
 		ID:   "shell-workspace-row-button",
 		Props: map[string]any{
 			"text": "", "label": "", "color": shellText, "plain": true, "hoverable": true, "hoverBg": shellHoverBg,
-			"padding": []int{5, 6}, "radius": 6, "width": shellContentWidth, "fontSize": 12,
+			"padding": []int{5, 6}, "radius": 6, "fontSize": 12,
 			"gap": 6, "align": "center", "justify": "start",
 		},
 		Bind: map[string]string{"bg": "item:bg", "color": "item:color"},
@@ -1266,7 +1299,7 @@ func sessionViewRow() uidesc.DescNode {
 		ID:   "shell-session-button",
 		Props: map[string]any{
 			"text": "", "label": "", "color": shellText, "plain": true, "hoverable": true, "hoverBg": shellHoverBg,
-			"padding": []int{5, 8}, "radius": 6, "width": shellContentWidth, "height": 28, "fontSize": 12,
+			"padding": []int{5, 8}, "radius": 6, "height": 28, "fontSize": 12,
 			"gap": 6, "align": "center", "justify": "start",
 		},
 		Bind: map[string]string{"bg": "item:bg", "color": "item:color"},
@@ -1312,4 +1345,18 @@ func sessionViewRow() uidesc.DescNode {
 			},
 		},
 	}
+}
+
+func shellSignalWidth(v any) float64 {
+	switch n := v.(type) {
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	case float32:
+		return float64(n)
+	case float64:
+		return n
+	}
+	return 0
 }

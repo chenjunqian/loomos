@@ -21,6 +21,7 @@ import (
 
 	gom "github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"loomos/internal/host"
 	"loomos/internal/pluginapi"
@@ -40,9 +41,23 @@ type Renderer struct {
 	cachedTree    uidesc.DescNode
 	hasCache      bool
 
-	inputs   map[string]*string
-	navMenus map[string]*navMenuState
-	scrolls  map[string]*scrollFollowState
+	inputs    map[string]*string
+	navMenus  map[string]*navMenuState
+	scrolls   map[string]*scrollFollowState
+	splits    map[string]*float32
+	codeViews map[string]*codeViewState
+}
+
+type codeViewState struct {
+	st            *editor.State
+	buf           *editor.Buffer
+	text          string
+	hasText       bool
+	path          string
+	language      string
+	diffBase      *editor.Buffer
+	diffBaseText  string
+	syncedVersion uint64
 }
 
 type scrollFollowState struct {
@@ -72,10 +87,12 @@ type navMenuState struct {
 // New creates a renderer backed by the host registry.
 func New(h *host.Host) *Renderer {
 	return &Renderer{
-		host:     h,
-		inputs:   map[string]*string{},
-		navMenus: map[string]*navMenuState{},
-		scrolls:  map[string]*scrollFollowState{},
+		host:      h,
+		inputs:    map[string]*string{},
+		navMenus:  map[string]*navMenuState{},
+		scrolls:   map[string]*scrollFollowState{},
+		splits:    map[string]*float32{},
+		codeViews: map[string]*codeViewState{},
 	}
 }
 
@@ -84,11 +101,13 @@ func New(h *host.Host) *Renderer {
 // their own settings or tool pages.
 func NewPage(h *host.Host, pageID string) *Renderer {
 	return &Renderer{
-		host:     h,
-		pageID:   pageID,
-		inputs:   map[string]*string{},
-		navMenus: map[string]*navMenuState{},
-		scrolls:  map[string]*scrollFollowState{},
+		host:      h,
+		pageID:    pageID,
+		inputs:    map[string]*string{},
+		navMenus:  map[string]*navMenuState{},
+		scrolls:   map[string]*scrollFollowState{},
+		splits:    map[string]*float32{},
+		codeViews: map[string]*codeViewState{},
 	}
 }
 
@@ -103,6 +122,8 @@ func NewStatic(tree uidesc.DescNode) *Renderer {
 		inputs:     map[string]*string{},
 		navMenus:   map[string]*navMenuState{},
 		scrolls:    map[string]*scrollFollowState{},
+		splits:     map[string]*float32{},
+		codeViews:  map[string]*codeViewState{},
 	}
 }
 
@@ -128,6 +149,41 @@ func (r *Renderer) navMenu(group string) *navMenuState {
 		r.navMenus[group] = nav
 	}
 	return nav
+}
+
+func (r *Renderer) splitSize(key string) *float32 {
+	if r.splits == nil {
+		r.splits = map[string]*float32{}
+	}
+	size, ok := r.splits[key]
+	if !ok {
+		v := float32(0)
+		size = &v
+		r.splits[key] = size
+	}
+	return size
+}
+
+func (r *Renderer) codeView(key string) *codeViewState {
+	if r.codeViews == nil {
+		r.codeViews = map[string]*codeViewState{}
+	}
+	cv, ok := r.codeViews[key]
+	if !ok {
+		cv = &codeViewState{}
+		r.codeViews[key] = cv
+	}
+	return cv
+}
+
+func newCodeViewTheme() *editor.Theme {
+	theme := editor.DefaultTheme(ui.DarkTheme())
+	theme.Background = ui.Hex("#171717")
+	theme.Text = ui.Hex("#d4d4d4")
+	theme.Added = ui.Hex("#5ecc71")
+	theme.Modified = ui.Hex("#e2c08d")
+	theme.Deleted = ui.Hex("#ff6762")
+	return theme
 }
 
 // Content returns the MyGo window content for this renderer.
@@ -462,6 +518,10 @@ func (r *Renderer) renderNode(c *ui.Context, node uidesc.DescNode, bc bindContex
 		el.Children(func() {
 			r.renderChildren(c, node.Children, bc, path)
 		})
+	case uidesc.TypeSplit:
+		r.renderSplit(c, cc, node, bc, path)
+	case uidesc.TypeCodeView:
+		r.renderCodeView(c, cc, node, bc, path)
 	case uidesc.TypeSpacer:
 		r.applyStyle(ui.Spacer(cc), node, bc)
 	case uidesc.TypeDivider:
@@ -583,6 +643,219 @@ func (r *Renderer) renderButton(c *ui.Context, cc *ui.Context, node uidesc.DescN
 	}
 	if el.Clicked() {
 		r.runCommand(c, node.On["click"], bc)
+	}
+}
+
+func (r *Renderer) renderCodeView(c *ui.Context, cc *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	props := r.resolvedProps(node, bc)
+	text := r.textValue(node, bc)
+	stateKey := nodeKey(node, path)
+	if custom := propString(props, "key"); custom != "" {
+		stateKey += ":" + custom
+	}
+	cv := r.codeView(stateKey)
+	if cv.buf == nil {
+		cv.buf = editor.NewBuffer("")
+		cv.st = &editor.State{
+			Buffer:   cv.buf,
+			ReadOnly: true,
+			Theme:    newCodeViewTheme(),
+		}
+		cv.syncedVersion = cv.buf.Version()
+	}
+	textChanged := !cv.hasText || text != cv.text
+	if textChanged {
+		cv.buf.Reset(text)
+		cv.text = text
+		cv.hasText = true
+		cv.syncedVersion = cv.buf.Version()
+	}
+	filePath := propString(props, "path")
+	language := propString(props, "language")
+	pathChanged := filePath != cv.path
+	langChanged := language != cv.language
+	if textChanged || pathChanged || langChanged {
+		cv.path = filePath
+		cv.language = language
+		var lang *editor.Language
+		if language != "" {
+			lang = editor.LanguageNamed(language)
+		}
+		if lang == nil {
+			lang = editor.LanguageForText(filePath, text)
+		}
+		cv.buf.SetLanguage(lang)
+		if pathChanged {
+			cv.st.SetScrollY(0)
+		}
+	}
+
+	readOnly := true
+	if v, ok := props["readOnly"].(bool); ok {
+		readOnly = v
+	}
+	cv.st.ReadOnly = readOnly
+	wrap := false
+	if v, ok := props["wrap"].(bool); ok {
+		wrap = v
+	}
+	if v, ok := props["softWrap"].(bool); ok {
+		wrap = v
+	}
+	cv.st.SoftWrap = wrap
+	lineNumbers := true
+	if v, ok := props["lineNumbers"].(bool); ok {
+		lineNumbers = v
+	}
+	if lineNumbers {
+		cv.st.LineNumbers = editor.LineNumbersOn
+	} else {
+		cv.st.LineNumbers = editor.LineNumbersOff
+	}
+	if v, ok := propNumber(props, "tabSize"); ok && v > 0 {
+		cv.st.TabSize = int(v)
+	}
+	if v, ok := props["folding"].(bool); ok {
+		cv.st.NoFolding = !v
+	}
+	label := propString(props, "label")
+	if label == "" {
+		label = "Code viewer"
+	}
+	cv.st.Label = label
+
+	diffEnabled := false
+	if _, ok := node.Props["diffBase"]; ok {
+		diffEnabled = true
+	}
+	if _, ok := node.Bind["diffBase"]; ok {
+		diffEnabled = true
+	}
+	if v, ok := props["diffEnabled"].(bool); ok {
+		diffEnabled = v
+	}
+	if diffEnabled {
+		diffBaseText := propString(props, "diffBase")
+		if cv.diffBase == nil {
+			cv.diffBase = editor.NewBuffer(diffBaseText)
+			cv.diffBaseText = diffBaseText
+		} else if diffBaseText != cv.diffBaseText {
+			cv.diffBase.Reset(diffBaseText)
+			cv.diffBaseText = diffBaseText
+		}
+		cv.st.DiffBase = cv.diffBase
+	} else {
+		cv.st.DiffBase = nil
+	}
+
+	el := editor.View(cc, cv.st)
+	if autoFocus, _ := props["autoFocus"].(bool); autoFocus {
+		el = el.AutoFocus()
+	}
+	el = r.applyStyle(el, node, bc)
+
+	if !readOnly {
+		if version := cv.buf.Version(); version != cv.syncedVersion {
+			newText := cv.buf.String()
+			cv.syncedVersion = version
+			cv.text = newText
+			if expr, ok := node.Bind["text"]; ok && r.host != nil {
+				trimmed := strings.TrimSpace(expr)
+				if strings.HasPrefix(trimmed, "signal:") {
+					_ = r.host.SetSignalValue(strings.TrimPrefix(trimmed, "signal:"), newText)
+				}
+			}
+		}
+	}
+}
+
+func (r *Renderer) renderSplit(c *ui.Context, cc *ui.Context, node uidesc.DescNode, bc bindContext, path string) {
+	showSecond := true
+	if expr, ok := node.Bind["when"]; ok {
+		if v, found := r.resolveBinding(expr, bc); found {
+			showSecond = truthy(v)
+		} else {
+			showSecond = false
+		}
+	} else if v, ok := node.Props["when"]; ok {
+		showSecond = truthy(v)
+	}
+	renderPane := func(index int) {
+		if index < 0 || index >= len(node.Children) {
+			return
+		}
+		r.renderNode(c, node.Children[index], bc, fmt.Sprintf("%s.split%d", path, index))
+	}
+	if !showSecond {
+		el := r.applyStyle(ui.Column(cc), node, bc)
+		el.Children(func() {
+			renderPane(0)
+		})
+		return
+	}
+	key := nodeKey(node, path)
+	size := r.splitSize(key)
+	signalName := ""
+	if expr, ok := node.Bind["size"]; ok {
+		trimmed := strings.TrimSpace(expr)
+		if strings.HasPrefix(trimmed, "signal:") {
+			signalName = strings.TrimPrefix(trimmed, "signal:")
+		}
+		if v, found := r.resolveBinding(trimmed, bc); found {
+			if f, ok := toFloat32(v); ok {
+				*size = f
+			}
+		}
+	} else if v, ok := propNumber(node.Props, "size"); ok {
+		*size = v
+	}
+	if *size <= 0 {
+		*size = 240
+	}
+	el := ui.Split(cc, size, func() {
+		renderPane(0)
+	}, func() {
+		renderPane(1)
+	})
+	props := r.resolvedProps(node, bc)
+	if second, _ := props["second"].(bool); second {
+		el = el.SplitSecond()
+	}
+	var limits ui.SplitLimits
+	hasLimits := false
+	if v, ok := propNumber(props, "firstMin"); ok {
+		limits.FirstMin = v
+		hasLimits = true
+	}
+	if v, ok := propNumber(props, "firstMax"); ok {
+		limits.FirstMax = v
+		hasLimits = true
+	}
+	if v, ok := propNumber(props, "secondMin"); ok {
+		limits.SecondMin = v
+		hasLimits = true
+	}
+	if v, ok := propNumber(props, "secondMax"); ok {
+		limits.SecondMax = v
+		hasLimits = true
+	}
+	if hasLimits {
+		el = el.SplitLimits(limits)
+	}
+	if v, ok := propNumber(props, "reset"); ok {
+		el = el.SplitReset(v)
+	}
+	if v, ok := propNumber(props, "splitGap"); ok {
+		el = el.SplitGap(v)
+	}
+	el = r.applyStyle(el, node, bc)
+	if el.Changed() {
+		if signalName != "" && r.host != nil {
+			_ = r.host.SetSignalValue(signalName, float64(*size))
+		}
+		if ref, ok := node.On["change"]; ok {
+			r.runCommand(c, ref, bc)
+		}
 	}
 }
 
@@ -1605,8 +1878,14 @@ func applyTextVisualProps(el ui.Element, props map[string]any) ui.Element {
 	if v, ok := propNumber(props, "fontSize"); ok {
 		el = el.FontSize(v)
 	}
+	if s, ok := props["font"].(string); ok && s != "" {
+		el = el.Font(s)
+	}
 	if v, ok := props["bold"].(bool); ok && v {
 		el = el.Bold()
+	}
+	if v, ok := props["selectable"].(bool); ok && v {
+		el = el.Selectable()
 	}
 	if s, ok := props["label"].(string); ok && s != "" {
 		el = el.Label(s)
@@ -1644,6 +1923,9 @@ func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContex
 	}
 	if v, ok := propNumber(props, "gap"); ok {
 		el = el.Gap(v)
+	}
+	if v, ok := props["wrap"].(bool); ok && v {
+		el = el.Wrap()
 	}
 	if v, ok := propNumber(props, "flex"); ok {
 		el = el.Grow(v)
@@ -1685,8 +1967,14 @@ func (r *Renderer) applyStyle(el ui.Element, node uidesc.DescNode, bc bindContex
 	if v, ok := propNumber(props, "fontSize"); ok {
 		el = el.FontSize(v)
 	}
+	if s, ok := props["font"].(string); ok && s != "" {
+		el = el.Font(s)
+	}
 	if v, ok := props["bold"].(bool); ok && v {
 		el = el.Bold()
+	}
+	if v, ok := props["selectable"].(bool); ok && v {
+		el = el.Selectable()
 	}
 	if v, ok := props["singleLine"].(bool); ok && v {
 		el = el.SingleLine()

@@ -53,6 +53,7 @@ type Runtime struct {
 	preferredModel     string
 	adapterModels      map[string]pluginapi.AgentOption
 	workspace          string
+	lastWorkspaceEvent string
 	workspaces         []string
 	workspaceNames     map[string]string
 	workspaceCollapsed map[string]bool
@@ -811,8 +812,15 @@ func (r *Runtime) projectWorkspace() {
 		return
 	}
 	path := r.ActiveWorkspace()
+	r.mu.Lock()
+	changed := r.lastWorkspaceEvent != path
+	r.lastWorkspaceEvent = path
+	r.mu.Unlock()
 	r.host.SetSignalValueIfExists("workspace.active", path)
 	r.host.SetSignalValueIfExists("workspace.active_name", r.workspaceDisplayName(path))
+	if changed {
+		r.host.Emit("workspace.changed", map[string]any{"path": path})
+	}
 }
 
 func workspaceName(path string) string {

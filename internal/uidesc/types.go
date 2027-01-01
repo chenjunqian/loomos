@@ -8,6 +8,14 @@
 package uidesc
 
 // Node type constants for the protocol v0.1 whitelist.
+//
+// TypeCodeView renders a native code viewer through MyGo's ui/editor. Its
+// properties are path and language for syntax detection, readOnly (default
+// true), wrap or softWrap, lineNumbers (default true), tabSize, folding,
+// label, autoFocus, diffBase, diffEnabled and key; its text, path, language,
+// diffBase and key properties may also be bound, for example to signal:* values.
+// Setting diffBase with diffEnabled true shows MyGo editor git-style gutter
+// change bars against the base text; an empty base marks every line added.
 const (
 	TypeColumn    = "Column"
 	TypeRow       = "Row"
@@ -23,6 +31,8 @@ const (
 	TypeShow      = "Show"
 	TypeFor       = "For"
 	TypeSlot      = "Slot"
+	TypeSplit     = "Split"
+	TypeCodeView  = "CodeView"
 )
 
 // allowedTypes is the protocol v0.1 node whitelist.
@@ -41,6 +51,8 @@ var allowedTypes = map[string]struct{}{
 	TypeShow:      {},
 	TypeFor:       {},
 	TypeSlot:      {},
+	TypeSplit:     {},
+	TypeCodeView:  {},
 }
 
 // IsAllowedType reports whether typ is in the protocol v0.1 node whitelist.

@@ -28,6 +28,8 @@ func TestValidateAcceptsWhitelistedTree(t *testing.T) {
 			{Type: TypeIcon, Props: map[string]any{"name": "search", "fontSize": 14}},
 			{Type: TypeFor, Bind: map[string]string{"items": "signal:items"}},
 			{Type: TypeSlot, Props: map[string]any{"name": "content"}},
+			{Type: TypeSplit, Bind: map[string]string{"size": "signal:width"}, Children: []DescNode{{Type: TypeBox}, {Type: TypeBox}}},
+			{Type: TypeCodeView, Props: map[string]any{"path": "main.go", "readOnly": true}, Bind: map[string]string{"text": "signal:file"}},
 			{Type: TypeScroll, Children: []DescNode{{Type: TypeSpacer}, {Type: TypeDivider}, {Type: TypeBox}}},
 		},
 	}

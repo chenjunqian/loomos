@@ -1037,8 +1037,36 @@ func defaultSlashCommands() []any {
 
 func agentPage() uidesc.DescNode {
 	return uidesc.DescNode{
+		Type: uidesc.TypeSplit,
+		ID:   "agent-page",
+		Props: map[string]any{
+			"flex": 1, "fill": true, "gap": 0, "align": "stretch", "bg": agentMainBg,
+			"second": true, "reset": 240,
+			"firstMin": 240, "secondMin": 120,
+		},
+		Bind: map[string]string{
+			"bg":   "signal:theme.bg",
+			"size": "signal:explorer.width",
+			"when": "signal:explorer.open",
+		},
+		On: map[string]uidesc.CommandRef{
+			"change": {Command: "explorer.width_changed"},
+		},
+		Children: []uidesc.DescNode{
+			agentMainColumn(),
+			{
+				Type:  uidesc.TypeSlot,
+				ID:    "agent-right-panel-slot",
+				Props: map[string]any{"name": "agent.right.panel", "gap": 0, "flex": 1, "minHeight": 0, "minWidth": 0},
+			},
+		},
+	}
+}
+
+func agentMainColumn() uidesc.DescNode {
+	return uidesc.DescNode{
 		Type:  uidesc.TypeColumn,
-		ID:    "agent-page",
+		ID:    "agent-main-column",
 		Props: map[string]any{"flex": 1, "gap": 10, "bg": agentMainBg},
 		Bind:  map[string]string{"bg": "signal:theme.bg"},
 		Children: []uidesc.DescNode{
@@ -1291,10 +1319,43 @@ func agentHeader() uidesc.DescNode {
 				},
 			},
 			{
-				Type:  uidesc.TypeButton,
-				ID:    "agent-header-panel",
-				Props: map[string]any{"text": "◫", "bg": agentMainBg, "color": agentTextMuted, "padding": []int{5, 8}, "radius": 8, "fontSize": 13},
+				Type: uidesc.TypeShow,
+				ID:   "agent-header-panel-closed-show",
+				Bind: map[string]string{"when": "not:signal:explorer.open"},
+				Children: []uidesc.DescNode{
+					agentHeaderPanelButton(false),
+				},
 			},
+			{
+				Type: uidesc.TypeShow,
+				ID:   "agent-header-panel-open-show",
+				Bind: map[string]string{"when": "signal:explorer.open"},
+				Children: []uidesc.DescNode{
+					agentHeaderPanelButton(true),
+				},
+			},
+		},
+	}
+}
+
+func agentHeaderPanelButton(open bool) uidesc.DescNode {
+	bg := agentMainBg
+	color := agentTextMuted
+	label := "Open file explorer"
+	if open {
+		bg = agentPanelBg
+		color = agentText
+		label = "Collapse file explorer"
+	}
+	return uidesc.DescNode{
+		Type: uidesc.TypeButton,
+		ID:   "agent-header-panel",
+		Props: map[string]any{
+			"text": "◫", "label": label, "bg": bg, "color": color,
+			"hoverBg": agentHoverBg, "padding": []int{5, 8}, "radius": 8, "fontSize": 13,
+		},
+		On: map[string]uidesc.CommandRef{
+			"click": {Command: "explorer.toggle"},
 		},
 	}
 }
