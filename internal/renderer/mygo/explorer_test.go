@@ -970,3 +970,336 @@ func TestExplorerResyncsOnReopenAndWidensInLargeWindow(t *testing.T) {
 		t.Fatalf("explorer width after widening = %v, want > 640 (dividers=%v)", explorerWidth, dividers)
 	}
 }
+
+func signalRows(t *testing.T, h interface{ SignalValue(string) (any, bool) }, name string) []map[string]any {
+	t.Helper()
+	value, ok := h.SignalValue(name)
+	if !ok {
+		return nil
+	}
+	raw, _ := value.([]any)
+	rows := make([]map[string]any, 0, len(raw))
+	for _, entry := range raw {
+		row, _ := entry.(map[string]any)
+		if row != nil {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+func rowField(rows []map[string]any, key, want string) map[string]any {
+	for _, row := range rows {
+		if got, _ := row[key].(string); got == want {
+			return row
+		}
+	}
+	return nil
+}
+
+func TestExplorerGitTabChangesAndCommit(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "explorer")
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "main")
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "one\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "init commit")
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "two\n")
+	writeTestFile(t, filepath.Join(dir, "newfile.txt"), "new\n")
+	runGit(t, dir, "add", "newfile.txt")
+	writeTestFile(t, filepath.Join(dir, "untracked.txt"), "untracked\n")
+
+	if err := h.SetSignalValue("workspace.active", dir); err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1600, 1000)
+	tt.Frame()
+	if err := tt.Click("Open file explorer"); err != nil {
+		t.Fatalf("click open explorer: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return tt.HasText("tracked.txt") && tt.HasText("Git")
+	})
+	tabsValue, _ := h.SignalValue("explorer.tabs")
+	tabs, _ := tabsValue.([]any)
+	if len(tabs) < 2 {
+		t.Fatalf("explorer.tabs = %#v, want Explorer and Git tabs", tabsValue)
+	}
+	first, _ := tabs[0].(map[string]any)
+	second, _ := tabs[1].(map[string]any)
+	if title, _ := first["title"].(string); title != "Explorer" {
+		t.Fatalf("first tab = %#v, want Explorer", first)
+	}
+	if title, _ := second["title"].(string); title != "Git" {
+		t.Fatalf("second tab = %#v, want Git", second)
+	}
+
+	if err := tt.Click("Git tab"); err != nil {
+		t.Fatalf("click Git tab: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		available, _ := h.SignalValue("git.available")
+		return available == true && tt.HasText("Git overview page")
+	})
+	if err := tt.Click("Git changes page"); err != nil {
+		t.Fatalf("click Git changes page: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		available, _ := h.SignalValue("git.available")
+		staged := signalRows(t, h, "git.staged_changes")
+		unstaged := signalRows(t, h, "git.unstaged_changes")
+		return available == true && len(staged) == 1 && len(unstaged) == 2 && tt.HasText("Staged changes (1)")
+	})
+	if branch, _ := h.SignalValue("git.branch"); branch != "main" {
+		t.Fatalf("git.branch = %#v, want main", branch)
+	}
+
+	// Opening a change shows its unified diff and side views.
+	if err := tt.Click("Open change tracked.txt (unstaged)"); err != nil {
+		t.Fatalf("open change: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		detail, _ := h.SignalValue("git.detail")
+		unified, _ := h.SignalValue("git.diff_unified")
+		s, _ := unified.(string)
+		return detail == "diff" && strings.Contains(s, "-one") && strings.Contains(s, "+two") && tt.HasText("Diff (unified)")
+	})
+	if err := tt.Click("Show diff after"); err != nil {
+		t.Fatalf("show after: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		mode, _ := h.SignalValue("git.diff_mode")
+		info, ok := tt.Access("Diff (after)")
+		return mode == "after" && ok && strings.Contains(info.Value, "two")
+	})
+	if err := tt.Click("Show diff before"); err != nil {
+		t.Fatalf("show before: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		mode, _ := h.SignalValue("git.diff_mode")
+		info, ok := tt.Access("Diff (before)")
+		return mode == "before" && ok && strings.Contains(info.Value, "one")
+	})
+	if err := tt.Click("Back"); err != nil {
+		t.Fatalf("back from diff: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		detail, _ := h.SignalValue("git.detail")
+		return detail == "none" && tt.HasText("Staged changes (1)")
+	})
+
+	// Staging, committing and amending.
+	if err := tt.Click("Stage untracked.txt"); err != nil {
+		t.Fatalf("stage untracked: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return len(signalRows(t, h, "git.staged_changes")) == 2 && tt.HasText("Staged changes (2)")
+	})
+	if err := tt.Click("Stage all"); err != nil {
+		t.Fatalf("stage all: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return len(signalRows(t, h, "git.staged_changes")) == 3 && len(signalRows(t, h, "git.unstaged_changes")) == 0 && tt.HasText("Staged changes (3)")
+	})
+	if err := h.SetSignalValue("git.message", "test: commit changes"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Commit"); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		summary, _ := h.SignalValue("git.summary")
+		msg, _ := h.SignalValue("git.message")
+		commits := signalRows(t, h, "git.commits")
+		return summary == "Working tree clean" && msg == "" && len(commits) >= 2 && commits[0]["subject"] == "test: commit changes"
+	})
+
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "three\n")
+	waitForWithin(t, tt, 5*time.Second, func() bool {
+		return len(signalRows(t, h, "git.unstaged_changes")) == 1
+	})
+	if err := tt.Click("Stage all"); err != nil {
+		t.Fatalf("stage all amend: %v", err)
+	}
+	waitFor(t, tt, func() bool { return len(signalRows(t, h, "git.staged_changes")) == 1 })
+	if err := tt.Click("Amend"); err != nil {
+		t.Fatalf("toggle amend: %v", err)
+	}
+	if err := h.SetSignalValue("git.message", "test: amended commit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Commit"); err != nil {
+		t.Fatalf("commit amend: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		commits := signalRows(t, h, "git.commits")
+		return len(commits) == 2 && commits[0]["subject"] == "test: amended commit"
+	})
+
+	// Discarding a working-tree change asks for confirmation first.
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "discard me\n")
+	waitForWithin(t, tt, 5*time.Second, func() bool {
+		return rowField(signalRows(t, h, "git.unstaged_changes"), "path", "tracked.txt") != nil && tt.HasText("Discard tracked.txt")
+	})
+	if err := tt.Click("Discard tracked.txt"); err != nil {
+		t.Fatalf("discard click: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		confirm, _ := h.SignalValue("git.confirm")
+		s, _ := confirm.(string)
+		return strings.Contains(s, "Discard changes in tracked.txt")
+	})
+	data, err := os.ReadFile(filepath.Join(dir, "tracked.txt"))
+	if err != nil || string(data) != "discard me\n" {
+		t.Fatalf("discard ran before confirmation: %q err=%v", string(data), err)
+	}
+	labelValue, _ := h.SignalValue("git.confirm_label")
+	label, _ := labelValue.(string)
+	if err := tt.Click(label); err != nil {
+		t.Fatalf("confirm discard (%q): %v", label, err)
+	}
+	waitFor(t, tt, func() bool {
+		data, readErr := os.ReadFile(filepath.Join(dir, "tracked.txt"))
+		return readErr == nil && string(data) == "three\n" && len(signalRows(t, h, "git.unstaged_changes")) == 0
+	})
+
+	// Stash push, apply and drop.
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "stash me\n")
+	waitForWithin(t, tt, 5*time.Second, func() bool { return len(signalRows(t, h, "git.unstaged_changes")) == 1 })
+	if err := h.SetSignalValue("git.stash_message", "wip stash"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Stash changes"); err != nil {
+		t.Fatalf("stash push: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		stashes := signalRows(t, h, "git.stashes")
+		status, _ := h.SignalValue("git.summary")
+		return len(stashes) == 1 && status == "Working tree clean" && tt.HasText("Stashes (1)")
+	})
+	if err := tt.Click("Apply stash@{0}"); err != nil {
+		t.Fatalf("stash apply: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return rowField(signalRows(t, h, "git.unstaged_changes"), "path", "tracked.txt") != nil && tt.HasText("Open change tracked.txt (unstaged)")
+	})
+	if err := tt.Click("Drop stash@{0}"); err != nil {
+		t.Fatalf("stash drop: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		confirm, _ := h.SignalValue("git.confirm")
+		s, _ := confirm.(string)
+		return strings.Contains(s, "Drop stash@{0}")
+	})
+	labelValue, _ = h.SignalValue("git.confirm_label")
+	label, _ = labelValue.(string)
+	if err := tt.Click(label); err != nil {
+		t.Fatalf("confirm drop stash (%q): %v", label, err)
+	}
+	waitFor(t, tt, func() bool { return len(signalRows(t, h, "git.stashes")) == 0 })
+
+	// Overview page: commit graph, commit detail, file diff and back navigation.
+	if err := tt.Click("Git overview page"); err != nil {
+		t.Fatalf("Git overview page: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		commits := signalRows(t, h, "git.commits")
+		return len(commits) >= 2 && tt.HasText("test: amended commit")
+	})
+	commits := signalRows(t, h, "git.commits")
+	firstLabel, _ := commits[0]["label"].(string)
+	if err := tt.Click(firstLabel); err != nil {
+		t.Fatalf("open commit %q: %v", firstLabel, err)
+	}
+	waitFor(t, tt, func() bool {
+		detail, _ := h.SignalValue("git.detail")
+		files := signalRows(t, h, "git.detail_files")
+		return detail == "commit" && len(files) > 0
+	})
+	files := signalRows(t, h, "git.detail_files")
+	trackedRow := rowField(files, "path", "tracked.txt")
+	if trackedRow == nil {
+		t.Fatalf("tracked.txt missing from commit files: %#v", files)
+	}
+	fileLabel, _ := trackedRow["open_label"].(string)
+	waitFor(t, tt, func() bool { return tt.HasText(fileLabel) })
+	if err := tt.Click(fileLabel); err != nil {
+		t.Fatalf("open commit file %q: %v", fileLabel, err)
+	}
+	waitFor(t, tt, func() bool {
+		detail, _ := h.SignalValue("git.detail")
+		unified, _ := h.SignalValue("git.diff_unified")
+		s, _ := unified.(string)
+		return detail == "diff" && strings.Contains(s, "three") && tt.HasText("Show unified diff")
+	})
+	if err := tt.Click("Back"); err != nil {
+		t.Fatalf("back to commit: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		detail, _ := h.SignalValue("git.detail")
+		return detail == "commit"
+	})
+	if err := tt.Click("Back"); err != nil {
+		t.Fatalf("back from commit: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		detail, _ := h.SignalValue("git.detail")
+		return detail == "none"
+	})
+
+	// Tags and branches in the overview sidebar.
+	if err := tt.Click("Git overview page"); err != nil {
+		t.Fatalf("Git overview page: %v", err)
+	}
+	waitFor(t, tt, func() bool { return len(signalRows(t, h, "git.branches")) >= 1 })
+	if err := h.SetSignalValue("git.new_tag", "v0.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Create tag"); err != nil {
+		t.Fatalf("create tag: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return rowField(signalRows(t, h, "git.tags"), "name", "v0.1.0") != nil && tt.HasText("Delete tag v0.1.0")
+	})
+	if err := tt.Click("Delete tag v0.1.0"); err != nil {
+		t.Fatalf("delete tag click: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		confirm, _ := h.SignalValue("git.confirm")
+		s, _ := confirm.(string)
+		return strings.Contains(s, "Delete tag v0.1.0")
+	})
+	labelValue, _ = h.SignalValue("git.confirm_label")
+	label, _ = labelValue.(string)
+	if err := tt.Click(label); err != nil {
+		t.Fatalf("confirm delete tag: %v", err)
+	}
+	waitFor(t, tt, func() bool { return len(signalRows(t, h, "git.tags")) == 0 })
+
+	if err := h.SetSignalValue("git.new_branch", "feature/demo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Create and switch branch"); err != nil {
+		t.Fatalf("create and switch branch: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		branch, _ := h.SignalValue("git.branch")
+		row := rowField(signalRows(t, h, "git.branches"), "name", "feature/demo")
+		return branch == "feature/demo" && row != nil && row["head_badge"] == "HEAD" && tt.HasText("feature/demo") && tt.HasText("Switch to main")
+	})
+	if err := tt.Click("Switch to main"); err != nil {
+		t.Fatalf("switch to main: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		branch, _ := h.SignalValue("git.branch")
+		return branch == "main" && tt.HasText("Delete branch feature/demo")
+	})
+	if err := tt.Click("Delete branch feature/demo"); err != nil {
+		t.Fatalf("delete branch click: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		return rowField(signalRows(t, h, "git.branches"), "name", "feature/demo") == nil
+	})
+}

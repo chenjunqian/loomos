@@ -1,6 +1,6 @@
 {
   "name": "explorer",
   "version": "0.1.0",
-  "description": "Workspace file explorer panel with folder tree, git status colors and file viewer tabs.",
+  "description": "Workspace file explorer and Git panel with folder tree, status colors, staging, commits, history, branches, tags, stashes, remotes, Git Flow and an editable file viewer.",
   "entry": "main.go"
 }
