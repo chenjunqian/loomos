@@ -19,10 +19,15 @@ const (
 	shellAccent     = "#4d6bfe"
 	shellBorder     = "#2f2f2f"
 
-	shellSidebarWidth    = 240
-	shellSidebarMinWidth = shellSidebarWidth / 2
-	shellCollapsedWidth  = 56
-	shellContentWidth    = shellSidebarWidth - 24
+	// The session history sidebar takes a share of the whole window width so
+	// it stays proportional on narrow and wide displays. The explorer panel
+	// opens at the same share. The minimum width keeps the sidebar usable as
+	// the window narrows; it matches the share at a 600 DIP wide window.
+	shellSidebarShare        = 20
+	shellSidebarDefaultFloor = 240
+	shellSidebarMinWidth     = 120
+	shellCollapsedWidth      = 56
+	shellContentWidth        = 216
 )
 
 // Init registers the shell page, theme design tokens, session list signal and
@@ -85,11 +90,15 @@ func Init(api pluginapi.HostAPI) error {
 	if err != nil {
 		return err
 	}
-	width, _, err := api.Signal("shell.sidebar_width", shellSidebarWidth)
+	width, _, err := api.Signal("shell.sidebar_width", shellSidebarShare)
 	if err != nil {
 		return err
 	}
 	sidebarMinWidth, _, err := api.Signal("shell.sidebar_min_width", shellSidebarMinWidth)
+	if err != nil {
+		return err
+	}
+	sidebarDefault, _, err := api.Signal("shell.sidebar_default", shellSidebarShare)
 	if err != nil {
 		return err
 	}
@@ -157,26 +166,31 @@ func Init(api pluginapi.HostAPI) error {
 		return map[string]any{"path": path, "name": name}, nil
 	})
 
-	expandedSidebarWidth := any(shellSidebarWidth)
+	expandedSidebarShare := any(shellSidebarShare)
 	api.Command("shell.toggle_sidebar", func(ctx context.Context, args []any) (any, error) {
 		next, _ := collapsed.Get().(bool)
 		next = !next
 		collapsed.Set(next)
 		expanded.Set(!next)
 		if next {
-			if current := shellSignalWidth(width.Get()); current > shellCollapsedWidth {
-				expandedSidebarWidth = width.Get()
+			if current := shellSignalWidth(width.Get()); current > 0 {
+				expandedSidebarShare = width.Get()
 			}
 			sidebarMinWidth.Set(shellCollapsedWidth)
+			sidebarDefault.Set(shellCollapsedWidth)
 			width.Set(shellCollapsedWidth)
 		} else {
 			sidebarMinWidth.Set(shellSidebarMinWidth)
-			width.Set(expandedSidebarWidth)
+			sidebarDefault.Set(shellSidebarShare)
+			width.Set(expandedSidebarShare)
 		}
 		return nil, nil
 	})
 
-	api.Command("shell.sidebar.width", func(ctx context.Context, args []any) (any, error) {
+	api.Command("shell.sidebar.share", func(ctx context.Context, args []any) (any, error) {
+		if isCollapsed, _ := collapsed.Get().(bool); isCollapsed {
+			return 0.0, nil
+		}
 		return shellSignalWidth(width.Get()), nil
 	})
 
@@ -534,12 +548,14 @@ func shellPage() uidesc.DescNode {
 		ID:   "shell-root",
 		Props: map[string]any{
 			"fill": true, "gap": 0, "bg": shellMainBg, "align": "stretch",
-			"reset": shellSidebarWidth, "secondMin": 320,
+			"secondMin": 320, "percentFloor": shellSidebarDefaultFloor,
 		},
 		Bind: map[string]string{
 			"bg":       "signal:theme.bg",
 			"size":     "signal:shell.sidebar_width",
 			"firstMin": "signal:shell.sidebar_min_width",
+			"reset":    "signal:shell.sidebar_default",
+			"percent":  "signal:shell.sidebar_expanded",
 		},
 		Children: []uidesc.DescNode{
 			{

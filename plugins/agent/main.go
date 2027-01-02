@@ -28,6 +28,12 @@ const (
 
 	defaultDraftPlaceholder = "Message or create a task, / commands, @ files or conversations"
 	commandDraftPlaceholder = "Add instructions..."
+
+	// agentExplorerShare is the explorer panel's default share of the whole
+	// window width, matching the shell sidebar's 20% default share. On small
+	// windows the default is floored at 240 DIPs, the explorer's old width.
+	agentExplorerShare = 20
+	agentExplorerFloor = 240
 )
 
 // Init registers the agent chat page, signals, commands and shell slot entries.
@@ -1041,8 +1047,8 @@ func agentPage() uidesc.DescNode {
 		ID:   "agent-page",
 		Props: map[string]any{
 			"flex": 1, "fill": true, "gap": 0, "align": "stretch", "bg": agentMainBg,
-			"second": true, "reset": 240,
-			"firstMin": 240, "secondMin": 120,
+			"second": true, "percent": true, "reset": agentExplorerShare,
+			"percentFloor": agentExplorerFloor, "firstMin": 240, "secondMin": 120,
 		},
 		Bind: map[string]string{
 			"bg":   "signal:theme.bg",

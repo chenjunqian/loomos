@@ -31,8 +31,14 @@ const (
 	TypeShow      = "Show"
 	TypeFor       = "For"
 	TypeSlot      = "Slot"
-	TypeSplit     = "Split"
-	TypeCodeView  = "CodeView"
+	// TypeSplit lays out its two children side by side with a draggable
+	// divider. Its size prop or bind is DIPs, or a 0-100 percentage of the
+	// whole window width when the percent prop is true (percentFloor floors
+	// the reset share in DIPs, capped at 25% of the window); firstMin,
+	// firstMax, secondMin, secondMax (DIPs), second, reset, splitGap and
+	// when tune it.
+	TypeSplit    = "Split"
+	TypeCodeView = "CodeView"
 )
 
 // allowedTypes is the protocol v0.1 node whitelist.

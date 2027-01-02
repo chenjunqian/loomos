@@ -16,9 +16,12 @@ import (
 )
 
 const (
-	explorerDefaultWidth = 240
-	explorerIndentStep   = 14
-	explorerMaxFileSize  = 256 * 1024
+	// The explorer opens at the same share of the whole app window width as
+	// the session history sidebar. The renderer converts that window share
+	// against the split's room beside the sidebar on every frame.
+	explorerDefaultWindowShare = 20
+	explorerIndentStep         = 14
+	explorerMaxFileSize        = 256 * 1024
 
 	explorerBg              = "#171717"
 	explorerTabBarBg        = "#1b1b1b"
@@ -102,7 +105,7 @@ func Init(api pluginapi.HostAPI) error {
 	if p.open, _, err = api.Signal("explorer.open", false); err != nil {
 		return err
 	}
-	if p.width, _, err = api.Signal("explorer.width", explorerDefaultWidth); err != nil {
+	if p.width, _, err = api.Signal("explorer.width", explorerDefaultWindowShare); err != nil {
 		return err
 	}
 	if p.rows, _, err = api.Signal("explorer.rows", []any{}); err != nil {
@@ -155,9 +158,11 @@ func Init(api pluginapi.HostAPI) error {
 			return nil, nil
 		}
 		if !p.widthUserResize {
-			if w := p.querySidebarWidth(ctx); w > 0 {
-				p.width.Set(w)
+			share := p.querySidebarShare(ctx)
+			if share <= 0 || share >= 100 {
+				share = explorerDefaultWindowShare
 			}
+			p.width.Set(share)
 		}
 		p.open.Set(true)
 		p.refreshFromHost(ctx)
@@ -313,8 +318,8 @@ func (p *explorerPlugin) queryWorkspace(ctx context.Context) (string, string) {
 	return p.workspace, ""
 }
 
-func (p *explorerPlugin) querySidebarWidth(ctx context.Context) float64 {
-	raw, err := p.api.ExecCommand(ctx, "shell.sidebar.width", nil)
+func (p *explorerPlugin) querySidebarShare(ctx context.Context) float64 {
+	raw, err := p.api.ExecCommand(ctx, "shell.sidebar.share", nil)
 	if err != nil {
 		return 0
 	}

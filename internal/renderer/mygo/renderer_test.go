@@ -655,6 +655,10 @@ func TestSidebarCollapseAndHomeRemoved(t *testing.T) {
 	if !tt.HasText("New Session") {
 		t.Fatalf("expanded sidebar missing New Session; texts=%q", tt.Texts())
 	}
+	dividers := splitterCenters(tt)
+	if len(dividers) != 1 || !nearPx(dividers[0], 240, 4) {
+		t.Fatalf("expanded sidebar width = %v, want floored default 240", dividers)
+	}
 	if _, err := h.ExecCommand(context.Background(), "shell.toggle_sidebar", nil); err != nil {
 		t.Fatalf("toggle sidebar: %v", err)
 	}
@@ -662,12 +666,96 @@ func TestSidebarCollapseAndHomeRemoved(t *testing.T) {
 	if tt.HasText("New Session") {
 		t.Fatalf("collapsed sidebar still shows content; texts=%q", tt.Texts())
 	}
+	dividers = splitterCenters(tt)
+	if len(dividers) != 1 || !nearPx(dividers[0], 56, 4) {
+		t.Fatalf("collapsed sidebar width = %v, want fixed 56", dividers)
+	}
 	if _, err := h.ExecCommand(context.Background(), "shell.toggle_sidebar", nil); err != nil {
 		t.Fatalf("toggle sidebar back: %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("New Session") {
 		t.Fatalf("expanded sidebar content missing after expand; texts=%q", tt.Texts())
+	}
+	dividers = splitterCenters(tt)
+	if len(dividers) != 1 || !nearPx(dividers[0], 240, 4) {
+		t.Fatalf("expanded sidebar width after toggle = %v, want 240", dividers)
+	}
+}
+
+func TestSplitPercentPropTracksRoomSize(t *testing.T) {
+	tree := uidesc.DescNode{
+		Type:  uidesc.TypeSplit,
+		ID:    "percent-split-test",
+		Props: map[string]any{"fill": true, "percent": true, "size": 25, "firstMin": 100, "secondMin": 100},
+		Children: []uidesc.DescNode{
+			{Type: uidesc.TypeBox, Props: map[string]any{"fill": true}},
+			{Type: uidesc.TypeBox, Props: map[string]any{"fill": true}},
+		},
+	}
+	r := renderer.NewStatic(tree)
+	tt := ui.NewTester(r.View, 800, 200)
+	tt.Frame()
+	splitterX := func() float32 {
+		t.Helper()
+		div, ok := tt.AccessByRole(ui.RoleSplitter, "")
+		if !ok {
+			t.Fatalf("splitter missing; texts=%q", tt.Texts())
+		}
+		return div.Bounds.X + div.Bounds.W/2
+	}
+	if x := splitterX(); !nearPx(x, 800*0.25, 4) {
+		t.Fatalf("divider at %.1f, want 25%% of 800 = 200", x)
+	}
+	tt.SetSize(1600, 200)
+	tt.Frame()
+	if x := splitterX(); !nearPx(x, 1600*0.25, 4) {
+		t.Fatalf("divider at %.1f after widening, want 400", x)
+	}
+	// The minimum width wins over the percentage on a narrow window.
+	tt.SetSize(300, 200)
+	tt.Frame()
+	if x := splitterX(); !nearPx(x, 100, 4) {
+		t.Fatalf("divider at %.1f after narrowing, want firstMin 100", x)
+	}
+}
+
+func TestSplitPercentFloorKeepsDefaultWidthOnSmallWindow(t *testing.T) {
+	tree := uidesc.DescNode{
+		Type: uidesc.TypeSplit,
+		ID:   "percent-floor-test",
+		Props: map[string]any{
+			"fill": true, "percent": true, "size": 20, "reset": 20,
+			"percentFloor": 240, "firstMin": 120, "secondMin": 120,
+		},
+		Children: []uidesc.DescNode{
+			{Type: uidesc.TypeBox, Props: map[string]any{"fill": true}},
+			{Type: uidesc.TypeBox, Props: map[string]any{"fill": true}},
+		},
+	}
+	r := renderer.NewStatic(tree)
+	tt := ui.NewTester(r.View, 960, 200)
+	tt.Frame()
+	splitterX := func() float32 {
+		t.Helper()
+		div, ok := tt.AccessByRole(ui.RoleSplitter, "")
+		if !ok {
+			t.Fatalf("splitter missing; texts=%q", tt.Texts())
+		}
+		return div.Bounds.X + div.Bounds.W/2
+	}
+	if x := splitterX(); !nearPx(x, 240, 4) {
+		t.Fatalf("divider at %.1f on 960 window, want floored default 240", x)
+	}
+	tt.SetSize(1280, 200)
+	tt.Frame()
+	if x := splitterX(); !nearPx(x, 256, 4) {
+		t.Fatalf("divider at %.1f on 1280 window, want 20%% = 256", x)
+	}
+	tt.SetSize(560, 200)
+	tt.Frame()
+	if x := splitterX(); !nearPx(x, 140, 4) {
+		t.Fatalf("divider at %.1f on 560 window, want 25%% cap = 140", x)
 	}
 }
 

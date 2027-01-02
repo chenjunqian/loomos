@@ -41,11 +41,23 @@ type Renderer struct {
 	cachedTree    uidesc.DescNode
 	hasCache      bool
 
-	inputs    map[string]*string
-	navMenus  map[string]*navMenuState
-	scrolls   map[string]*scrollFollowState
-	splits    map[string]*float32
-	codeViews map[string]*codeViewState
+	inputs       map[string]*string
+	navMenus     map[string]*navMenuState
+	scrolls      map[string]*scrollFollowState
+	splits       map[string]*float32
+	splitLayouts map[string]splitLayout
+	windowWidth  float32
+	codeViews    map[string]*codeViewState
+}
+
+// splitLayout remembers the previous geometry and input of one Split so
+// window-relative percentage widths can convert against its room width
+// without re-running page providers.
+type splitLayout struct {
+	room    float32
+	rawSize float32
+	percent bool
+	known   bool
 }
 
 type codeViewState struct {
@@ -87,12 +99,13 @@ type navMenuState struct {
 // New creates a renderer backed by the host registry.
 func New(h *host.Host) *Renderer {
 	return &Renderer{
-		host:      h,
-		inputs:    map[string]*string{},
-		navMenus:  map[string]*navMenuState{},
-		scrolls:   map[string]*scrollFollowState{},
-		splits:    map[string]*float32{},
-		codeViews: map[string]*codeViewState{},
+		host:         h,
+		inputs:       map[string]*string{},
+		navMenus:     map[string]*navMenuState{},
+		scrolls:      map[string]*scrollFollowState{},
+		splits:       map[string]*float32{},
+		splitLayouts: map[string]splitLayout{},
+		codeViews:    map[string]*codeViewState{},
 	}
 }
 
@@ -101,13 +114,14 @@ func New(h *host.Host) *Renderer {
 // their own settings or tool pages.
 func NewPage(h *host.Host, pageID string) *Renderer {
 	return &Renderer{
-		host:      h,
-		pageID:    pageID,
-		inputs:    map[string]*string{},
-		navMenus:  map[string]*navMenuState{},
-		scrolls:   map[string]*scrollFollowState{},
-		splits:    map[string]*float32{},
-		codeViews: map[string]*codeViewState{},
+		host:         h,
+		pageID:       pageID,
+		inputs:       map[string]*string{},
+		navMenus:     map[string]*navMenuState{},
+		scrolls:      map[string]*scrollFollowState{},
+		splits:       map[string]*float32{},
+		splitLayouts: map[string]splitLayout{},
+		codeViews:    map[string]*codeViewState{},
 	}
 }
 
@@ -118,12 +132,13 @@ func NewStatic(tree uidesc.DescNode) *Renderer {
 		tree = uidesc.ErrorNode(err.Error())
 	}
 	return &Renderer{
-		staticTree: &tree,
-		inputs:     map[string]*string{},
-		navMenus:   map[string]*navMenuState{},
-		scrolls:    map[string]*scrollFollowState{},
-		splits:     map[string]*float32{},
-		codeViews:  map[string]*codeViewState{},
+		staticTree:   &tree,
+		inputs:       map[string]*string{},
+		navMenus:     map[string]*navMenuState{},
+		scrolls:      map[string]*scrollFollowState{},
+		splits:       map[string]*float32{},
+		splitLayouts: map[string]splitLayout{},
+		codeViews:    map[string]*codeViewState{},
 	}
 }
 
@@ -164,6 +179,42 @@ func (r *Renderer) splitSize(key string) *float32 {
 	return size
 }
 
+func (r *Renderer) splitLayout(key string) splitLayout {
+	if r.splitLayouts == nil {
+		return splitLayout{}
+	}
+	return r.splitLayouts[key]
+}
+
+func (r *Renderer) setSplitLayout(key string, layout splitLayout) {
+	if r.splitLayouts == nil {
+		r.splitLayouts = map[string]splitLayout{}
+	}
+	r.splitLayouts[key] = layout
+}
+
+// effectivePercentShare floors the reset/default percent share at the DIP
+// width in the percentFloor prop so small windows keep usable side panels.
+// The floor never takes more than a quarter of the window width, and the
+// user may still drag a pane below it down to the SplitLimits minimum.
+func (r *Renderer) effectivePercentShare(props map[string]any, share float32) float32 {
+	if floor, ok := propNumber(props, "percentFloor"); ok && floor > 0 && r.windowWidth > 0 {
+		if reset, ok := propNumber(props, "reset"); ok && math.Abs(float64(share-reset)) <= 0.01 {
+			floorShare := floor * 100 / r.windowWidth
+			if floorShare > 25 {
+				floorShare = 25
+			}
+			if floorShare > share {
+				share = floorShare
+			}
+		}
+	}
+	if share > 100 {
+		share = 100
+	}
+	return share
+}
+
 func (r *Renderer) codeView(key string) *codeViewState {
 	if r.codeViews == nil {
 		r.codeViews = map[string]*codeViewState{}
@@ -200,7 +251,20 @@ func (r *Renderer) View(c *ui.Context) {
 		nav.seenThisFrame = false
 	}
 	tree := r.resolveTree()
-	r.renderNode(c, tree, bindContext{anchors: map[string]ui.Element{}}, "root")
+	// The keyed wrapper fills the window so percent-width Splits can size
+	// against the whole app window width without re-running page providers.
+	frame := ui.Column(c.Key("loomos-view-frame")).Fill()
+	if w := frame.LayoutBounds().W; w > 0 && w != r.windowWidth {
+		r.windowWidth = w
+		if c != nil {
+			// One follow-up frame lets nested percent Splits convert against
+			// their new room width after the window resized.
+			c.AnimationFrame()
+		}
+	}
+	frame.Children(func() {
+		r.renderNode(c, tree, bindContext{anchors: map[string]ui.Element{}}, "root")
+	})
 	for _, nav := range r.navMenus {
 		if !nav.seenThisFrame {
 			nav.open = false
@@ -786,16 +850,20 @@ func (r *Renderer) renderSplit(c *ui.Context, cc *ui.Context, node uidesc.DescNo
 		}
 		r.renderNode(c, node.Children[index], bc, fmt.Sprintf("%s.split%d", path, index))
 	}
+	key := nodeKey(node, path)
 	if !showSecond {
+		r.setSplitLayout(key, splitLayout{})
 		el := r.applyStyle(ui.Column(cc), node, bc)
 		el.Children(func() {
 			renderPane(0)
 		})
 		return
 	}
-	key := nodeKey(node, path)
 	size := r.splitSize(key)
+	props := r.resolvedProps(node, bc)
+	percent := truthy(props["percent"])
 	signalName := ""
+	rawSize := float32(0)
 	if expr, ok := node.Bind["size"]; ok {
 		trimmed := strings.TrimSpace(expr)
 		if strings.HasPrefix(trimmed, "signal:") {
@@ -803,21 +871,80 @@ func (r *Renderer) renderSplit(c *ui.Context, cc *ui.Context, node uidesc.DescNo
 		}
 		if v, found := r.resolveBinding(trimmed, bc); found {
 			if f, ok := toFloat32(v); ok {
-				*size = f
+				rawSize = f
 			}
 		}
 	} else if v, ok := propNumber(node.Props, "size"); ok {
-		*size = v
+		rawSize = v
 	}
-	if *size <= 0 {
-		*size = 240
+	if percent {
+		fallback := float32(25)
+		if v, ok := propNumber(props, "reset"); ok && v > 0 {
+			fallback = v
+		}
+		if rawSize <= 0 {
+			rawSize = fallback
+		}
+		if rawSize > 100 {
+			rawSize = 100
+		}
+	} else if rawSize <= 0 {
+		rawSize = 240
 	}
-	el := ui.Split(cc, size, func() {
+	layout := r.splitLayout(key)
+	if layout.known && (layout.percent != percent || math.Abs(float64(layout.rawSize-rawSize)) > 0.01) && c != nil {
+		// A sibling Split changed size (for example a sidebar share or a
+		// collapse); ask for a follow-up frame so nested window-relative
+		// Splits reconvert against the new room width.
+		c.AnimationFrame()
+	}
+	if percent {
+		// Percent widths are a share of the whole window. MyGo's percent
+		// split sizes panes against its own room, so convert with the room
+		// width measured on the previous frame.
+		effective := r.effectivePercentShare(props, rawSize)
+		roomShare := effective
+		if r.windowWidth > 0 && layout.room > 0 {
+			roomShare = effective * r.windowWidth / layout.room
+		}
+		if roomShare > 100 {
+			roomShare = 100
+		}
+		*size = roomShare
+	} else {
+		*size = rawSize
+	}
+	layout.rawSize = rawSize
+	layout.percent = percent
+	layout.known = true
+	r.setSplitLayout(key, layout)
+	first := func() {
 		renderPane(0)
-	}, func() {
+	}
+	secondPane := func() {
 		renderPane(1)
-	})
-	props := r.resolvedProps(node, bc)
+	}
+	var el ui.Element
+	if percent {
+		el = ui.SplitPercent(cc, size, first, secondPane)
+	} else {
+		el = ui.Split(cc, size, first, secondPane)
+	}
+	if percent {
+		if room := el.LayoutBounds().W; room > 0 {
+			if layout.room > 0 && math.Abs(float64(room-layout.room)) > 0.5 && c != nil {
+				// The room changed with this layout; one follow-up frame
+				// reconverts the window share against the new room width.
+				c.AnimationFrame()
+			}
+			layout.room = room
+			r.setSplitLayout(key, layout)
+		} else if layout.room == 0 && c != nil {
+			// The first layout has not measured this split yet; ask for one
+			// follow-up frame so the window-relative share applies.
+			c.AnimationFrame()
+		}
+	}
 	if second, _ := props["second"].(bool); second {
 		el = el.SplitSecond()
 	}
@@ -839,10 +966,19 @@ func (r *Renderer) renderSplit(c *ui.Context, cc *ui.Context, node uidesc.DescNo
 		limits.SecondMax = v
 		hasLimits = true
 	}
-	if hasLimits {
+	if hasLimits || percent {
 		el = el.SplitLimits(limits)
 	}
 	if v, ok := propNumber(props, "reset"); ok {
+		if percent {
+			v = r.effectivePercentShare(props, v)
+			if r.windowWidth > 0 && layout.room > 0 {
+				v = v * r.windowWidth / layout.room
+				if v > 100 {
+					v = 100
+				}
+			}
+		}
 		el = el.SplitReset(v)
 	}
 	if v, ok := propNumber(props, "splitGap"); ok {
@@ -850,8 +986,18 @@ func (r *Renderer) renderSplit(c *ui.Context, cc *ui.Context, node uidesc.DescNo
 	}
 	el = r.applyStyle(el, node, bc)
 	if el.Changed() {
+		outSize := *size
+		if percent {
+			outSize = *size
+			if r.windowWidth > 0 && layout.room > 0 {
+				outSize = *size * layout.room / r.windowWidth
+			}
+			if outSize > 100 {
+				outSize = 100
+			}
+		}
 		if signalName != "" && r.host != nil {
-			_ = r.host.SetSignalValue(signalName, float64(*size))
+			_ = r.host.SetSignalValue(signalName, float64(outSize))
 		}
 		if ref, ok := node.On["change"]; ok {
 			r.runCommand(c, ref, bc)

@@ -1,6 +1,7 @@
 package renderer_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -563,6 +564,38 @@ func TestExplorerLargeFileTruncatesSafely(t *testing.T) {
 	}
 }
 
+func splitterCenters(tt *ui.Tester) []float32 {
+	var xs []float32
+	for _, info := range tt.AccessAll() {
+		if info.Role == ui.RoleSplitter && info.Bounds.W > 0 && info.Bounds.H > 0 {
+			xs = append(xs, info.Bounds.X+info.Bounds.W/2)
+		}
+	}
+	return xs
+}
+
+func nearPx(got, want, tolerance float32) bool {
+	d := got - want
+	if d < 0 {
+		d = -d
+	}
+	return d <= tolerance
+}
+
+func signalNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case float32:
+		return float64(n), true
+	case float64:
+		return n, true
+	}
+	return 0, false
+}
+
 func TestSidebarAndExplorerDividersResize(t *testing.T) {
 	h, _ := setup(t, "shell", "agent", "explorer")
 	dir := t.TempDir()
@@ -575,17 +608,30 @@ func TestSidebarAndExplorerDividersResize(t *testing.T) {
 	tt := ui.NewTester(r.View, 1280, 720)
 	tt.Frame()
 
+	// The sidebar opens at 20% of the window width.
+	dividers := splitterCenters(tt)
+	if len(dividers) != 1 {
+		t.Fatalf("splitters before opening explorer = %v, want 1", dividers)
+	}
+	if !nearPx(dividers[0], 1280*0.2, 3) {
+		t.Fatalf("initial sidebar width = %v, want 20%% of 1280 = 256", dividers[0])
+	}
+
 	// Drag the divider between session history and chat to the right.
-	tt.Press(240, 300)
-	tt.Move(300, 300)
+	tt.Press(dividers[0], 300)
+	tt.Move(330, 300)
 	tt.Frame()
-	tt.Release(300, 300)
+	tt.Release(330, 300)
 	tt.Frame()
 	tt.Frame()
-	sidebarWidth, _ := h.SignalValue("shell.sidebar_width")
-	gotSidebar, ok := sidebarWidth.(float64)
-	if !ok || gotSidebar < 280 || gotSidebar > 320 {
-		t.Fatalf("sidebar width after drag = %#v, want near 300", sidebarWidth)
+	dividers = splitterCenters(tt)
+	if !nearPx(dividers[0], 330, 8) {
+		t.Fatalf("sidebar divider after drag = %v, want near 330", dividers[0])
+	}
+	sidebarWidth := dividers[0]
+	sidebarShare, _ := h.SignalValue("shell.sidebar_width")
+	if got, ok := sidebarShare.(float64); !ok || got < 24 || got > 28 {
+		t.Fatalf("sidebar share after drag = %#v, want near 25.8%%", sidebarShare)
 	}
 
 	// Opening the explorer uses the session history width by default.
@@ -593,24 +639,26 @@ func TestSidebarAndExplorerDividersResize(t *testing.T) {
 		t.Fatalf("click open explorer: %v", err)
 	}
 	waitFor(t, tt, func() bool { return tt.HasText("a.txt") })
-	explorerWidth, _ := h.SignalValue("explorer.width")
-	gotExplorer, ok := explorerWidth.(float64)
-	if !ok || gotExplorer != gotSidebar {
-		t.Fatalf("default explorer width = %#v, want sidebar width %v", explorerWidth, gotSidebar)
+	dividers = splitterCenters(tt)
+	if len(dividers) != 2 {
+		t.Fatalf("splitters after opening explorer = %v, want 2", dividers)
+	}
+	explorerWidth := float32(1280) - dividers[1]
+	if !nearPx(explorerWidth, sidebarWidth, 6) {
+		t.Fatalf("default explorer width = %v, want sidebar width %v (dividers=%v)", explorerWidth, sidebarWidth, dividers)
 	}
 
 	// Drag the divider between chat and explorer to the left to widen it.
-	dividerX := float32(1280 - gotExplorer)
-	tt.Press(dividerX, 300)
-	tt.Move(dividerX-70, 300)
+	tt.Press(dividers[1], 300)
+	tt.Move(dividers[1]-70, 300)
 	tt.Frame()
-	tt.Release(dividerX-70, 300)
+	tt.Release(dividers[1]-70, 300)
 	tt.Frame()
 	tt.Frame()
-	explorerWidth, _ = h.SignalValue("explorer.width")
-	gotExplorer, ok = explorerWidth.(float64)
-	if !ok || gotExplorer < gotSidebar+40 || gotExplorer > gotSidebar+100 {
-		t.Fatalf("explorer width after drag = %#v, want about %v", explorerWidth, gotSidebar+70)
+	dividers = splitterCenters(tt)
+	widened := float32(1280) - dividers[1]
+	if !nearPx(widened, sidebarWidth+70, 10) {
+		t.Fatalf("explorer width after drag = %v, want about %v", widened, sidebarWidth+70)
 	}
 
 	// Both widths survive closing and reopening the panel.
@@ -622,9 +670,9 @@ func TestSidebarAndExplorerDividersResize(t *testing.T) {
 		t.Fatalf("click reopen explorer: %v", err)
 	}
 	waitFor(t, tt, func() bool { return tt.HasText("a.txt") })
-	explorerWidth, _ = h.SignalValue("explorer.width")
-	if got, _ := explorerWidth.(float64); got != gotExplorer {
-		t.Fatalf("explorer width after reopen = %#v, want %v", explorerWidth, gotExplorer)
+	dividers = splitterCenters(tt)
+	if got := float32(1280) - dividers[1]; !nearPx(got, widened, 3) {
+		t.Fatalf("explorer width after reopen = %v, want %v", got, widened)
 	}
 }
 
@@ -687,17 +735,18 @@ func TestSidebarMinWidthAndExplorerFirstOpenWidth(t *testing.T) {
 	tt := ui.NewTester(r.View, 1280, 720)
 	tt.Frame()
 
-	// Dragging below half the default width clamps at 120.
-	tt.Press(240, 300)
+	// Dragging below the minimum clamps the session history at 120 DIPs.
+	dividers := splitterCenters(tt)
+	tt.Press(dividers[0], 300)
 	tt.Move(20, 300)
 	tt.Frame()
 	tt.Release(20, 300)
 	tt.Frame()
 	tt.Frame()
-	raw, _ := h.SignalValue("shell.sidebar_width")
-	minWidth, ok := raw.(float64)
-	if !ok || minWidth < 119 || minWidth > 122 {
-		t.Fatalf("sidebar width after dragging below min = %#v, want ~120", raw)
+	dividers = splitterCenters(tt)
+	minWidth := dividers[0]
+	if !nearPx(minWidth, 120, 6) {
+		t.Fatalf("sidebar width after dragging below min = %v, want ~120", minWidth)
 	}
 
 	// First explorer open matches the current sidebar width.
@@ -705,10 +754,150 @@ func TestSidebarMinWidthAndExplorerFirstOpenWidth(t *testing.T) {
 		t.Fatalf("click open explorer: %v", err)
 	}
 	waitFor(t, tt, func() bool {
-		rawExplorer, _ := h.SignalValue("explorer.width")
-		got, ok := rawExplorer.(float64)
-		return ok && got == minWidth
+		centers := splitterCenters(tt)
+		if len(centers) != 2 {
+			return false
+		}
+		return nearPx(float32(1280)-centers[1], minWidth, 6)
 	})
+}
+
+func TestSidePanelsScaleWithWindowWidth(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "explorer")
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "a.txt"), "a\n")
+	if err := h.SetSignalValue("workspace.active", dir); err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1280, 720)
+	tt.Frame()
+	if err := tt.Click("Open file explorer"); err != nil {
+		t.Fatalf("click open explorer: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		centers := splitterCenters(tt)
+		return len(centers) == 2 && tt.HasText("a.txt")
+	})
+
+	check := func(windowW float32, wantSidebar, wantExplorer float32) {
+		t.Helper()
+		tt.SetSize(int(windowW), 720)
+		tt.Frame()
+		tt.Frame()
+		centers := splitterCenters(tt)
+		if len(centers) != 2 {
+			t.Fatalf("window %.0f: splitters = %v, want 2", windowW, centers)
+		}
+		sidebar := centers[0]
+		explorer := windowW - centers[1]
+		if !nearPx(sidebar, wantSidebar, 6) {
+			t.Fatalf("window %.0f: sidebar width = %v, want %v", windowW, sidebar, wantSidebar)
+		}
+		if !nearPx(explorer, wantExplorer, 6) {
+			t.Fatalf("window %.0f: explorer width = %v, want %v", windowW, explorer, wantExplorer)
+		}
+	}
+
+	// Both side panels keep the same share of the window at every size.
+	// On small windows the default is floored at 240 DIPs (the previous
+	// default width), capped at 25% of the window so the chat stays usable.
+	check(960, 240, 240)
+	check(1280, 256, 256)
+	check(1920, 384, 384)
+	check(2560, 512, 512)
+	check(560, 140, 140)
+	// Percentages are kept as shares; window resizing never converts them
+	// into pixels or bumps the page structure.
+	sidebarShare, _ := h.SignalValue("shell.sidebar_width")
+	if got, ok := signalNumber(sidebarShare); !ok || !nearPx(float32(got), 20, 0.5) {
+		t.Fatalf("sidebar share after resizes = %#v, want 20", sidebarShare)
+	}
+	explorerShare, _ := h.SignalValue("explorer.width")
+	if got, ok := signalNumber(explorerShare); !ok || !nearPx(float32(got), 20, 0.5) {
+		t.Fatalf("explorer share after resizes = %#v, want 20", explorerShare)
+	}
+
+	// A sidebar drag and collapse change the content room, but the explorer
+	// stays a 20% share of the whole window width.
+	tt.SetSize(1280, 720)
+	tt.Frame()
+	tt.Frame()
+	dividers := splitterCenters(tt)
+	tt.Press(dividers[0], 300)
+	tt.Move(400, 300)
+	tt.Frame()
+	tt.Release(400, 300)
+	tt.Frame()
+	tt.Frame()
+	dividers = splitterCenters(tt)
+	if !nearPx(dividers[0], 400, 8) {
+		t.Fatalf("sidebar width after drag at 1280 = %v, want ~400", dividers[0])
+	}
+	if got := float32(1280) - dividers[1]; !nearPx(got, 1280*0.2, 8) {
+		t.Fatalf("explorer width after sidebar drag = %v, want 20%% of 1280 = 256", got)
+	}
+	if _, err := h.ExecCommand(context.Background(), "shell.toggle_sidebar", nil); err != nil {
+		t.Fatalf("collapse sidebar: %v", err)
+	}
+	tt.Frame()
+	tt.Frame()
+	dividers = splitterCenters(tt)
+	if !nearPx(dividers[0], 56, 5) {
+		t.Fatalf("collapsed sidebar width = %v, want 56", dividers[0])
+	}
+	if got := float32(1280) - dividers[1]; !nearPx(got, 1280*0.2, 8) {
+		t.Fatalf("explorer width with sidebar collapsed = %v, want 20%% of 1280 = 256", got)
+	}
+}
+
+func TestSidebarDefaultFloorPreservesLaunchWidthAndAllowsDragOverride(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "explorer")
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "a.txt"), "a\n")
+	if err := h.SetSignalValue("workspace.active", dir); err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 960, 640)
+	tt.Frame()
+	if err := tt.Click("Open file explorer"); err != nil {
+		t.Fatalf("click open explorer: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		centers := splitterCenters(tt)
+		return len(centers) == 2 && tt.HasText("a.txt")
+	})
+	dividers := splitterCenters(tt)
+	if !nearPx(dividers[0], 240, 6) || !nearPx(float32(960)-dividers[1], 240, 6) {
+		t.Fatalf("default panels at 960 = %v and %v, want 240 each", dividers[0], 960-dividers[1])
+	}
+
+	// The default floor does not stop dragging the sidebar down to firstMin.
+	tt.Press(dividers[0], 300)
+	tt.Move(120, 300)
+	tt.Frame()
+	tt.Release(120, 300)
+	tt.Frame()
+	tt.Frame()
+	dividers = splitterCenters(tt)
+	if !nearPx(dividers[0], 120, 8) {
+		t.Fatalf("sidebar width after dragging below floor = %v, want ~120", dividers[0])
+	}
+	if got := float32(960) - dividers[1]; !nearPx(got, 240, 8) {
+		t.Fatalf("explorer width after sidebar drag at 960 = %v, want floored default 240", got)
+	}
+
+	// Double-clicking the divider resets the sidebar back to the floored default.
+	tt.ClickAt(dividers[0], 300)
+	tt.ClickAt(dividers[0], 300)
+	tt.Frame()
+	tt.Frame()
+	if got := splitterCenters(tt)[0]; !nearPx(got, 240, 6) {
+		t.Fatalf("sidebar width after reset = %v, want floored default 240", got)
+	}
 }
 
 func TestExplorerResyncsOnReopenAndWidensInLargeWindow(t *testing.T) {
@@ -728,25 +917,31 @@ func TestExplorerResyncsOnReopenAndWidensInLargeWindow(t *testing.T) {
 	}
 	waitFor(t, tt, func() bool {
 		open, _ := h.SignalValue("explorer.open")
-		width, _ := h.SignalValue("explorer.width")
-		return open == true && width == float64(240)
+		share, _ := h.SignalValue("explorer.width")
+		got, ok := signalNumber(share)
+		return open == true && ok && nearPx(float32(got), 20, 0.5)
 	})
+	dividers := splitterCenters(tt)
+	if len(dividers) != 2 || !nearPx(float32(1920)-dividers[1], dividers[0], 6) {
+		t.Fatalf("initial side panels = %v, want equal widths (sidebar ~384)", dividers)
+	}
 	if err := tt.Click("Collapse file explorer"); err != nil {
 		t.Fatalf("collapse explorer: %v", err)
 	}
 	tt.Frame()
 
 	// Resize the sidebar while explorer stayed at its initial width setting.
-	tt.Press(240, 400)
-	tt.Move(400, 400)
+	dividers = splitterCenters(tt)
+	tt.Press(dividers[0], 400)
+	tt.Move(500, 400)
 	tt.Frame()
-	tt.Release(400, 400)
+	tt.Release(500, 400)
 	tt.Frame()
 	tt.Frame()
-	rawSidebar, _ := h.SignalValue("shell.sidebar_width")
-	sidebarWidth, _ := rawSidebar.(float64)
-	if sidebarWidth < 390 || sidebarWidth > 410 {
-		t.Fatalf("sidebar width after drag = %#v, want ~400", rawSidebar)
+	dividers = splitterCenters(tt)
+	sidebarWidth := dividers[0]
+	if !nearPx(sidebarWidth, 500, 8) {
+		t.Fatalf("sidebar width after drag = %v, want ~500", sidebarWidth)
 	}
 
 	// Reopening without manual explorer resize syncs to the new sidebar width.
@@ -754,22 +949,24 @@ func TestExplorerResyncsOnReopenAndWidensInLargeWindow(t *testing.T) {
 		t.Fatalf("reopen explorer: %v", err)
 	}
 	waitFor(t, tt, func() bool {
-		raw, _ := h.SignalValue("explorer.width")
-		width, _ := raw.(float64)
-		return width == sidebarWidth
+		centers := splitterCenters(tt)
+		if len(centers) != 2 {
+			return false
+		}
+		return nearPx(float32(1920)-centers[1], sidebarWidth, 6)
 	})
 
 	// In a large/fullscreen window the explorer widens far past the old 640 cap.
-	divider := float32(1920) - float32(sidebarWidth)
-	tt.Press(divider, 400)
-	tt.Move(divider-500, 400)
+	dividers = splitterCenters(tt)
+	tt.Press(dividers[1], 400)
+	tt.Move(dividers[1]-500, 400)
 	tt.Frame()
-	tt.Release(divider-500, 400)
+	tt.Release(dividers[1]-500, 400)
 	tt.Frame()
 	tt.Frame()
-	rawExplorer, _ := h.SignalValue("explorer.width")
-	explorerWidth, _ := rawExplorer.(float64)
+	dividers = splitterCenters(tt)
+	explorerWidth := float32(1920) - dividers[1]
 	if explorerWidth <= 640 {
-		t.Fatalf("explorer width after widening = %#v, want > 640", rawExplorer)
+		t.Fatalf("explorer width after widening = %v, want > 640 (dividers=%v)", explorerWidth, dividers)
 	}
 }
