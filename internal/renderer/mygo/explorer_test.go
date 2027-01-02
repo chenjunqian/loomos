@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -386,6 +387,92 @@ func TestExplorerFileDiffBaseFromGit(t *testing.T) {
 		info, ok := tt.Access("File content")
 		return diff == true && base == "" && ok && strings.Contains(info.Value, "new")
 	})
+}
+
+func TestExplorerFileDiffRefreshesAfterCommit(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "explorer")
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "one\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "init")
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "two\n")
+	if err := h.SetSignalValue("workspace.active", dir); err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1280, 720)
+	tt.Frame()
+	if err := tt.Click("Open file explorer"); err != nil {
+		t.Fatalf("click open explorer: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("tracked.txt") })
+	if err := tt.Click("tracked.txt"); err != nil {
+		t.Fatalf("click tracked.txt: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		diff, _ := h.SignalValue("explorer.file_diff")
+		base, _ := h.SignalValue("explorer.file_base")
+		return diff == true && base == "one\n"
+	})
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "second")
+
+	// Reopening the file must recompute the base from the new HEAD instead of
+	// reusing the pre-commit snapshot.
+	if err := tt.Click("Explorer tab"); err != nil {
+		t.Fatalf("click Explorer tab: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("tracked.txt"); err != nil {
+		t.Fatalf("click tracked.txt again: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		content, _ := h.SignalValue("explorer.file_content")
+		base, _ := h.SignalValue("explorer.file_base")
+		diff, _ := h.SignalValue("explorer.file_diff")
+		return content == "two\n" && base == "two\n" && diff == true
+	})
+
+	// A commit while the file stays open refreshes the tree status and the
+	// gutter base without a manual reload.
+	writeTestFile(t, filepath.Join(dir, "tracked.txt"), "three\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "third")
+	waitForWithin(t, tt, 5*time.Second, func() bool {
+		content, _ := h.SignalValue("explorer.file_content")
+		base, _ := h.SignalValue("explorer.file_base")
+		if content != "three\n" || base != "three\n" {
+			return false
+		}
+		rowsValue, _ := h.SignalValue("explorer.rows")
+		rows, _ := rowsValue.([]any)
+		for _, raw := range rows {
+			row, _ := raw.(map[string]any)
+			if name, _ := row["name"].(string); name == "tracked.txt" {
+				color, _ := row["color"].(string)
+				return color == "#d4d4d4"
+			}
+		}
+		return false
+	})
+}
+
+func waitForWithin(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+	if !cond() {
+		t.Fatalf("condition not met within %v; texts=%q", timeout, tt.Texts())
+	}
 }
 
 func writeTestFile(t *testing.T, path, content string) {

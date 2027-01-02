@@ -32,6 +32,13 @@ const (
 	explorerFileIconColor   = "#9aa0a6"
 	explorerDanger          = "#c74e39"
 	explorerCriticalTimeout = 4 * time.Second
+
+	// The explorer polls the repository state while the panel is open because
+	// the host has no file watcher API. Cheap git metadata checks run on every
+	// tick; a full git status refresh runs periodically to catch working-tree
+	// changes.
+	explorerGitPollInterval    = time.Second
+	explorerGitFullStatusTicks = 3
 )
 
 // Git decoration colors follow VS Code's default dark theme palette.
@@ -71,12 +78,15 @@ type explorerPlugin struct {
 	widthUserResize bool
 	gitGen          int
 	gitProc         pluginapi.ManagedProcess
+	gitHead         string
+	gitState        string
+	pollTicks       int
+	polling         bool
 	baseGen         int
 	baseProc        pluginapi.ManagedProcess
-	baseCache       map[string]string
-	baseReady       map[string]bool
 	openFiles       []string
 	activeFile      string
+	fileStamp       string
 }
 
 // Init registers the explorer panel slot, signals and commands.
@@ -86,8 +96,6 @@ func Init(api pluginapi.HostAPI) error {
 		expanded:     map[string]bool{},
 		statusByPath: map[string]string{},
 		statusByDir:  map[string]string{},
-		baseCache:    map[string]string{},
-		baseReady:    map[string]bool{},
 	}
 
 	var err error
@@ -153,6 +161,7 @@ func Init(api pluginapi.HostAPI) error {
 		}
 		p.open.Set(true)
 		p.refreshFromHost(ctx)
+		p.startGitPoll()
 		return nil, nil
 	})
 
@@ -163,7 +172,20 @@ func Init(api pluginapi.HostAPI) error {
 
 	api.Command("explorer.reload", func(ctx context.Context, args []any) (any, error) {
 		p.refreshFromHost(ctx)
+		p.startGitPoll()
 		return nil, nil
+	})
+
+	// explorer.poll is an internal tick driven by the git poll loop. It runs
+	// through the host command guard so all plugin state stays serialized.
+	api.Command("explorer.poll", func(ctx context.Context, args []any) (any, error) {
+		open, _ := p.open.Get().(bool)
+		if !open {
+			p.polling = false
+			return true, nil
+		}
+		p.pollWorkspace()
+		return false, nil
 	})
 
 	api.Command("explorer.show_tree", func(ctx context.Context, args []any) (any, error) {
@@ -343,14 +365,18 @@ func (p *explorerPlugin) resetForWorkspace(path, name string) {
 	p.statusByPath = map[string]string{}
 	p.statusByDir = map[string]string{}
 	p.gitEnabled = false
+	p.gitHead = ""
+	p.gitState = ""
+	p.pollTicks = 0
 	p.gitGen++
 	if p.gitProc != nil {
 		_ = p.gitProc.Close()
 		p.gitProc = nil
 	}
-	p.clearBaseCache()
+	p.cancelFileBase()
 	p.openFiles = nil
 	p.activeFile = ""
+	p.fileStamp = ""
 	p.activeTab.Set("")
 	p.clearFileSignals()
 	p.rows.Set([]any{})
@@ -372,6 +398,7 @@ func (p *explorerPlugin) resetForWorkspace(path, name string) {
 
 func (p *explorerPlugin) clearFileSignals() {
 	p.cancelFileBase()
+	p.fileStamp = ""
 	p.filePath.Set("")
 	p.fileContent.Set("")
 	p.fileMeta.Set("")
@@ -407,10 +434,11 @@ func (p *explorerPlugin) handleWorkspaceChanged(payload any) {
 	}
 	p.resetForWorkspace(path, name)
 	p.reloadTree()
+	p.startGitPoll()
 }
 
 func (p *explorerPlugin) reloadTree() {
-	p.clearBaseCache()
+	p.cancelFileBase()
 	if p.workspace == "" {
 		p.rows.Set([]any{})
 		return
@@ -717,6 +745,7 @@ func (p *explorerPlugin) loadActiveFile() {
 		p.fileColor.Set(explorerDanger)
 		return
 	}
+	p.fileStamp = fileStampOf(info)
 	if info.IsDir() {
 		p.disableFileBase()
 		p.fileContent.Set("This is a directory.")
@@ -762,12 +791,6 @@ func (p *explorerPlugin) loadActiveFile() {
 	p.applyFileBase(path)
 }
 
-func (p *explorerPlugin) clearBaseCache() {
-	p.cancelFileBase()
-	p.baseCache = map[string]string{}
-	p.baseReady = map[string]bool{}
-}
-
 func (p *explorerPlugin) cancelFileBase() {
 	p.baseGen++
 	if p.baseProc != nil {
@@ -784,12 +807,8 @@ func (p *explorerPlugin) disableFileBase() {
 
 func (p *explorerPlugin) applyFileBase(path string) {
 	path = filepath.Clean(path)
-	if ready, ok := p.baseReady[path]; ok && ready {
-		p.cancelFileBase()
-		p.fileBase.Set(p.baseCache[path])
-		p.fileDiff.Set(true)
-		return
-	}
+	// Always recompute the base from the current HEAD. Caching it across
+	// edits or commits kept stale change markers in the gutter.
 	p.fileBase.Set("")
 	p.fileDiff.Set(false)
 	p.requestFileBase(path)
@@ -864,8 +883,6 @@ func (p *explorerPlugin) requestFileBase(path string) {
 					base = base[:len(base)-1]
 				}
 			}
-			p.baseCache[path] = base
-			p.baseReady[path] = true
 			p.fileBase.Set(base)
 			p.fileDiff.Set(true)
 		},
@@ -973,9 +990,11 @@ func (p *explorerPlugin) requestGitStatus() {
 		return
 	}
 	if _, err := os.Stat(filepath.Join(root, ".git")); err != nil {
+		p.gitState = ""
 		p.clearGitStatus()
 		return
 	}
+	p.gitState = gitStateFingerprint(root)
 	lines := make([]string, 0, 16)
 	var proc pluginapi.ManagedProcess
 	var timer *time.Timer
@@ -1029,12 +1048,26 @@ func (p *explorerPlugin) requestGitStatus() {
 					dir = parent
 				}
 			}
+			statusChanged := !p.gitEnabled || !sameStatusMap(p.statusByPath, byPath) || !sameStatusMap(p.statusByDir, byDir)
+			head := gitHeadFingerprint(root)
+			headChanged := head != p.gitHead
+			activeClean := ""
+			if p.activeFile != "" {
+				activeClean = filepath.Clean(p.activeFile)
+			}
+			activeStatusChanged := activeClean != "" && p.statusByPath[activeClean] != byPath[activeClean]
 			p.statusByPath = byPath
 			p.statusByDir = byDir
 			p.gitEnabled = true
-			p.rebuildRows()
-			p.refreshFileColor()
-			p.updateTabs()
+			p.gitHead = head
+			if statusChanged {
+				p.rebuildRows()
+				p.refreshFileColor()
+				p.updateTabs()
+			}
+			if activeClean != "" && p.workspace == root && (headChanged || activeStatusChanged) {
+				p.loadActiveFile()
+			}
 		},
 	})
 	if err != nil {
@@ -1051,6 +1084,7 @@ func (p *explorerPlugin) requestGitStatus() {
 }
 
 func (p *explorerPlugin) clearGitStatus() {
+	p.gitHead = ""
 	if !p.gitEnabled && len(p.statusByPath) == 0 && len(p.statusByDir) == 0 {
 		return
 	}
@@ -1060,6 +1094,9 @@ func (p *explorerPlugin) clearGitStatus() {
 	p.rebuildRows()
 	p.refreshFileColor()
 	p.updateTabs()
+	if p.activeFile != "" {
+		p.loadActiveFile()
+	}
 }
 
 func (p *explorerPlugin) refreshFileColor() {
@@ -1073,6 +1110,177 @@ func (p *explorerPlugin) refreshFileColor() {
 		}
 	}
 	p.fileColor.Set(color)
+}
+
+func (p *explorerPlugin) startGitPoll() {
+	if p.polling {
+		return
+	}
+	p.polling = true
+	go func() {
+		for {
+			time.Sleep(explorerGitPollInterval)
+			raw, err := p.api.ExecCommand(context.Background(), "explorer.poll", nil)
+			if err != nil {
+				// Guard timeouts while another callback holds the plugin lock are
+				// transient and should keep polling alive. Only unload rejects the
+				// call permanently.
+				msg := err.Error()
+				if strings.Contains(msg, "not active") || strings.Contains(msg, "unloaded") {
+					return
+				}
+				continue
+			}
+			if stop, _ := raw.(bool); stop {
+				return
+			}
+		}
+	}()
+}
+
+func (p *explorerPlugin) pollWorkspace() {
+	if p.workspace == "" {
+		return
+	}
+	if p.activeFile != "" {
+		if info, err := os.Stat(p.activeFile); err == nil {
+			if fileStampOf(info) != p.fileStamp {
+				p.loadActiveFile()
+			}
+		}
+	}
+	if p.gitProc != nil {
+		return
+	}
+	state := gitStateFingerprint(p.workspace)
+	p.pollTicks++
+	if state == p.gitState && p.pollTicks < explorerGitFullStatusTicks {
+		return
+	}
+	p.pollTicks = 0
+	p.requestGitStatus()
+}
+
+func fileStampOf(info os.FileInfo) string {
+	return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
+}
+
+func sameStatusMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if b[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveGitDir(root string) string {
+	path := filepath.Join(root, ".git")
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	if info.IsDir() {
+		return path
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if target == "" {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(root, target)
+	}
+	return filepath.Clean(target)
+}
+
+func resolveGitCommonDir(gitDir string) string {
+	if gitDir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir
+	}
+	target := strings.TrimSpace(string(data))
+	if target == "" {
+		return gitDir
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(gitDir, target)
+	}
+	return filepath.Clean(target)
+}
+
+// gitHeadFingerprint resolves HEAD without spawning git so polling can detect
+// commits, checkouts and resets cheaply.
+func gitHeadFingerprint(root string) string {
+	gitDir := resolveGitDir(root)
+	if gitDir == "" {
+		return ""
+	}
+	commonDir := resolveGitCommonDir(gitDir)
+	headData, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(string(headData))
+	if !strings.HasPrefix(head, "ref:") {
+		return head
+	}
+	ref := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+	resolved := ""
+	for _, base := range []string{commonDir, gitDir} {
+		if base == "" {
+			continue
+		}
+		if data, err := os.ReadFile(filepath.Join(base, filepath.FromSlash(ref))); err == nil {
+			resolved = strings.TrimSpace(string(data))
+			if resolved != "" {
+				break
+			}
+		}
+	}
+	if resolved == "" {
+		if data, err := os.ReadFile(filepath.Join(commonDir, "packed-refs")); err == nil {
+			for _, raw := range strings.Split(string(data), "\n") {
+				line := strings.TrimSpace(raw)
+				if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+					continue
+				}
+				parts := strings.Fields(line)
+				if len(parts) >= 2 && parts[1] == ref {
+					resolved = parts[0]
+					break
+				}
+			}
+		}
+	}
+	return head + "|" + resolved
+}
+
+func gitStateFingerprint(root string) string {
+	head := gitHeadFingerprint(root)
+	if head == "" {
+		return ""
+	}
+	gitDir := resolveGitDir(root)
+	commonDir := resolveGitCommonDir(gitDir)
+	index := ""
+	if info, err := os.Stat(filepath.Join(commonDir, "index")); err == nil {
+		index = fileStampOf(info)
+	}
+	return head + "|" + index
 }
 
 func parsePorcelainPath(raw string) string {
