@@ -838,9 +838,10 @@ func (p *explorerPlugin) requestFileBase(path string) {
 	var proc pluginapi.ManagedProcess
 	var timer *time.Timer
 	spawned, err := p.api.SpawnProcess(pluginapi.ProcessSpec{
-		Command: "git",
-		Args:    []string{"show", "--no-color", "HEAD:" + relSlash},
-		CWD:     root,
+		Command:            "git",
+		Args:               []string{"show", "--no-color", "HEAD:" + relSlash},
+		CWD:                root,
+		PreserveEmptyLines: true,
 		OnLines: func(batch []string) {
 			if gen != p.baseGen {
 				return

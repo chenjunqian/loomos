@@ -182,3 +182,47 @@ func TestCloseTerminatesDetachedProcessGroup(t *testing.T) {
 	}
 	t.Fatalf("grandchild pid %d still alive after detached process group teardown", childPID)
 }
+
+func TestPreserveEmptyLines(t *testing.T) {
+	collect := func(preserve bool) []string {
+		t.Helper()
+		var mu sync.Mutex
+		var got []string
+		done := make(chan struct{})
+		spec := pluginapi.ProcessSpec{
+			Command:            "sh",
+			Args:               []string{"-c", "printf 'a\\n\\nb\\n\\n'"},
+			FlushIntervalMS:    5,
+			PreserveEmptyLines: preserve,
+			OnLines: func(lines []string) {
+				mu.Lock()
+				got = append(got, lines...)
+				mu.Unlock()
+			},
+			OnExit: func(int, error) { close(done) },
+		}
+		proc, err := procmgr.Start(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proc.Close()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("process did not exit")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+
+	kept := collect(true)
+	want := []string{"a", "", "b", ""}
+	if fmt.Sprint(kept) != fmt.Sprint(want) {
+		t.Fatalf("preserve empty lines = %q, want %q", kept, want)
+	}
+	dropped := collect(false)
+	if len(dropped) != 2 || dropped[0] != "a" || dropped[1] != "b" {
+		t.Fatalf("default mode lines = %q, want [a b]", dropped)
+	}
+}

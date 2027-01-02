@@ -276,14 +276,18 @@ type ProcessSpec struct {
 	// process remains its own process-group leader and is still terminated by
 	// ManagedProcess.Close and plugin unload. Ignored on platforms without
 	// sessions.
-	DetachTerminal  bool
-	FlushIntervalMS int // default 20ms (bounded 5..100ms)
-	MaxBatchLines   int // default 64
-	MaxBatchBytes   int // default 32768
-	MaxLineBytes    int // default 4194304 (4 MiB; oversized lines truncated safely)
-	OnLines         func(lines []string)
-	OnStderrLines   func(lines []string)
-	OnExit          func(exitCode int, err error)
+	DetachTerminal bool
+	// PreserveEmptyLines delivers blank lines to OnLines and OnStderrLines
+	// instead of dropping them. Use this for content streams where blank
+	// lines are significant, such as file contents emitted by git.
+	PreserveEmptyLines bool
+	FlushIntervalMS    int // default 20ms (bounded 5..100ms)
+	MaxBatchLines      int // default 64
+	MaxBatchBytes      int // default 32768
+	MaxLineBytes       int // default 4194304 (4 MiB; oversized lines truncated safely)
+	OnLines            func(lines []string)
+	OnStderrLines      func(lines []string)
+	OnExit             func(exitCode int, err error)
 }
 
 // ManagedProcess is bound to the plugin's cordis-go lifecycle. Unloading the

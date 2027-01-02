@@ -389,6 +389,36 @@ func TestExplorerFileDiffBaseFromGit(t *testing.T) {
 	})
 }
 
+func TestExplorerFileDiffBasePreservesBlankLines(t *testing.T) {
+	h, _ := setup(t, "shell", "agent", "explorer")
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	committed := "one\n\ntwo\n\nthree\n"
+	writeTestFile(t, filepath.Join(dir, "notes.txt"), committed)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "init")
+	writeTestFile(t, filepath.Join(dir, "notes.txt"), "one\n\nchanged\n\nthree\n")
+	if err := h.SetSignalValue("workspace.active", dir); err != nil {
+		t.Fatal(err)
+	}
+	h.Navigate("agent")
+	r := renderer.New(h)
+	tt := ui.NewTester(r.View, 1280, 720)
+	tt.Frame()
+	if err := tt.Click("Open file explorer"); err != nil {
+		t.Fatalf("click open explorer: %v", err)
+	}
+	waitFor(t, tt, func() bool { return tt.HasText("notes.txt") })
+	if err := tt.Click("notes.txt"); err != nil {
+		t.Fatalf("click notes.txt: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		diff, _ := h.SignalValue("explorer.file_diff")
+		base, _ := h.SignalValue("explorer.file_base")
+		return diff == true && base == committed
+	})
+}
+
 func TestExplorerFileDiffRefreshesAfterCommit(t *testing.T) {
 	h, _ := setup(t, "shell", "agent", "explorer")
 	dir := t.TempDir()

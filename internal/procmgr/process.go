@@ -112,25 +112,25 @@ func Start(spec pluginapi.ProcessSpec) (*Process, error) {
 	go func() {
 		defer readers.Done()
 		defer close(stdoutCh)
-		if err := readLines(stdout, maxLineBytes, stdoutCh); err != nil {
+		if err := readLines(stdout, maxLineBytes, spec.PreserveEmptyLines, stdoutCh); err != nil {
 			readErrCh <- err
 		}
 	}()
 	go func() {
 		defer readers.Done()
 		defer close(stderrCh)
-		if err := readLines(stderr, maxLineBytes, stderrCh); err != nil {
+		if err := readLines(stderr, maxLineBytes, spec.PreserveEmptyLines, stderrCh); err != nil {
 			readErrCh <- err
 		}
 	}()
 
 	go func() {
 		defer batchers.Done()
-		batchLoop(stdoutCh, flushInterval, maxBatchLines, maxBatchBytes, spec.OnLines)
+		batchLoop(stdoutCh, flushInterval, maxBatchLines, maxBatchBytes, spec.PreserveEmptyLines, spec.OnLines)
 	}()
 	go func() {
 		defer batchers.Done()
-		batchLoop(stderrCh, flushInterval, maxBatchLines, maxBatchBytes, spec.OnStderrLines)
+		batchLoop(stderrCh, flushInterval, maxBatchLines, maxBatchBytes, spec.PreserveEmptyLines, spec.OnStderrLines)
 	}()
 
 	go func() {
@@ -167,14 +167,16 @@ func clampInt(v, lo, hi, def int) int {
 	return v
 }
 
-func readLines(r io.Reader, maxLine int, out chan<- string) error {
+func readLines(r io.Reader, maxLine int, preserveEmpty bool, out chan<- string) error {
 	br := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, truncated, err := readBoundedLine(br, maxLine)
 		if truncated {
 			line += truncatedSuffix
 		}
-		if line != "" {
+		// A blank line arrives with err == nil; an empty buffer at EOF
+		// arrives with err == io.EOF and is not a line.
+		if line != "" || (preserveEmpty && err == nil) {
 			select {
 			case out <- line:
 			default:
@@ -222,7 +224,7 @@ func readBoundedLine(br *bufio.Reader, maxLine int) (string, bool, error) {
 	}
 }
 
-func batchLoop(in <-chan string, interval time.Duration, maxLines, maxBytes int, emit func([]string)) {
+func batchLoop(in <-chan string, interval time.Duration, maxLines, maxBytes int, preserveEmpty bool, emit func([]string)) {
 	if emit == nil {
 		for range in {
 		}
@@ -260,7 +262,7 @@ func batchLoop(in <-chan string, interval time.Duration, maxLines, maxBytes int,
 				flush()
 				return
 			}
-			if line == "" {
+			if line == "" && !preserveEmpty {
 				continue
 			}
 			batch = append(batch, line)
